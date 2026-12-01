@@ -86,3 +86,31 @@ func TestLoadRegistryRejectsUnknownFieldsAndVersions(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadRegistryParsesUserHooksFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.yaml")
+	contents := `version: 1
+clients:
+  custom:
+    userHooksTarget: .custom/hooks.json
+    userHooksAdapter: codex-json
+`
+	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := LoadRegistry(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, adapter, err := registry.UserHooks("/tmp/home", "custom")
+	if err != nil || target != filepath.Join("/tmp/home", ".custom", "hooks.json") || adapter != UserHooksCodexJSON {
+		t.Fatalf("custom UserHooks = %q %q, %v", target, adapter, err)
+	}
+
+	if err := os.WriteFile(path, []byte("version: 1\nclients:\n  custom:\n    userHooksTarget: .custom/hooks.json\n    userHooksAdapter: yaml-hooks\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRegistry(path); err == nil || !strings.Contains(err.Error(), "unknown userHooksAdapter") {
+		t.Fatalf("LoadRegistry() error = %v, want unknown adapter rejection", err)
+	}
+}

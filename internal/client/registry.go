@@ -11,6 +11,7 @@ import (
 type ID string
 
 type MCPFormat string
+type UserHooksAdapter string
 type PromptMode string
 type SkillMode string
 type Capability string
@@ -19,12 +20,22 @@ const (
 	Codex  ID = "codex"
 	Claude ID = "claude"
 	Agy    ID = "agy"
+	Pi     ID = "pi"
 )
 
 const (
 	MCPClaudeJSON MCPFormat = "claude-json"
 	MCPCodexTOML  MCPFormat = "codex-toml"
 	MCPAgyJSON    MCPFormat = "agy-json"
+)
+
+// UserHooksAdapter names the reader that understands a client's native
+// user-global hook configuration rooted at UserHooksTarget.
+const (
+	UserHooksClaudeJSON   UserHooksAdapter = "claude-json"
+	UserHooksCodexJSON    UserHooksAdapter = "codex-json"
+	UserHooksAgyPluginDir UserHooksAdapter = "agy-plugin-dir"
+	UserHooksPiExtension  UserHooksAdapter = "pi-extension"
 )
 
 const (
@@ -47,6 +58,7 @@ const (
 	CapabilityAgents        Capability = "agents"
 	CapabilityOutputStyles  Capability = "output-styles"
 	CapabilityMCP           Capability = "mcp"
+	CapabilityUserHooks     Capability = "user-hooks"
 )
 
 type Definition struct {
@@ -63,6 +75,8 @@ type Definition struct {
 	UserOutputStylesDir string
 	ProjectMCPFile      string
 	ProjectMCPFormat    MCPFormat
+	UserHooksTarget     string
+	UserHooksAdapter    UserHooksAdapter
 }
 
 type Registry struct {
@@ -73,13 +87,17 @@ type Registry struct {
 var clientIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 
 var builtins = []Definition{
-	{ID: Codex, ProjectSkillsDir: ".agents/skills", ProjectSkillsMode: SkillModeSymlink, UserSkillsDir: ".agents/skills", UserPromptDir: ".codex", UserPromptMode: PromptConcat, UserPromptEntry: "AGENTS.md", ProjectCommandsDir: ".codex/prompts", ProjectHooksDir: ".codex/hooks", UserAgentsDir: ".codex/agents", ProjectMCPFile: ".codex/config.toml", ProjectMCPFormat: MCPCodexTOML},
-	{ID: Claude, ProjectSkillsDir: ".claude/skills", ProjectSkillsMode: SkillModeSymlink, UserSkillsDir: ".claude/skills", UserPromptDir: ".claude", UserPromptMode: PromptTree, ProjectCommandsDir: ".claude/commands", ProjectHooksDir: ".claude/hooks", UserAgentsDir: ".claude/agents", UserOutputStylesDir: ".claude/output-styles", ProjectMCPFile: ".mcp.json", ProjectMCPFormat: MCPClaudeJSON},
+	{ID: Codex, ProjectSkillsDir: ".agents/skills", ProjectSkillsMode: SkillModeSymlink, UserSkillsDir: ".agents/skills", UserPromptDir: ".codex", UserPromptMode: PromptConcat, UserPromptEntry: "AGENTS.md", ProjectCommandsDir: ".codex/prompts", ProjectHooksDir: ".codex/hooks", UserAgentsDir: ".codex/agents", ProjectMCPFile: ".codex/config.toml", ProjectMCPFormat: MCPCodexTOML, UserHooksTarget: ".codex/hooks.json", UserHooksAdapter: UserHooksCodexJSON},
+	{ID: Claude, ProjectSkillsDir: ".claude/skills", ProjectSkillsMode: SkillModeSymlink, UserSkillsDir: ".claude/skills", UserPromptDir: ".claude", UserPromptMode: PromptTree, ProjectCommandsDir: ".claude/commands", ProjectHooksDir: ".claude/hooks", UserAgentsDir: ".claude/agents", UserOutputStylesDir: ".claude/output-styles", ProjectMCPFile: ".mcp.json", ProjectMCPFormat: MCPClaudeJSON, UserHooksTarget: ".claude/settings.json", UserHooksAdapter: UserHooksClaudeJSON},
 	// Antigravity (agy) ignores project-scope symlinks that resolve outside the
 	// workspace root, so project Skills must be materialized as managed copies
 	// under its native .agents/skills directory; global Skills, agents, and
 	// concat prompts live under ~/.gemini/config where symlinks work natively.
-	{ID: Agy, ProjectSkillsDir: ".agents/skills", ProjectSkillsMode: SkillModeCopy, UserSkillsDir: ".gemini/config/skills", UserPromptDir: ".gemini/config", UserPromptMode: PromptConcat, UserPromptEntry: "AGENTS.md", UserAgentsDir: ".gemini/config/agents", ProjectMCPFile: ".agents/mcp_config.json", ProjectMCPFormat: MCPAgyJSON},
+	{ID: Agy, ProjectSkillsDir: ".agents/skills", ProjectSkillsMode: SkillModeCopy, UserSkillsDir: ".gemini/config/skills", UserPromptDir: ".gemini/config", UserPromptMode: PromptConcat, UserPromptEntry: "AGENTS.md", UserAgentsDir: ".gemini/config/agents", ProjectMCPFile: ".agents/mcp_config.json", ProjectMCPFormat: MCPAgyJSON, UserHooksTarget: ".gemini/config/plugins", UserHooksAdapter: UserHooksAgyPluginDir},
+	// Pi is built in only for user-global hooks; its Skill, prompt, and MCP
+	// adapters stay opt-in through registry.yaml so existing capability lists
+	// do not change.
+	{ID: Pi, UserHooksTarget: ".pi/agent/extensions", UserHooksAdapter: UserHooksPiExtension},
 }
 
 func NewRegistry(configured map[ID]Definition) (Registry, error) {
@@ -167,6 +185,12 @@ func mergeDefinition(base, override Definition) Definition {
 	if override.ProjectMCPFormat != "" {
 		base.ProjectMCPFormat = override.ProjectMCPFormat
 	}
+	if override.UserHooksTarget != "" {
+		base.UserHooksTarget = override.UserHooksTarget
+	}
+	if override.UserHooksAdapter != "" {
+		base.UserHooksAdapter = override.UserHooksAdapter
+	}
 	return base
 }
 
@@ -180,6 +204,7 @@ func normalizeDefinition(definition Definition) Definition {
 	definition.UserAgentsDir = cleanRelativePath(definition.UserAgentsDir)
 	definition.UserOutputStylesDir = cleanRelativePath(definition.UserOutputStylesDir)
 	definition.ProjectMCPFile = cleanRelativePath(definition.ProjectMCPFile)
+	definition.UserHooksTarget = cleanRelativePath(definition.UserHooksTarget)
 	if definition.ProjectSkillsDir != "" && definition.ProjectSkillsMode == "" {
 		definition.ProjectSkillsMode = SkillModeSymlink
 	}
@@ -257,6 +282,8 @@ func (d Definition) Supports(capability Capability) bool {
 		return d.UserOutputStylesDir != ""
 	case CapabilityMCP:
 		return d.ProjectMCPFile != "" && d.ProjectMCPFormat != ""
+	case CapabilityUserHooks:
+		return d.UserHooksTarget != "" && d.UserHooksAdapter != ""
 	default:
 		return false
 	}
@@ -389,6 +416,19 @@ func (r Registry) MCPProjectFile(projectRoot string, id ID) (string, MCPFormat, 
 	return filepath.Join(projectRoot, filepath.FromSlash(definition.ProjectMCPFile)), definition.ProjectMCPFormat, nil
 }
 
+// UserHooks returns the absolute root of a client's native user-global hook
+// configuration and the adapter that reads it.
+func (r Registry) UserHooks(userHome string, id ID) (string, UserHooksAdapter, error) {
+	definition, ok := r.byID[id]
+	if !ok {
+		return "", "", fmt.Errorf("unknown client %q", id)
+	}
+	if !definition.Supports(CapabilityUserHooks) {
+		return "", "", fmt.Errorf("client %s does not support user hooks", id)
+	}
+	return filepath.Join(userHome, filepath.FromSlash(definition.UserHooksTarget)), definition.UserHooksAdapter, nil
+}
+
 func validateDefinition(definition Definition) error {
 	if !clientIDPattern.MatchString(string(definition.ID)) {
 		return fmt.Errorf("invalid client id %q", definition.ID)
@@ -445,7 +485,7 @@ func validateDefinition(definition Definition) error {
 	if err := validateRelativePath(definition.UserOutputStylesDir, false); err != nil {
 		return fmt.Errorf("client %s userOutputStylesDir must stay inside the user home: %q", definition.ID, definition.UserOutputStylesDir)
 	}
-	if definition.ProjectSkillsDir == "" && definition.UserSkillsDir == "" && definition.UserPromptDir == "" && definition.ProjectCommandsDir == "" && definition.ProjectHooksDir == "" && definition.UserAgentsDir == "" && definition.UserOutputStylesDir == "" && definition.ProjectMCPFile == "" {
+	if definition.ProjectSkillsDir == "" && definition.UserSkillsDir == "" && definition.UserPromptDir == "" && definition.ProjectCommandsDir == "" && definition.ProjectHooksDir == "" && definition.UserAgentsDir == "" && definition.UserOutputStylesDir == "" && definition.ProjectMCPFile == "" && definition.UserHooksTarget == "" {
 		return fmt.Errorf("client %s must declare at least one resource adapter", definition.ID)
 	}
 	if definition.ProjectMCPFile != "" {
@@ -463,6 +503,22 @@ func validateDefinition(definition Definition) error {
 	case "", MCPClaudeJSON, MCPCodexTOML, MCPAgyJSON:
 	default:
 		return fmt.Errorf("client %s has unknown projectMCPFormat %q", definition.ID, definition.ProjectMCPFormat)
+	}
+	if definition.UserHooksTarget != "" {
+		if err := validateRelativePath(definition.UserHooksTarget, false); err != nil {
+			return fmt.Errorf("client %s userHooksTarget must stay inside the user home: %q", definition.ID, definition.UserHooksTarget)
+		}
+		if definition.UserHooksAdapter == "" {
+			return fmt.Errorf("client %s userHooksAdapter is required when userHooksTarget is set", definition.ID)
+		}
+	}
+	if definition.UserHooksTarget == "" && definition.UserHooksAdapter != "" {
+		return fmt.Errorf("client %s userHooksTarget is required when userHooksAdapter is set", definition.ID)
+	}
+	switch definition.UserHooksAdapter {
+	case "", UserHooksClaudeJSON, UserHooksCodexJSON, UserHooksAgyPluginDir, UserHooksPiExtension:
+	default:
+		return fmt.Errorf("client %s has unknown userHooksAdapter %q", definition.ID, definition.UserHooksAdapter)
 	}
 	return nil
 }

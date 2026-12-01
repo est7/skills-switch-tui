@@ -15,18 +15,20 @@ type registryFile struct {
 }
 
 type registryClientFile struct {
-	ProjectSkillsDir    string     `yaml:"projectSkillsDir,omitempty"`
-	ProjectSkillsMode   SkillMode  `yaml:"projectSkillsMode,omitempty"`
-	UserSkillsDir       string     `yaml:"userSkillsDir,omitempty"`
-	UserPromptDir       string     `yaml:"userPromptDir,omitempty"`
-	UserPromptMode      PromptMode `yaml:"userPromptMode,omitempty"`
-	UserPromptEntry     string     `yaml:"userPromptEntry,omitempty"`
-	ProjectCommandsDir  string     `yaml:"projectCommandsDir,omitempty"`
-	ProjectHooksDir     string     `yaml:"projectHooksDir,omitempty"`
-	UserAgentsDir       string     `yaml:"userAgentsDir,omitempty"`
-	UserOutputStylesDir string     `yaml:"userOutputStylesDir,omitempty"`
-	ProjectMCPFile      string     `yaml:"projectMCPFile,omitempty"`
-	ProjectMCPFormat    MCPFormat  `yaml:"projectMCPFormat,omitempty"`
+	ProjectSkillsDir    string           `yaml:"projectSkillsDir,omitempty"`
+	ProjectSkillsMode   SkillMode        `yaml:"projectSkillsMode,omitempty"`
+	UserSkillsDir       string           `yaml:"userSkillsDir,omitempty"`
+	UserPromptDir       string           `yaml:"userPromptDir,omitempty"`
+	UserPromptMode      PromptMode       `yaml:"userPromptMode,omitempty"`
+	UserPromptEntry     string           `yaml:"userPromptEntry,omitempty"`
+	ProjectCommandsDir  string           `yaml:"projectCommandsDir,omitempty"`
+	ProjectHooksDir     string           `yaml:"projectHooksDir,omitempty"`
+	UserAgentsDir       string           `yaml:"userAgentsDir,omitempty"`
+	UserOutputStylesDir string           `yaml:"userOutputStylesDir,omitempty"`
+	ProjectMCPFile      string           `yaml:"projectMCPFile,omitempty"`
+	ProjectMCPFormat    MCPFormat        `yaml:"projectMCPFormat,omitempty"`
+	UserHooksTarget     string           `yaml:"userHooksTarget,omitempty"`
+	UserHooksAdapter    UserHooksAdapter `yaml:"userHooksAdapter,omitempty"`
 }
 
 func LoadRegistry(path string) (Registry, error) {
@@ -71,6 +73,8 @@ func LoadRegistry(path string) (Registry, error) {
 			UserOutputStylesDir: entry.UserOutputStylesDir,
 			ProjectMCPFile:      entry.ProjectMCPFile,
 			ProjectMCPFormat:    entry.ProjectMCPFormat,
+			UserHooksTarget:     entry.UserHooksTarget,
+			UserHooksAdapter:    entry.UserHooksAdapter,
 		}
 	}
 	registry, err := NewRegistry(configured)
