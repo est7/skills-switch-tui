@@ -1,0 +1,26 @@
+[
+  {
+    "id": "claude-only/audit.sh",
+    "kind": "hook",
+    "clients": {
+      "claude": "disabled",
+      "codex": "incompatible"
+    }
+  },
+  {
+    "id": "codex-only/nested/stop.sh",
+    "kind": "hook",
+    "clients": {
+      "claude": "incompatible",
+      "codex": "disabled"
+    }
+  },
+  {
+    "id": "shared/guard.sh",
+    "kind": "hook",
+    "clients": {
+      "claude": "enabled",
+      "codex": "conflict"
+    }
+  }
+]

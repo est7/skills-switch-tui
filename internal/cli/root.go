@@ -698,6 +698,13 @@ func localizeResourceCommands(command *cobra.Command, translator i18n.Translator
 				child.Short = translator.Text(enableKey)
 			case "disable":
 				child.Short = translator.Text(disableKey)
+			case "audit":
+				child.Short = translator.Text(i18n.HooksAuditShort)
+				localizeOutputFlags(child, translator)
+				if flag := child.Flags().Lookup("client"); flag != nil {
+					flag.Usage = translator.Text(i18n.HooksAuditClientFlag)
+				}
+				continue
 			}
 		} else {
 			switch command.Name() + "/" + child.Name() {
