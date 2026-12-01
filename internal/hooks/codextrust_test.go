@@ -16,17 +16,22 @@ import (
 )
 
 // The golden hashes below are what codex-cli 0.172.0 `codex app-server`
-// hooks/list reported as currentHash for these declarations. Every one
-// also runs against the live oracle in TestCodexTrustParity/app-server.
+// hooks/list reported as currentHash for these declarations. The ones the
+// trust scenario declares (goldenPreToolUseBash, goldenStopPlugin,
+// goldenInlineStart, and goldenMCPHandler's) are checked again against the
+// live oracle in TestCodexTrustParity/app-server; the rest are pinned here
+// only.
 
 // trustScenario lays out a scratch Codex home whose hooks cover every
 // trust status the audit can compute without Codex writing anything: a
 // trusted, an untrusted, and two modified plain hooks, an inline
-// config.toml hook, a modern-approved plugin hook, one whose plugin was
+// config.toml hook, an MCP hook with numeric input, a matcher only Rust's
+// regex crate accepts, a modern-approved plugin hook, one whose plugin was
 // edited after approval, and legacy plugin approvals with a matching and a
 // mismatching .hook-trust baseline.
 type trustScenario struct {
 	fixture
+	root       string
 	codexHome  string
 	userHooks  string
 	userConfig string
@@ -43,10 +48,12 @@ const (
 	goldenInlineStart     = "sha256:98e1b49bbbf47d157984208e1911d51570b396ae3d327979f6c9c3682d2e924c" // SessionStart "startup" `inline` timeout 5
 )
 
-func newTrustScenario(t *testing.T) trustScenario {
+// newTrustScenario builds the scenario in its own temp root. With
+// linkedHome, HOME is a symlink to the real home directory, which Codex
+// keys by as given.
+func newTrustScenario(t *testing.T, linkedHome bool) trustScenario {
 	t.Helper()
 	f := fixture{t: t}
-	// Codex canonicalizes CODEX_HOME, so keys use the resolved temp path.
 	root := canonical(t.TempDir())
 	f.home, f.project, f.resources = filepath.Join(root, "home"), filepath.Join(root, "project"), filepath.Join(root, "resources")
 	for _, dir := range []string{f.home, f.project, f.resources} {
@@ -54,15 +61,24 @@ func newTrustScenario(t *testing.T) trustScenario {
 			t.Fatal(err)
 		}
 	}
-	s := trustScenario{fixture: f, codexHome: filepath.Join(f.home, ".codex")}
+	if linkedHome {
+		f.link(f.home, filepath.Join(root, "linked-home"))
+		f.home = filepath.Join(root, "linked-home")
+	}
+	s := trustScenario{fixture: f, root: root, codexHome: filepath.Join(f.home, ".codex")}
 	s.userHooks = f.write(filepath.Join(s.codexHome, "hooks.json"), `{"hooks": {
   "PreToolUse": [
     {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo a"}]},
     {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo untrusted"}]},
-    {"matcher": "(", "hooks": [{"type": "command", "command": "invalid matcher"}]}
+    {"matcher": "(", "hooks": [{"type": "command", "command": "invalid matcher"}]},
+    {"matcher": "(?i-u:^bash$)", "hooks": [{"type": "command", "command": "rust-only flags"}]},
+    {"matcher": "\\p{Alphabetic}", "hooks": [{"type": "command", "command": "unsure matcher"}]}
   ],
   "SessionEnd": [{"hooks": [{"type": "command", "command": "echo b", "timeout": 3}]}],
-  "Stop": [{"hooks": [{"type": "prompt"}, {"type": "command", "command": "  "}, {"type": "command", "command": "edited"}]}]
+  "Stop": [
+    {"hooks": [{"type": "prompt"}, {"type": "command", "command": "  "}, {"type": "command", "command": "edited"}]},
+    {"hooks": [`+goldenMCPHandler+`]}
+  ]
 }}`)
 	s.demo = s.plugin("demo", "echo plug")
 	s.edited = s.plugin("edited", "echo plug")
@@ -164,10 +180,15 @@ func statuses(report Report) map[string]TrustStatus {
 	return out
 }
 
+// wantStatuses is the trust the oracle reports. The audit reports the
+// unsure-matcher hook as unknown; Codex lists it as untrusted.
 func (s trustScenario) wantStatuses() map[string]TrustStatus {
 	return map[string]TrustStatus{
 		s.userHooks + ":pre_tool_use:0:0":      TrustTrusted,
 		s.userHooks + ":pre_tool_use:1:0":      TrustUntrusted,
+		s.userHooks + ":pre_tool_use:3:0":      TrustUntrusted,
+		s.userHooks + ":pre_tool_use:4:0":      TrustUntrusted,
+		s.userHooks + ":stop:1:0":              TrustUntrusted,
 		s.userHooks + ":session_end:0:0":       TrustModified,
 		s.userHooks + ":stop:0:2":              TrustModified,
 		s.userConfig + ":session_start:0:0":    TrustTrusted,
@@ -213,39 +234,85 @@ func TestCodexTrustParity(t *testing.T) {
 	})
 
 	t.Run("audit", func(t *testing.T) {
-		s := newTrustScenario(t)
+		s := newTrustScenario(t, false)
 		report := s.audit()
 		if !report.Complete {
 			t.Fatalf("report incomplete: %+v", report.Sources)
 		}
-		assertStatuses(t, statuses(report), s.wantStatuses())
+		assertStatuses(t, statuses(report), s.auditStatuses())
 	})
 
-	t.Run("app-server", func(t *testing.T) {
-		codex, err := exec.LookPath("codex")
-		if err != nil {
-			if os.Getenv("CI") == "true" {
-				t.Skip("codex is not installed on CI; the golden subtest pins its hashes")
+	for name, linkedHome := range map[string]bool{"app-server": false, "app-server symlinked HOME": true} {
+		t.Run(name, func(t *testing.T) {
+			codex := requireCodex(t)
+			// The audit and the oracle each get their own scratch copy:
+			// Codex writes SQLite state and missing .hook-trust files.
+			audited, oracle := newTrustScenario(t, linkedHome), newTrustScenario(t, linkedHome)
+			report := audited.audit()
+			if !report.Complete {
+				t.Fatalf("report incomplete: %+v", report.Sources)
 			}
-			t.Fatalf("the Codex trust oracle needs codex-cli 0.172.0 on PATH: %v", err)
-		}
-		s := newTrustScenario(t)
-		// The audit reads the scenario before Codex touches it: Codex
-		// writes SQLite state and would write missing .hook-trust files.
-		report := s.audit()
-		listed := codexHooksList(t, codex, s)
-		got := map[string]TrustStatus{}
-		for key, hook := range listed {
-			got[key] = hook.TrustStatus
-		}
-		assertStatuses(t, got, statuses(report))
-		assertStatuses(t, got, s.wantStatuses())
-		for _, item := range report.Items {
-			if want := codexCurrentHash(item); listed[item.Trust.Key].CurrentHash != want {
-				t.Fatalf("%s currentHash = %s, audit computed %s", item.Trust.Key, listed[item.Trust.Key].CurrentHash, want)
+			listed := codexHooksList(t, codex, oracle)
+			got := map[string]TrustStatus{}
+			hashes := map[string]string{}
+			for key, hook := range listed {
+				got[oracle.relative(key)] = hook.TrustStatus
+				hashes[oracle.relative(key)] = oracle.relative(hook.CurrentHash)
 			}
+			assertStatuses(t, got, oracle.relativeStatuses(oracle.wantStatuses()))
+			assertStatuses(t, audited.relativeStatuses(statuses(report)), oracle.relativeStatuses(oracle.auditStatuses()))
+			for _, item := range report.Items {
+				key := audited.relative(item.Trust.Key)
+				if want := codexCurrentHash(item); hashes[key] != want {
+					t.Fatalf("%s currentHash = %s, audit computed %s", key, hashes[key], want)
+				}
+			}
+		})
+	}
+}
+
+// auditStatuses is the trust the audit reports: the oracle's, except that
+// it cannot tell whether Codex compiles the unsure matcher.
+func (s trustScenario) auditStatuses() map[string]TrustStatus {
+	want := s.wantStatuses()
+	want[s.userHooks+":pre_tool_use:4:0"] = TrustUnknown
+	return want
+}
+
+// relative replaces the scenario's scratch root in a key with <root>, so
+// two scenarios' keys compare.
+func (s trustScenario) relative(key string) string {
+	return strings.ReplaceAll(key, s.root, "<root>")
+}
+
+func (s trustScenario) relativeStatuses(statuses map[string]TrustStatus) map[string]TrustStatus {
+	out := make(map[string]TrustStatus, len(statuses))
+	for key, status := range statuses {
+		out[s.relative(key)] = status
+	}
+	return out
+}
+
+// requireCodex finds codex-cli 0.172.0 for the oracle. Only CI without
+// codex skips; a local run without it fails.
+func requireCodex(t *testing.T) string {
+	t.Helper()
+	codex, err := exec.LookPath("codex")
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Skip("codex is not installed on CI; the golden subtest pins its hashes")
 		}
-	})
+		t.Fatalf("the Codex trust oracle needs codex-cli 0.172.0 on PATH: %v", err)
+	}
+	version, err := exec.Command(codex, "--version").Output()
+	if err != nil {
+		t.Fatalf("codex --version: %v", err)
+	}
+	t.Logf("oracle: %s", strings.TrimSpace(string(version)))
+	if !strings.Contains(string(version), "0.172.0") {
+		t.Fatalf("the oracle is pinned to codex-cli 0.172.0, found %s", strings.TrimSpace(string(version)))
+	}
+	return codex
 }
 
 const goldenMCPHandler = `{"type": "mcp_tool", "server": "s", "tool": "t", "statusMessage": "hi", "input": {
@@ -291,7 +358,15 @@ func codexHooksList(t *testing.T, codex string, s trustScenario) map[string]list
 	t.Helper()
 	command := exec.Command(codex, "app-server")
 	command.Dir = s.project
-	command.Env = append(os.Environ(), "CODEX_HOME="+s.codexHome, "HOME="+s.home)
+	// Codex resolves $HOME/.codex as the audit's UserHome does: without
+	// CODEX_HOME, which Codex would canonicalize.
+	var env []string
+	for _, variable := range os.Environ() {
+		if !strings.HasPrefix(variable, "CODEX_HOME=") && !strings.HasPrefix(variable, "HOME=") {
+			env = append(env, variable)
+		}
+	}
+	command.Env = append(env, "HOME="+s.home)
 	stdin, err := command.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -370,7 +445,7 @@ func codexHooksList(t *testing.T, codex string, s trustScenario) map[string]list
 }
 
 func TestAuditCodexTrustDiagnosesSkippedAndStaleState(t *testing.T) {
-	s := newTrustScenario(t)
+	s := newTrustScenario(t, false)
 	report := s.audit()
 	codes := map[string][]string{}
 	for _, diagnostic := range report.Diagnostics {
@@ -391,7 +466,7 @@ func TestAuditCodexTrustDiagnosesSkippedAndStaleState(t *testing.T) {
 }
 
 func TestAuditCodexTrustModifiedPluginContent(t *testing.T) {
-	s := newTrustScenario(t)
+	s := newTrustScenario(t, false)
 	s.write(filepath.Join(s.demo, "README.md"), "edited after approval\n")
 	s.write(filepath.Join(s.legacy, "README.md"), "edited after approval\n")
 	report := s.audit()
@@ -404,7 +479,7 @@ func TestAuditCodexTrustModifiedPluginContent(t *testing.T) {
 }
 
 func TestAuditCodexTrustMissingLegacyBaselineIsUnknown(t *testing.T) {
-	s := newTrustScenario(t)
+	s := newTrustScenario(t, false)
 	baseline := codexLegacyTrustPath(s.userConfig, "legacy@mkt")
 	if err := os.Remove(baseline); err != nil {
 		t.Fatal(err)
@@ -427,10 +502,13 @@ func TestAuditCodexTrustMissingLegacyBaselineIsUnknown(t *testing.T) {
 }
 
 func TestAuditCodexTrustUnhashablePluginSkipsHooks(t *testing.T) {
-	s := newTrustScenario(t)
+	s := newTrustScenario(t, false)
 	s.link(filepath.Join(s.demo, "hooks", "hooks.json"), filepath.Join(s.demo, "linked.json"))
 	report := s.audit()
 	absent(t, report, func(item Item) bool { return item.Source.Plugin == "demo@mkt" }, "hook of a plugin Codex cannot hash")
+	if !report.Complete {
+		t.Fatalf("a symlink Codex refuses to hash is not a read failure: %+v", report.Sources)
+	}
 	var diagnosed bool
 	for _, diagnostic := range report.Diagnostics {
 		diagnosed = diagnosed || (diagnostic.Code == "plugin-unhashable" && diagnostic.Path == s.demo)
@@ -441,7 +519,7 @@ func TestAuditCodexTrustUnhashablePluginSkipsHooks(t *testing.T) {
 }
 
 func TestAuditCodexTrustStaleKeysWaitForUnreadSources(t *testing.T) {
-	s := newTrustScenario(t)
+	s := newTrustScenario(t, false)
 	s.write(s.userHooks, `{"hooks": `)
 	s.write(filepath.Join(s.demo, "hooks", "hooks.json"), `{"hooks": `)
 	report := s.audit()
@@ -456,7 +534,7 @@ func TestAuditCodexTrustStaleKeysWaitForUnreadSources(t *testing.T) {
 }
 
 func TestAuditCodexTrustHooksStateKeysAreTrimmed(t *testing.T) {
-	s := newTrustScenario(t)
+	s := newTrustScenario(t, false)
 	config, err := os.ReadFile(s.userConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -529,4 +607,77 @@ func TestCodexTrustInlineTOMLNumbers(t *testing.T) {
 			t.Fatalf("input x = %s hashes %s, want %s", value, item.codex.declaration, want[index])
 		}
 	}
+}
+
+// TestCodexMatcherVerdictMatchesCodex replays testdata/codex-matchers.json:
+// each PreToolUse matcher and whether codex-cli 0.172.0 hooks/list loaded
+// a hook under it. The audit must never claim the opposite of Codex;
+// matcherUnsure is allowed where Go's RE2 cannot stand in for Rust's regex
+// crate.
+func TestCodexMatcherVerdictMatchesCodex(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "codex-matchers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Matcher    string `json:"matcher"`
+		CodexLoads bool   `json:"codexLoads"`
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	settled := 0
+	for _, c := range cases {
+		verdict, reason := codexMatcherVerdict(c.Matcher)
+		if verdict == matcherUnsure {
+			continue
+		}
+		settled++
+		if (verdict == matcherLoads) != c.CodexLoads {
+			t.Errorf("matcher %q: audit verdict %d (%s), Codex loads = %v", c.Matcher, verdict, reason, c.CodexLoads)
+		}
+	}
+	for _, rustOnly := range []string{"(?i-u:^bash$)", "(?u:^Bash$)", "(?R)^Bash$", "(?P<a.b>x)", `\b{end}`} {
+		if verdict, reason := codexMatcherVerdict(rustOnly); verdict != matcherLoads {
+			t.Errorf("Rust-valid matcher %q: verdict %d (%s), want loads", rustOnly, verdict, reason)
+		}
+	}
+	t.Logf("%d of %d matchers settled", settled, len(cases))
+}
+
+func TestAuditCodexTrustUnsureMatcherKeepsRowUnknown(t *testing.T) {
+	s := newTrustScenario(t, false)
+	report := s.audit()
+	item := find(t, report, byCommand("unsure matcher"), "hook under a matcher RE2 cannot check")
+	if item.State != StateUnknown || item.Trust.Status != TrustUnknown {
+		t.Fatalf("unsure matcher hook = state %q trust %q, want unknown", item.State, item.Trust.Status)
+	}
+	var diagnosed bool
+	for _, diagnostic := range report.Diagnostics {
+		diagnosed = diagnosed || (diagnostic.Code == "unverified-matcher" && strings.Contains(diagnostic.Message, item.Trust.Key))
+	}
+	if !diagnosed {
+		t.Fatalf("diagnostics = %+v, want unverified-matcher", report.Diagnostics)
+	}
+}
+
+func TestAuditCodexTrustUnreadablePluginFileIsSourceError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads files regardless of permissions")
+	}
+	s := newTrustScenario(t, false)
+	secret := s.write(filepath.Join(s.demo, "secret.txt"), "unreadable\n")
+	if err := os.Chmod(secret, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(secret, 0o644) })
+	report := s.audit()
+	if report.Complete {
+		t.Fatal("report complete although a plugin file could not be read")
+	}
+	if source := sourceState(t, report, s.demo); source.Kind != "plugin-content" || source.State != SourceError {
+		t.Fatalf("plugin content source = %+v, want plugin-content error", source)
+	}
+	absent(t, report, func(item Item) bool { return item.Source.Plugin == "demo@mkt" }, "hook of a plugin the audit could not hash")
+	find(t, report, byCommand("echo a"), "surviving user hook")
 }

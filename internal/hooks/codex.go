@@ -48,6 +48,11 @@ type codexPluginState struct {
 // config.toml hooks, and installed plugins. UserHooksTarget is the user
 // hooks.json; CODEX_HOME is its parent. Approvals and enabled flags live in
 // the user config's [hooks.state].
+//
+// Options.UserHome is Codex run without CODEX_HOME: Codex 0.172.0 then
+// takes $HOME/.codex as given, so [hooks.state] keys and .hook-trust names
+// keep any symlink in UserHome. A CODEX_HOME override, which Codex
+// canonicalizes, is not an audit input (utils/home-dir find_codex_home).
 func readCodex(a *audit, definition client.Definition) {
 	userHooks, _, _ := a.options.Clients.UserHooks(a.options.UserHome, definition.ID)
 	codexHome := filepath.Dir(userHooks)
@@ -225,17 +230,28 @@ func (a *audit) codexItems(clientID client.ID, scan *codexScan, events hookEvent
 		handler := group.Hooks[item.Position.Handler]
 		key := fmt.Sprintf("%s:%s:%d:%d", keySource, snakeCase(item.Event), item.Position.Group, item.Position.Handler)
 		scan.declared[key] = true
+		verdict, reason := matcherLoads, ""
+		if spec := codexEvents[item.Event]; spec.matches && group.Matcher != nil {
+			verdict, reason = codexMatcherVerdict(*group.Matcher)
+		}
+		if verdict == matcherSkipped {
+			a.diagnose(clientID, "skipped-hook", item.Source.Path, fmt.Sprintf("Codex skips hook %s: its group matcher %q is not a valid regex: %s", key, *group.Matcher, reason))
+			continue
+		}
 		declaration, err := codexDeclaration(item.Event, group.Matcher, handler)
 		if err != nil {
 			a.diagnose(clientID, "skipped-hook", item.Source.Path, fmt.Sprintf("Codex skips hook %s: %v", key, err))
 			continue
+		}
+		if verdict == matcherUnsure {
+			a.diagnose(clientID, "unverified-matcher", item.Source.Path, fmt.Sprintf("cannot tell whether Codex loads hook %s: its group matcher %q may not compile (%s)", key, *group.Matcher, reason))
 		}
 		builtin := plugin != nil && codexBuiltinHook(plugin.id, item.Event, group.Matcher, handler)
 		if plugin != nil && !builtin && a.codexPluginContent(clientID, plugin) != nil {
 			continue
 		}
 		item.Trust = &Trust{Key: key}
-		item.codex = &codexTrustInput{declaration: declaration, plugin: plugin, builtin: builtin}
+		item.codex = &codexTrustInput{declaration: declaration, plugin: plugin, builtin: builtin, unsureMatcher: verdict == matcherUnsure}
 		items = append(items, item)
 	}
 	return items

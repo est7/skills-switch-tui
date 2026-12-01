@@ -14,7 +14,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -93,17 +92,15 @@ type codexHandler struct {
 }
 
 // codexDeclaration returns the trusted_hash Codex computes for a handler
-// decodeCodexHandler decoded, of event in a group with matcher. It returns an error for a handler Codex
-// skips at load and never lists or runs: a group
-// whose matcher does not compile, an empty command, an MCP tool on
-// SessionEnd or without a server and tool, and prompt and agent hooks.
+// decodeCodexHandler decoded, of event in a group with matcher. It returns
+// an error for a handler Codex skips at load and never lists or runs: an
+// empty command, an MCP tool on SessionEnd or without a server and tool,
+// and prompt and agent hooks. Whether the matcher compiles is
+// codexMatcherVerdict's call.
 func codexDeclaration(event string, matcher *string, handler hookHandler) (string, error) {
 	spec := codexEvents[event]
 	if !spec.matches {
 		matcher = nil
-	}
-	if matcher != nil && !codexMatcherCompiles(*matcher) {
-		return "", fmt.Errorf("its group matcher %q is not a valid regex", *matcher)
 	}
 	fields := handler.codex
 	var normalized map[string]any
@@ -147,19 +144,6 @@ func codexDeclaration(event string, matcher *string, handler hookHandler) (strin
 	sum := sha256.Sum256(buffer.Bytes())
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
-
-// codexMatcherCompiles is HookMatcher::new succeeding: "", "*", or a plain
-// name list match as they are; anything else must compile as a regex (Go's
-// RE2 syntax stands in for Rust's regex crate, which it nearly matches).
-func codexMatcherCompiles(matcher string) bool {
-	if matcher == "" || matcher == "*" || codexPlainMatcher.MatchString(matcher) {
-		return true
-	}
-	_, err := regexp.Compile(matcher)
-	return err == nil
-}
-
-var codexPlainMatcher = regexp.MustCompile(`^[A-Za-z0-9_|]+$`)
 
 // codexNumber is a number in an MCP hook's input, as the text Codex's
 // serde_json keeps for it. Codex builds serde_json with arbitrary_precision,
@@ -395,6 +379,10 @@ func codexBuiltinHook(pluginID, event string, matcher *string, handler hookHandl
 	return false
 }
 
+// errCodexUnsupportedEntry marks a plugin Codex refuses to fingerprint
+// because of what it holds, as opposed to a file it could not read.
+var errCodexUnsupportedEntry = errors.New("unsupported plugin entry")
+
 // codexPluginContentHash fingerprints an installed plugin as pinned Codex
 // engine/plugin_fingerprint.rs plugin_content_hash does: every entry in
 // name order, depth first, as its length-prefixed relative path and either
@@ -408,7 +396,7 @@ func codexPluginContentHash(root string) (string, error) {
 		return "", err
 	}
 	if !info.IsDir() {
-		return "", errors.New("plugin root is not a directory")
+		return "", fmt.Errorf("%w: plugin root is not a directory", errCodexUnsupportedEntry)
 	}
 	digest := sha256.New()
 	digest.Write([]byte("codex-plugin-bundle-v1"))
@@ -443,7 +431,7 @@ func codexPluginContentHash(root string) (string, error) {
 				return "", err
 			}
 		default:
-			return "", fmt.Errorf("unsupported plugin entry type: %s", path)
+			return "", fmt.Errorf("%w type: %s", errCodexUnsupportedEntry, path)
 		}
 	}
 	return "sha256:" + hex.EncodeToString(digest.Sum(nil)), nil
@@ -521,13 +509,19 @@ type codexPlugin struct {
 
 // codexPluginContent hashes the plugin's contents the first time a hook of
 // it needs them, as Codex's listing does, and reports a plugin it cannot
-// hash: Codex then skips every hook of it but built-in ones.
+// hash: Codex then skips every hook of it but built-in ones. A plugin
+// holding an entry Codex does not fingerprint (a symlink) is a diagnostic;
+// a file the audit could not read is also a source error, since the audit
+// could not tell what Codex sees.
 func (a *audit) codexPluginContent(clientID client.ID, plugin *codexPlugin) error {
 	if !plugin.hashed {
 		plugin.hashed = true
 		plugin.content, plugin.contentErr = codexPluginContentHash(plugin.root)
 		if plugin.contentErr != nil {
 			a.diagnose(clientID, "plugin-unhashable", plugin.root, fmt.Sprintf("Codex skips plugin %s's hooks, built-in ones aside: it cannot hash the plugin's contents: %v", plugin.id, plugin.contentErr))
+			if !errors.Is(plugin.contentErr, errCodexUnsupportedEntry) {
+				a.source(clientID, "plugin-content", plugin.root, SourceError, plugin.contentErr)
+			}
 		}
 	}
 	return plugin.contentErr
@@ -540,6 +534,9 @@ type codexTrustInput struct {
 	declaration string
 	plugin      *codexPlugin
 	builtin     bool
+	// unsureMatcher is set when the audit cannot tell whether Codex
+	// compiles the group's matcher, and so whether it loads the hook.
+	unsureMatcher bool
 }
 
 // codexScan records, while Codex sources are read, every [hooks.state] key
@@ -590,6 +587,14 @@ func (r *codexTrustResolver) resolve(item *Item) {
 		item.markUnknown()
 		return
 	}
+	if input.unsureMatcher {
+		// Codex may not load the hook at all, so neither its trust nor
+		// its state can be told.
+		item.Trust.Status = TrustUnknown
+		item.markUnknown()
+		r.applyEnabled(item)
+		return
+	}
 	if input.builtin {
 		// Codex runs allowlisted bundled hooks as trusted whatever
 		// [hooks.state] says (hook_enabled, hook_trust_status).
@@ -597,9 +602,7 @@ func (r *codexTrustResolver) resolve(item *Item) {
 		return
 	}
 	state, approved := r.user.state[item.Trust.Key]
-	if state.Enabled != nil && !*state.Enabled {
-		item.disable(Cause{Setting: fmt.Sprintf("hooks.state.%q.enabled", item.Trust.Key), Value: "false", Path: r.user.path})
-	}
+	r.applyEnabled(item)
 	switch {
 	case !approved || state.TrustedHash == nil:
 		item.Trust.Status = TrustUntrusted
@@ -611,6 +614,13 @@ func (r *codexTrustResolver) resolve(item *Item) {
 		item.Trust.Status = codexMatch(*state.TrustedContentHash == input.plugin.content)
 	default:
 		r.resolveLegacy(item, input.plugin)
+	}
+}
+
+// applyEnabled applies the item's [hooks.state] enabled = false override.
+func (r *codexTrustResolver) applyEnabled(item *Item) {
+	if state := r.user.state[item.Trust.Key]; state.Enabled != nil && !*state.Enabled {
+		item.disable(Cause{Setting: fmt.Sprintf("hooks.state.%q.enabled", item.Trust.Key), Value: "false", Path: r.user.path})
 	}
 }
 
