@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"text/tabwriter"
 
@@ -134,7 +133,8 @@ func resolveAuditProject(configured string, translator i18n.Translator) (string,
 // renderHooksAudit writes the human view: one table per client, then the
 // sources that could not be read and the diagnostics. It names what each
 // hook runs without printing its command line, URL, or body, which can
-// carry credentials; --json carries the native fields.
+// carry credentials, and passes every config-derived cell through
+// humanText; --json carries the native fields.
 func renderHooksAudit(out io.Writer, report hooks.Report, paths auditPaths, translator i18n.Translator) error {
 	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	items := map[client.ID][]hooks.Item{}
@@ -158,7 +158,7 @@ func renderHooksAudit(out io.Writer, report hooks.Report, paths auditPaths, tran
 		if index > 0 {
 			fmt.Fprintln(writer)
 		}
-		fmt.Fprintf(writer, "%s\n", strings.ToUpper(string(id)))
+		fmt.Fprintf(writer, "%s\n", humanText(strings.ToUpper(string(id))))
 		if len(items[id]) == 0 {
 			fmt.Fprintf(writer, "  %s\n", translator.Text(i18n.HooksAuditNoHooks))
 			continue
@@ -173,9 +173,8 @@ func renderHooksAudit(out io.Writer, report hooks.Report, paths auditPaths, tran
 			if item.Trust != nil {
 				trust = string(item.Trust.Status)
 			}
-			fmt.Fprintf(writer, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				item.Scope, hookSourceLabel(item.Source, paths), hookEventLabel(item), item.Type,
-				hookTarget(item, paths), item.Owner, item.State, trust, hookReasons(item.DisabledBy))
+			humanRow(writer, string(item.Scope), hookSourceLabel(item.Source, paths), hookEventLabel(item), string(item.Type),
+				hookTarget(item, paths), string(item.Owner), string(item.State), trust, hookReasons(item.DisabledBy))
 		}
 	}
 	var errored []hooks.Source
@@ -188,7 +187,7 @@ func renderHooksAudit(out io.Writer, report hooks.Report, paths auditPaths, tran
 		fmt.Fprintf(writer, "\n%s\n  %s\t%s\t%s\n", translator.Text(i18n.HooksAuditSourceErrors),
 			translator.Text(i18n.ClientHeader), translator.Text(i18n.PathHeader), translator.Text(i18n.HookErrorHeader))
 		for _, source := range errored {
-			fmt.Fprintf(writer, "  %s\t%s\t%s\n", source.Client, paths.short(source.Path), source.Error)
+			humanRow(writer, string(source.Client), paths.short(source.Path), humanError(source.Error))
 		}
 	}
 	if len(report.Diagnostics) > 0 {
@@ -199,7 +198,7 @@ func renderHooksAudit(out io.Writer, report hooks.Report, paths auditPaths, tran
 			if diagnostic.Path != "" {
 				path = paths.short(diagnostic.Path)
 			}
-			fmt.Fprintf(writer, "  %s\t%s\t%s\t%s\n", diagnostic.Client, diagnostic.Code, path, diagnostic.Message)
+			humanRow(writer, string(diagnostic.Client), diagnostic.Code, path, diagnostic.Message)
 		}
 	}
 	fmt.Fprintf(writer, "\n%s\n", translator.Text(i18n.HooksAuditSummary, len(report.Items),
@@ -235,11 +234,10 @@ func hookEventLabel(item hooks.Item) string {
 	return item.Event + " (" + *item.Matcher + ")"
 }
 
-var envAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
-
 // hookTarget names what an item runs without what it is given: the
-// executable or module of a command, skipping environment assignments and
-// arguments; the host of an HTTP hook; an MCP tool's server and tool; the
+// executable or module of a command, without its environment assignments
+// and arguments, or a placeholder when only the shell could tell; the host
+// of an HTTP hook; an MCP tool's server and tool; the
 // catalog file of a legacy projection.
 func hookTarget(item hooks.Item, paths auditPaths) string {
 	switch item.Type {
@@ -247,12 +245,13 @@ func hookTarget(item hooks.Item, paths auditPaths) string {
 		if item.Command == "" && item.Source.Target != "" {
 			return paths.short(item.Source.Target)
 		}
-		for _, field := range strings.Fields(item.Command) {
-			if envAssignment.MatchString(field) {
-				continue
-			}
-			return paths.short(strings.Trim(field, `'"`))
+		if item.Command == "" {
+			return "-"
 		}
+		if executable, ok := shellExecutable(item.Command); ok {
+			return paths.short(executable)
+		}
+		return shellPlaceholder
 	case hooks.TypeHTTP:
 		if parsed, err := url.Parse(item.URL); err == nil && parsed.Host != "" {
 			return parsed.Host
@@ -290,4 +289,12 @@ func (p auditPaths) short(path string) string {
 		return "~" + separator + relative
 	}
 	return path
+}
+
+// humanRow writes one indented table row, each cell made safe to print.
+func humanRow(writer io.Writer, cells ...string) {
+	for index, cell := range cells {
+		cells[index] = humanText(cell)
+	}
+	fmt.Fprintf(writer, "  %s\n", strings.Join(cells, "\t"))
 }

@@ -314,3 +314,111 @@ func TestUserResourceHooksListJSONGolden(t *testing.T) {
 		t.Fatalf("hooks list --json changed:\n%s", stdout)
 	}
 }
+
+func TestHooksAuditShellExecutableNamesOnlyTheProgram(t *testing.T) {
+	for _, tt := range []struct {
+		command string
+		want    string
+		ok      bool
+	}{
+		{command: "notify --key s3cret", want: "notify", ok: true},
+		{command: "API_TOKEN='dummy REVIEW_ENV_SUFFIX' notify --flag DUMMY_ARG", want: "notify", ok: true},
+		{command: `A="x \" y" B=c\ d  '/opt/my tools/run' arg`, want: "/opt/my tools/run", ok: true},
+		{command: `"/usr/bin/env" -i`, want: "/usr/bin/env", ok: true},
+		{command: `./hook\ name.sh`, want: "./hook name.sh", ok: true},
+		{command: "sh -c 'curl -H \"Authorization: s3cret\" x'", want: "sh", ok: true},
+		{command: "TOKEN='unclosed notify", ok: false},
+		{command: "$SECRET_CMD --flag", ok: false},
+		{command: "TOKEN=$(cat key) notify", ok: false},
+		{command: "TOKEN=`cat key` notify", ok: false},
+		{command: `"${HOME}/bin/x"`, ok: false},
+		{command: "a=b; notify", ok: false},
+		{command: "notify|tee", ok: false},
+		{command: "notify>out", ok: false},
+		{command: "notify\nrm", ok: false},
+		{command: "# comment", ok: false},
+		{command: "ONLY=assignment", ok: false},
+		{command: "   ", ok: false},
+	} {
+		got, ok := shellExecutable(tt.command)
+		if ok != tt.ok || got != tt.want {
+			t.Errorf("shellExecutable(%q) = %q, %t; want %q, %t", tt.command, got, ok, tt.want, tt.ok)
+		}
+	}
+}
+
+func TestHooksAuditHumanTextRedactsURLsAndControls(t *testing.T) {
+	for _, tt := range []struct{ in, want string }{
+		{in: "https://ci:s3cret-pw@example.invalid/team/utility.git?token=s3cret-tok#frag", want: "https://example.invalid/team/utility.git"},
+		{in: `configured package "git:https://u:pw@h.invalid/a/b.git?t=1" is not installed`, want: `configured package "git:https://h.invalid/a/b.git" is not installed`},
+		{in: "git:ci:s3cret-pw@example.invalid/team/repo", want: "git:example.invalid/team/repo"},
+		{in: "git@github.com:owner/repo", want: "git@github.com:owner/repo"},
+		{in: "Bash\x1b[0m", want: "Bash"},
+		{in: "a\tb\nc\x00d\u009be", want: `a\x09b\x0ac\x00d\x9be`},
+		{in: `projects["/p"].trust_level`, want: `projects["/p"].trust_level`},
+	} {
+		if got := humanText(tt.in); got != tt.want {
+			t.Errorf("humanText(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	got := humanError(`parse config: toml: line 3 (last key "hooks.Stop.hooks.command"): expected value but found "ReviewTomlSecret" instead`)
+	if want := `parse config: toml: line 3 (last key "…"): expected value but found "…" instead`; got != want {
+		t.Errorf("humanError() = %q, want %q", got, want)
+	}
+}
+
+// TestHooksAuditHumanViewNeverPrintsSecretsOrControls feeds the audit
+// commands, package URLs, malformed config, and matchers that carry
+// credentials and terminal escapes, and checks none reaches the human view
+// while --json keeps the native values.
+func TestHooksAuditHumanViewNeverPrintsSecretsOrControls(t *testing.T) {
+	f, base := auditFixture(t, false)
+	write := func(path, contents string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(f.Home, ".claude", "settings.json"), `{"hooks": {
+  "PreToolUse": [{"matcher": "Bash\u001b[0m", "hooks": [
+    {"type": "command", "command": "API_TOKEN='dummy REVIEW_ENV_SUFFIX' notify --flag DUMMY_ARG"},
+    {"type": "command", "command": "TOKEN='UNCLOSED_SECRET notify"},
+    {"type": "command", "command": "sh -c 'curl -H SH_C_SECRET'"},
+    {"type": "command", "command": "$SECRET_CMD --flag VAR_ARG"}
+  ]}]
+}}`)
+	write(filepath.Join(f.Home, ".codex", "config.toml"), "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ncommand = ReviewTomlSecret\n")
+	secretURL := "https://ci:s3cret-pw@example.invalid/team/utility.git?token=s3cret-tok"
+	write(filepath.Join(f.Home, ".pi", "agent", "settings.json"), `{"packages": ["`+secretURL+`", "git:https://ci:s3cret-pw@example.invalid/team/missing.git?token=s3cret-tok"]}`)
+	write(filepath.Join(f.Home, ".pi", "agent", "git", "example.invalid", "team", "utility", "extensions", "x.ts"), "export default () => {}\n")
+
+	human, _, err := runSplit(t, append(base, "--lang", "en", "hooks", "audit")...)
+	if ExitCode(err) != ExitIncomplete {
+		t.Fatalf("exit code = %d (err %v), want %d", ExitCode(err), err, ExitIncomplete)
+	}
+	for _, leak := range []string{"REVIEW_ENV_SUFFIX", "DUMMY_ARG", "UNCLOSED_SECRET", "SH_C_SECRET", "SECRET_CMD", "VAR_ARG", "ReviewTomlSecret", "s3cret-pw", "s3cret-tok", hookstest.SecretArgument} {
+		if strings.Contains(human, leak) {
+			t.Errorf("human view leaks %q:\n%s", leak, human)
+		}
+	}
+	for _, r := range human {
+		if (r < 0x20 && r != '\n') || (r >= 0x7f && r <= 0x9f) {
+			t.Fatalf("human view holds control character %U:\n%q", r, human)
+		}
+	}
+	for _, want := range []string{"notify", shellPlaceholder, "https://example.invalid/team/utility.git", "PreToolUse (Bash)", `(last key "…")`} {
+		if !strings.Contains(human, want) {
+			t.Errorf("human view lacks %q:\n%s", want, human)
+		}
+	}
+
+	raw, _, _ := runSplit(t, append(base, "hooks", "audit", "--json")...)
+	for _, native := range []string{`Bash\u001b[0m`, "REVIEW_ENV_SUFFIX", secretURL, "ReviewTomlSecret"} {
+		if !strings.Contains(raw, native) {
+			t.Errorf("--json lost the native value %q", native)
+		}
+	}
+}
