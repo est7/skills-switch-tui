@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,11 +12,12 @@ import (
 )
 
 // claudeSettings is the part of a Claude Code settings file that decides
-// which hooks run.
+// which hooks run. enabledPlugins values are Booleans; any other value makes
+// the settings file malformed.
 type claudeSettings struct {
-	Hooks           map[string][]hookGroup `json:"hooks"`
-	DisableAllHooks *bool                  `json:"disableAllHooks"`
-	EnabledPlugins  map[string]any         `json:"enabledPlugins"`
+	Hooks           hookEvents      `json:"hooks"`
+	DisableAllHooks *bool           `json:"disableAllHooks"`
+	EnabledPlugins  map[string]bool `json:"enabledPlugins"`
 }
 
 type claudeSettingsLayer struct {
@@ -23,6 +25,14 @@ type claudeSettingsLayer struct {
 	path     string
 	settings claudeSettings
 	read     bool
+}
+
+// claudeHooksFile is a Claude plugin hook file: the event map under a
+// "hooks" key, and runtime modules whose events are only known when they
+// load.
+type claudeHooksFile struct {
+	Hooks   hookEvents `json:"hooks"`
+	Modules []string   `json:"modules"`
 }
 
 type claudeInstalledPlugins struct {
@@ -52,14 +62,14 @@ func readClaude(a *audit, definition client.Definition) {
 	}
 	for index := range layers {
 		layer := &layers[index]
-		layer.read = a.readJSON(definition.ID, "settings", layer.path, &layer.settings)
+		layer.read = a.readJSON(definition.ID, "settings", layer.path, false, &layer.settings) == SourceRead
 	}
 	kill := claudeDisableAllHooks(layers)
 	for _, layer := range layers {
 		if !layer.read {
 			continue
 		}
-		items := hooksFile{Hooks: layer.settings.Hooks}.items(Item{
+		items := layer.settings.Hooks.items(Item{
 			Client: definition.ID,
 			Scope:  layer.scope,
 			Source: ItemSource{Kind: "settings", Path: layer.path},
@@ -97,13 +107,13 @@ func applyKill(items []Item, kill *Cause) []Item {
 	return items
 }
 
-// readClaudePlugins audits the active installation of every plugin that
-// applies to this project. installed_plugins.json names the active version;
-// other cached versions are reported as diagnostics, not items.
+// readClaudePlugins audits the installation of every plugin that applies to
+// this project, which installed_plugins.json names, then reports every
+// other cached version as a diagnostic.
 func (a *audit) readClaudePlugins(clientID client.ID, configDir string, layers []claudeSettingsLayer, kill *Cause) {
 	pluginsDir := filepath.Join(configDir, "plugins")
 	var installed claudeInstalledPlugins
-	if !a.readJSON(clientID, "installed-plugins", filepath.Join(pluginsDir, "installed_plugins.json"), &installed) {
+	if a.readJSON(clientID, "installed-plugins", filepath.Join(pluginsDir, "installed_plugins.json"), false, &installed) == SourceError {
 		return
 	}
 	names := make([]string, 0, len(installed.Plugins))
@@ -111,18 +121,18 @@ func (a *audit) readClaudePlugins(clientID client.ID, configDir string, layers [
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	recorded := map[string]bool{}
 	for _, name := range names {
-		active := map[string]bool{}
 		for _, install := range installed.Plugins[name] {
+			recorded[canonical(install.InstallPath)] = true
 			scope, applies := a.claudeInstallScope(install)
 			if !applies {
 				continue
 			}
-			active[canonical(install.InstallPath)] = true
 			a.readClaudePlugin(clientID, name, install, scope, layers, kill)
 		}
-		a.claudeCacheOnly(clientID, pluginsDir, name, active)
 	}
+	a.claudeCacheOnly(clientID, filepath.Join(pluginsDir, "cache"), recorded)
 }
 
 // claudeInstallScope reports whether an installation record applies to this
@@ -140,14 +150,10 @@ func (a *audit) claudeInstallScope(install claudeInstall) (Scope, bool) {
 	}
 }
 
+// readClaudePlugin reads a plugin's hooks: the optional default
+// hooks/hooks.json merged with whatever the manifest's "hooks" declares.
 func (a *audit) readClaudePlugin(clientID client.ID, name string, install claudeInstall, scope Scope, layers []claudeSettingsLayer, kill *Cause) {
 	root := install.InstallPath
-	manifestPath := filepath.Join(root, ".claude-plugin", "plugin.json")
-	refs, inline := a.readPluginManifest(clientID, manifestPath)
-	files := []string{filepath.Join(root, "hooks", "hooks.json")}
-	for _, ref := range refs {
-		files = appendUnique(files, filepath.Join(root, filepath.FromSlash(ref)))
-	}
 	base := Item{
 		Client: clientID,
 		Scope:  ScopePlugin,
@@ -155,22 +161,30 @@ func (a *audit) readClaudePlugin(clientID client.ID, name string, install claude
 		State:  StateEnabled,
 		Source: ItemSource{Plugin: name, Version: install.Version},
 	}
-	var items []Item
-	for _, file := range files {
-		var declared hooksFile
-		if !a.readJSON(clientID, "plugin-hooks", file, &declared) {
-			continue
+	defaultFile := filepath.Join(root, "hooks", "hooks.json")
+	items := a.readClaudeHookFile(clientID, defaultFile, false, base)
+
+	manifestPath := filepath.Join(root, ".claude-plugin", "plugin.json")
+	if raw, ok := a.readManifest(clientID, manifestPath); ok {
+		refs, inline, problems := claudeManifestHooks(raw)
+		for _, ref := range refs {
+			path, _, valid := pluginRef(root, ref)
+			if !valid {
+				problems = append(problems, fmt.Errorf("hooks path %q escapes the plugin root", ref))
+				continue
+			}
+			if filepath.Clean(path) == filepath.Clean(defaultFile) {
+				continue
+			}
+			items = append(items, a.readClaudeHookFile(clientID, path, true, base)...)
 		}
-		fileBase := base
-		fileBase.Source.Kind = "plugin-hooks"
-		fileBase.Source.Path = file
-		items = append(items, declared.items(fileBase)...)
-	}
-	if inline != nil {
+		a.recordManifest(clientID, manifestPath, problems)
 		inlineBase := base
 		inlineBase.Source.Kind = "plugin-manifest"
 		inlineBase.Source.Path = manifestPath
-		items = append(items, inline.items(inlineBase)...)
+		for _, events := range inline {
+			items = append(items, events.items(inlineBase)...)
+		}
 	}
 	if cause := claudePluginDisabled(name, scope, layers); cause != nil {
 		for index := range items {
@@ -180,9 +194,60 @@ func (a *audit) readClaudePlugin(clientID client.ID, name string, install claude
 	a.add(applyKill(items, kill)...)
 }
 
+// readClaudeHookFile reads one plugin hook file. A file the manifest names
+// is required; the default location is optional.
+func (a *audit) readClaudeHookFile(clientID client.ID, path string, required bool, base Item) []Item {
+	var declared claudeHooksFile
+	if a.readJSON(clientID, "plugin-hooks", path, required, &declared) != SourceRead {
+		return nil
+	}
+	base.Source.Kind = "plugin-hooks"
+	base.Source.Path = path
+	items := declared.Hooks.items(base)
+	for _, module := range declared.Modules {
+		item := base
+		item.Event = EventUnknown
+		item.Type = TypeModule
+		item.Command = module
+		items = append(items, item)
+	}
+	return items
+}
+
+// claudeManifestHooks decodes a Claude plugin manifest's "hooks": a file
+// path, an inline event map (no "hooks" wrapper), or an array mixing both.
+// It keeps every valid entry and reports each invalid one.
+func claudeManifestHooks(raw json.RawMessage) ([]string, []hookEvents, []error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil, nil
+	}
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		entries = []json.RawMessage{raw}
+	}
+	var refs []string
+	var inline []hookEvents
+	var problems []error
+	for index, entry := range entries {
+		var path string
+		if json.Unmarshal(entry, &path) == nil {
+			refs = append(refs, path)
+			continue
+		}
+		var events hookEvents
+		if err := json.Unmarshal(entry, &events); err != nil {
+			problems = append(problems, fmt.Errorf("hooks[%d] must be a path or an event map: %w", index, err))
+			continue
+		}
+		inline = append(inline, events)
+	}
+	return refs, inline, problems
+}
+
 // claudePluginDisabled returns why a plugin is off: the most specific
 // settings layer that names it in enabledPlugins decides, and an installed
-// plugin no layer names is off.
+// plugin no layer names is off. Claude Code 2.1.332 lists such a plugin as
+// disabled whatever its manifest defaultEnabled says.
 func claudePluginDisabled(name string, scope Scope, layers []claudeSettingsLayer) *Cause {
 	setting := fmt.Sprintf("enabledPlugins[%q]", name)
 	for index := len(layers) - 1; index >= 0; index-- {
@@ -190,11 +255,11 @@ func claudePluginDisabled(name string, scope Scope, layers []claudeSettingsLayer
 		if !layer.read {
 			continue
 		}
-		value, ok := layer.settings.EnabledPlugins[name]
+		enabled, ok := layer.settings.EnabledPlugins[name]
 		if !ok {
 			continue
 		}
-		if enabled, isBool := value.(bool); isBool && !enabled {
+		if !enabled {
 			return &Cause{Setting: setting, Value: "false", Path: layer.path}
 		}
 		return nil
@@ -208,35 +273,22 @@ func claudePluginDisabled(name string, scope Scope, layers []claudeSettingsLayer
 	return &Cause{Setting: setting, Value: "unset", Path: path}
 }
 
-// claudeCacheOnly reports cached versions of a plugin that no applying
-// installation points at; Claude Code does not load them.
-func (a *audit) claudeCacheOnly(clientID client.ID, pluginsDir, name string, active map[string]bool) {
-	plugin, marketplace, ok := strings.Cut(name, "@")
-	if !ok {
-		return
-	}
-	cacheDir := filepath.Join(pluginsDir, "cache", marketplace, plugin)
-	entries, err := os.ReadDir(cacheDir)
+// claudeCacheOnly reports every cached plugin version that no installation
+// record points at; Claude Code does not load them. The cache is laid out
+// as <marketplace>/<plugin>/<version>.
+func (a *audit) claudeCacheOnly(clientID client.ID, cacheDir string, recorded map[string]bool) {
+	versions, err := filepath.Glob(filepath.Join(cacheDir, "*", "*", "*"))
 	if err != nil {
 		return
 	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
+	sort.Strings(versions)
+	for _, path := range versions {
+		if info, statErr := os.Stat(path); statErr != nil || !info.IsDir() || recorded[canonical(path)] {
 			continue
 		}
-		path := filepath.Join(cacheDir, entry.Name())
-		if active[canonical(path)] {
-			continue
-		}
-		a.diagnose(clientID, "cache-only-version", path, fmt.Sprintf("plugin %s version %s is cached but not installed; Claude Code does not load it", name, entry.Name()))
+		rel, _ := filepath.Rel(cacheDir, path)
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		name := parts[1] + "@" + parts[0]
+		a.diagnose(clientID, "cache-only-version", path, fmt.Sprintf("plugin %s version %s is cached but not installed; Claude Code does not load it", name, parts[2]))
 	}
-}
-
-func appendUnique(paths []string, path string) []string {
-	for _, existing := range paths {
-		if filepath.Clean(existing) == filepath.Clean(path) {
-			return paths
-		}
-	}
-	return append(paths, path)
 }

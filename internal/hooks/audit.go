@@ -118,62 +118,68 @@ func (a *audit) add(items ...Item) {
 	a.report.Items = append(a.report.Items, items...)
 }
 
-// readJSON reads an optional JSON source into target and records it. It
-// reports whether target holds the file's contents.
-func (a *audit) readJSON(clientID client.ID, kind, path string, target any) bool {
-	data, ok := a.readFile(clientID, kind, path)
-	if !ok {
-		return false
+// readJSON reads a JSON source into target, records it, and returns its
+// state. A missing file is absent unless required says the source was
+// declared, which makes it an error.
+func (a *audit) readJSON(clientID client.ID, kind, path string, required bool, target any) SourceState {
+	data, state := a.readFile(clientID, kind, path, required)
+	if state != SourceRead {
+		return state
 	}
 	if err := json.Unmarshal(data, target); err != nil {
 		a.source(clientID, kind, path, SourceError, fmt.Errorf("parse %s: %w", kind, err))
-		return false
+		return SourceError
 	}
 	a.source(clientID, kind, path, SourceRead, nil)
-	return true
+	return SourceRead
 }
 
-// readFile reads an optional source. A missing file is recorded as absent;
-// any other failure makes the report incomplete.
-func (a *audit) readFile(clientID client.ID, kind, path string) ([]byte, bool) {
+// readFile reads a source without recording a successful read, so the
+// caller can still reject what it holds. A missing optional file is
+// recorded as absent; a missing required file or any other failure is
+// recorded as an error, which makes the report incomplete.
+func (a *audit) readFile(clientID client.ID, kind, path string, required bool) ([]byte, SourceState) {
 	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) && !required {
 		a.source(clientID, kind, path, SourceAbsent, nil)
-		return nil, false
+		return nil, SourceAbsent
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		a.source(clientID, kind, path, SourceError, errors.New("declared file does not exist"))
+		return nil, SourceError
 	}
 	if err != nil {
 		a.source(clientID, kind, path, SourceError, err)
+		return nil, SourceError
+	}
+	return data, SourceRead
+}
+
+// readManifest reads an optional plugin manifest's raw "hooks" value. A
+// manifest that is not JSON is an error and declares nothing.
+func (a *audit) readManifest(clientID client.ID, path string) (json.RawMessage, bool) {
+	data, state := a.readFile(clientID, "plugin-manifest", path, false)
+	if state != SourceRead {
 		return nil, false
 	}
-	return data, true
-}
-
-type pluginManifest struct {
-	Name    string          `json:"name"`
-	Version string          `json:"version"`
-	Hooks   json.RawMessage `json:"hooks"`
-}
-
-// readPluginManifest reads a plugin manifest's hook declaration: hook file
-// paths relative to the plugin root, an inline hooks object, or neither. A
-// malformed manifest or hooks value is a source error.
-func (a *audit) readPluginManifest(clientID client.ID, path string) ([]string, *hooksFile) {
-	data, ok := a.readFile(clientID, "plugin-manifest", path)
-	if !ok {
-		return nil, nil
+	var manifest struct {
+		Hooks json.RawMessage `json:"hooks"`
 	}
-	var manifest pluginManifest
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		a.source(clientID, "plugin-manifest", path, SourceError, fmt.Errorf("parse plugin-manifest: %w", err))
-		return nil, nil
+		return nil, false
 	}
-	refs, inline, err := pluginHookRefs(manifest.Hooks)
-	if err != nil {
-		a.source(clientID, "plugin-manifest", path, SourceError, err)
-		return nil, nil
+	return manifest.Hooks, true
+}
+
+// recordManifest records a manifest that was read, as an error when its
+// hooks declaration had problems.
+func (a *audit) recordManifest(clientID client.ID, path string, problems []error) {
+	if len(problems) > 0 {
+		a.source(clientID, "plugin-manifest", path, SourceError, errors.Join(problems...))
+		return
 	}
 	a.source(clientID, "plugin-manifest", path, SourceRead, nil)
-	return refs, inline
 }
 
 // legacyProjections reports links under the client's v0.20.0 project hooks

@@ -1,18 +1,15 @@
 package hooks
 
 import (
-	"encoding/json"
-	"errors"
+	"path/filepath"
 	"sort"
+	"strings"
 )
 
-// hooksFile is the hook declaration shape Claude Code and Codex share:
-// settings and hooks.json files, plugin hook files, and inline plugin
-// manifest hooks. Claude plugin hook files may also list runtime modules.
-type hooksFile struct {
-	Hooks   map[string][]hookGroup `json:"hooks"`
-	Modules []string               `json:"modules"`
-}
+// hookEvents is the event map Claude Code and Codex share: event name to
+// matcher groups, each holding handlers. Each client decodes its own file
+// and manifest shapes around it.
+type hookEvents map[string][]hookGroup
 
 type hookGroup struct {
 	Matcher *string       `json:"matcher"`
@@ -28,17 +25,17 @@ type hookHandler struct {
 	Tool    string   `json:"tool"`
 }
 
-// items expands the file into one item per handler, events in name order,
-// followed by one item per module. Every item starts as a copy of base.
-func (f hooksFile) items(base Item) []Item {
-	events := make([]string, 0, len(f.Hooks))
-	for event := range f.Hooks {
+// items expands the map into one positioned item per handler, events in
+// name order. Every item starts as a copy of base.
+func (e hookEvents) items(base Item) []Item {
+	events := make([]string, 0, len(e))
+	for event := range e {
 		events = append(events, event)
 	}
 	sort.Strings(events)
 	var items []Item
 	for _, event := range events {
-		for groupIndex, group := range f.Hooks[event] {
+		for groupIndex, group := range e[event] {
 			for handlerIndex, handler := range group.Hooks {
 				item := base
 				item.Event = event
@@ -54,35 +51,17 @@ func (f hooksFile) items(base Item) []Item {
 			}
 		}
 	}
-	for _, module := range f.Modules {
-		item := base
-		item.Event = EventUnknown
-		item.Type = TypeModule
-		item.Command = module
-		items = append(items, item)
-	}
 	return items
 }
 
-// pluginHookRefs reads a plugin manifest's "hooks" value: a path or a list
-// of paths relative to the plugin root, or an inline hooks-file object.
-func pluginHookRefs(raw json.RawMessage) ([]string, *hooksFile, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil, nil
+// pluginRef resolves a manifest hook file path against the plugin root. It
+// reports false when the path is empty or escapes the root.
+func pluginRef(root, ref string) (string, string, bool) {
+	relative := filepath.Clean(filepath.FromSlash(ref))
+	if ref == "" || relative == "." || filepath.IsAbs(relative) || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", "", false
 	}
-	var path string
-	if json.Unmarshal(raw, &path) == nil {
-		return []string{path}, nil, nil
-	}
-	var paths []string
-	if json.Unmarshal(raw, &paths) == nil {
-		return paths, nil, nil
-	}
-	var inline hooksFile
-	if err := json.Unmarshal(raw, &inline); err != nil {
-		return nil, nil, errors.New("plugin manifest hooks must be a path, a list of paths, or a hooks object")
-	}
-	return nil, &inline, nil
+	return filepath.Join(root, relative), filepath.ToSlash(relative), true
 }
 
 func (it *Item) disable(cause Cause) {

@@ -159,8 +159,8 @@ func TestAuditCodexReportsBundledInlineMCPToolPluginHooks(t *testing.T) {
 	if stop.Source.Version != "26.1027.61615" || stop.Source.Kind != "plugin-manifest" {
 		t.Fatalf("browser hook source = %+v", stop.Source)
 	}
-	if stop.Trust == nil || stop.Trust.Status != TrustUnknown {
-		t.Fatalf("browser hook trust = %+v, want unknown until plugin trust parity", stop.Trust)
+	if want := (Trust{Key: "browser@openai-bundled:plugin.json#hooks[0]:stop:0:0", Status: TrustUntrusted}); stop.Trust == nil || *stop.Trust != want {
+		t.Fatalf("browser hook trust = %+v, want %+v", stop.Trust, want)
 	}
 	assertState(t, stop, StateEnabled)
 	find(t, report, func(item Item) bool {
@@ -276,20 +276,63 @@ func TestAuditCodexMalformedHooksJSONKeepsSurvivingRows(t *testing.T) {
 	find(t, report, byCommand("bark codex"), "surviving plugin hook")
 }
 
-func TestCodexPluginRootPrefersLatestLink(t *testing.T) {
+func TestAuditCodexSelectsActivePluginVersionLikeCodex(t *testing.T) {
 	f := newCodexFixture(t)
-	chrome := filepath.Join(f.home, ".codex", "plugins", "cache", "openai-bundled", "chrome")
-	f.write(filepath.Join(chrome, "1.0.0", "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "old-chrome"}]}]}}`)
-	f.write(filepath.Join(chrome, "2.0.0", "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "new-chrome"}]}]}}`)
-	f.link(filepath.Join(chrome, "2.0.0"), filepath.Join(chrome, "latest"))
-	f.write(f.userConfig, "[plugins.\"chrome@openai-bundled\"]\nenabled = true\n")
+	demo := filepath.Join(f.home, ".codex", "plugins", "cache", "market", "demo")
+	f.write(filepath.Join(demo, "1.9.0", "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "demo-1.9.0"}]}]}}`)
+	f.write(filepath.Join(demo, "1.10.0", "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "demo-1.10.0"}]}]}}`)
+	f.link(filepath.Join(demo, "1.9.0"), filepath.Join(demo, "latest"))
+	f.write(f.userConfig, "[plugins.\"demo@market\"]\nenabled = true\n")
 	report := f.audit(client.Codex)
 
-	newest := find(t, report, byCommand("new-chrome"), "hook from the latest version")
-	if newest.Source.Version != "2.0.0" {
-		t.Fatalf("latest version = %q, want 2.0.0", newest.Source.Version)
+	active := find(t, report, byCommand("demo-1.10.0"), "hook from the highest SemVer version")
+	if active.Source.Version != "1.10.0" || active.Trust.Key != "demo@market:hooks/hooks.json:stop:0:0" {
+		t.Fatalf("active plugin item = %+v trust %+v", active, active.Trust)
 	}
-	absent(t, report, byCommand("old-chrome"), "hook from a superseded version")
+	absent(t, report, byCommand("demo-1.9.0"), "hook from a version Codex does not load, even when latest links it")
+	var stale bool
+	for _, diagnostic := range report.Diagnostics {
+		if diagnostic.Code == "ambiguous-plugin-version" {
+			t.Fatalf("unexpected diagnostic %+v", diagnostic)
+		}
+		if diagnostic.Code == "cache-only-version" && diagnostic.Path == filepath.Join(demo, "1.9.0") {
+			stale = true
+		}
+	}
+	if !stale || !report.Complete {
+		t.Fatalf("complete=%v diagnostics=%+v, want cache-only-version for 1.9.0", report.Complete, report.Diagnostics)
+	}
+
+	f.write(filepath.Join(demo, "nightly", "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "demo-nightly"}]}]}}`)
+	report = f.audit(client.Codex)
+	find(t, report, byCommand("demo-nightly"), "non-SemVer name that sorts last by bytes")
+
+	f.write(filepath.Join(demo, "local", "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "demo-local"}]}]}}`)
+	report = f.audit(client.Codex)
+	if local := find(t, report, byCommand("demo-local"), "hook from the local version"); local.Source.Version != "local" {
+		t.Fatalf("local version = %q", local.Source.Version)
+	}
+	absent(t, report, byCommand("demo-nightly"), "version that sorts above local")
+}
+
+func TestCompareCodexVersionsMatchesCodexOrder(t *testing.T) {
+	for _, ordered := range [][2]string{
+		{"1.9.0", "1.10.0"},
+		{"1.0.0-alpha", "1.0.0"},
+		{"1.0.0-alpha", "1.0.0-alpha.1"},
+		{"1.0.0-alpha.1", "1.0.0-alpha.beta"},
+		{"1.0.0-2", "1.0.0-10"},
+		{"1.0.0", "1.0.0+build"},
+		{"1dc19589", "26.1007.11041"},
+		{"10.0", "9.0"},
+	} {
+		if compareCodexVersions(ordered[0], ordered[1]) >= 0 || compareCodexVersions(ordered[1], ordered[0]) <= 0 {
+			t.Fatalf("want %q < %q", ordered[0], ordered[1])
+		}
+	}
+	if compareCodexVersions("26.1027.61615", "26.1027.61615") != 0 {
+		t.Fatal("equal versions compare unequal")
+	}
 }
 
 func TestSnakeCaseMatchesCodexEventLabels(t *testing.T) {
@@ -303,6 +346,17 @@ func TestSnakeCaseMatchesCodexEventLabels(t *testing.T) {
 	} {
 		if got := snakeCase(event); got != label {
 			t.Fatalf("snakeCase(%q) = %q, want %q", event, got, label)
+		}
+	}
+}
+
+func TestCodexVersionSegmentValidation(t *testing.T) {
+	for name, valid := range map[string]bool{
+		"1.0.0": true, "local": true, "1dc19589": true, "1.0.0+b_1-x": true,
+		"": false, ".": false, "..": false, "1 0": false, "é": false, "a/b": false,
+	} {
+		if got := validCodexVersionSegment(name); got != valid {
+			t.Fatalf("validCodexVersionSegment(%q) = %v, want %v", name, got, valid)
 		}
 	}
 }
