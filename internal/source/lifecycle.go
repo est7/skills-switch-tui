@@ -195,7 +195,9 @@ func (l Lifecycle) Remove(ctx context.Context, source catalog.Source) error {
 	if err != nil {
 		return fmt.Errorf("retire source projections before removal: %w", err)
 	}
-	defer retirement.Commit()
+	// Commit only deletes the retired copies' stashes; a stash it cannot remove
+	// is leftover scratch, not a failed removal, matching executeSlotChanges.
+	defer func() { _ = retirement.Commit() }()
 	if err := l.Manager.Remove(ctx, source); err != nil {
 		if restoreErr := retirement.Restore(); restoreErr != nil {
 			return errors.Join(err, fmt.Errorf("restore source projections after failed removal: %w", restoreErr))
