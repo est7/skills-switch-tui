@@ -90,7 +90,13 @@ func (s *rustPatternScan) translate(pattern string) (string, matcherVerdict, str
 			length, verdict, reason = rustEscape(rest)
 		case '{':
 			length = len(rustCountedRepeat.FindString(rest))
-			if length == 0 {
+			switch {
+			case length > 0:
+			case containsNonASCII(rest[:repeatEnd(rest)]):
+				// The regex crate allows any Unicode whitespace around the
+				// numbers, which the ASCII scan does not model.
+				verdict, reason = matcherUnsure, "a { with non-ASCII text is not modeled"
+			default:
 				verdict, reason = matcherSkipped, "a { that does not start a counted repetition"
 			}
 			written = rustRepeatSpace.ReplaceAllString(rest[:length], "")
@@ -240,7 +246,12 @@ func (s *rustPatternScan) group(pattern string) (int, string, matcherVerdict, st
 		}
 		name := pattern[len(opener) : len(opener)+end]
 		if !rustGroupName(name) {
-			return 0, "", matcherSkipped, "invalid group name " + name
+			if !rustGroupNameASCII(name) {
+				return 0, "", matcherSkipped, "invalid group name " + name
+			}
+			// Only non-ASCII runes fail, and Go's Unicode tables may lag
+			// the regex crate's.
+			return 0, "", matcherUnsure, "group name " + name + " uses Unicode the audit does not model"
 		}
 		if s.names[name] {
 			return 0, "", matcherSkipped, "duplicate group name " + name
@@ -307,20 +318,63 @@ func (s *rustPatternScan) group(pattern string) (int, string, matcherVerdict, st
 	}
 }
 
-// rustGroupName is the regex crate's capture name rule: a Unicode letter
-// or _ first, then Unicode letters and digits, _, ., [, or ].
+// rustGroupName is the regex crate's capture name rule (is_capture_char):
+// _ or an alphabetic rune first, then alphanumeric runes, _, ., [, or ].
+// Rust's char::is_alphabetic is the Unicode Alphabetic property: letters,
+// letter numbers (Nl), and Other_Alphabetic, which holds combining vowel
+// signs such as U+093F; is_alphanumeric adds every number.
 func rustGroupName(name string) bool {
 	if name == "" {
 		return false
 	}
 	for index, r := range name {
-		letter := r == '_' || unicode.IsLetter(r)
-		if index == 0 && !letter {
+		alphabetic := r == '_' || unicode.In(r, unicode.Letter, unicode.Nl, unicode.Other_Alphabetic)
+		if index == 0 && !alphabetic {
 			return false
 		}
-		if !letter && !unicode.IsDigit(r) && !unicode.IsNumber(r) && r != '.' && r != '[' && r != ']' {
+		if !alphabetic && !unicode.IsNumber(r) && r != '.' && r != '[' && r != ']' {
 			return false
 		}
 	}
 	return true
+}
+
+// rustGroupNameASCII applies the capture name rule to the ASCII runes of
+// name only, where Go and the regex crate agree exactly.
+func rustGroupNameASCII(name string) bool {
+	if name == "" {
+		return false
+	}
+	for index := 0; index < len(name); index++ {
+		c := name[index]
+		if c >= 0x80 {
+			continue
+		}
+		letter := c == '_' || (c|0x20 >= 'a' && c|0x20 <= 'z')
+		if index == 0 && !letter {
+			return false
+		}
+		if !letter && (c < '0' || c > '9') && c != '.' && c != '[' && c != ']' {
+			return false
+		}
+	}
+	return true
+}
+
+// repeatEnd is the length of the {...} candidate at the start of pattern:
+// through its first }, or the whole pattern when none closes it.
+func repeatEnd(pattern string) int {
+	if end := strings.IndexByte(pattern, '}'); end >= 0 {
+		return end + 1
+	}
+	return len(pattern)
+}
+
+func containsNonASCII(text string) bool {
+	for index := 0; index < len(text); index++ {
+		if text[index] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }

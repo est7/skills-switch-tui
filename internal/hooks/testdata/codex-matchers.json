@@ -212,5 +212,10 @@
 {"matcher": "(?-u:(?u:é))", "codexLoads": true},
 {"matcher": "(?u:é)", "codexLoads": true},
 {"matcher": "x{ }", "codexLoads": false},
-{"matcher": "x{2 3}", "codexLoads": false}
+{"matcher": "x{2 3}", "codexLoads": false},
+{"matcher": "^(?<कि>Bash)$", "codexLoads": true},
+{"matcher": "(?<Ⅳ>foo)", "codexLoads": true},
+{"matcher": "^Bash{\u00a01}$", "codexLoads": true},
+{"matcher": "x{\u20032}", "codexLoads": true},
+{"matcher": "x{é}", "codexLoads": false}
 ]

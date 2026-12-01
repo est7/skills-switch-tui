@@ -645,6 +645,16 @@ func TestCodexMatcherVerdictMatchesCodex(t *testing.T) {
 	if verdict, _ := codexMatcherVerdict("(?-u:[é])"); verdict == matcherLoads {
 		t.Error(`matcher "(?-u:[é])" loads in the audit, but Codex rejects it`)
 	}
+	// Non-ASCII group names and {...} repeats: Unicode tables or whitespace
+	// the ASCII scan does not model must never drop a hook Codex loads.
+	for _, unicodeValid := range []string{"^(?<कि>Bash)$", "(?<Ⅳ>foo)", "^Bash{\u00a01}$", "x{\u20032}"} {
+		if verdict, reason := codexMatcherVerdict(unicodeValid); verdict == matcherSkipped {
+			t.Errorf("Rust-valid matcher %q: skipped (%s), want loads or unsure", unicodeValid, reason)
+		}
+	}
+	if verdict, reason := codexMatcherVerdict("(?<1é>x)"); verdict != matcherSkipped {
+		t.Errorf(`matcher "(?<1é>x)": verdict %d (%s), want skipped for its ASCII digit first`, verdict, reason)
+	}
 	t.Logf("%d of %d matchers settled", settled, len(cases))
 }
 
