@@ -217,7 +217,7 @@ func hookSourceLabel(source hooks.ItemSource, paths auditPaths) string {
 	case source.Plugin != "":
 		label = source.Plugin
 	case source.Package != "":
-		label = source.Package
+		label = packageLabel(source.Package)
 	case source.Hook != "":
 		return source.Hook + " (" + label + ")"
 	}

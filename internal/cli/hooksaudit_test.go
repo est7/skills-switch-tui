@@ -338,6 +338,11 @@ func TestHooksAuditShellExecutableNamesOnlyTheProgram(t *testing.T) {
 		{command: "notify\nrm", ok: false},
 		{command: "# comment", ok: false},
 		{command: "ONLY=assignment", ok: false},
+		{command: "TOKEN+='ordinary REVIEW_APPEND_VALUE' notify", want: "notify", ok: true},
+		{command: "arr[0]='ARRAY_SECRET' notify", ok: false},
+		{command: "0=secret notify", ok: false},
+		{command: "notify--key=secret", ok: false},
+		{command: `"a=b" notify`, ok: false},
 		{command: "   ", ok: false},
 	} {
 		got, ok := shellExecutable(tt.command)
@@ -356,6 +361,15 @@ func TestHooksAuditHumanTextRedactsURLsAndControls(t *testing.T) {
 		{in: "Bash\x1b[0m", want: "Bash"},
 		{in: "a\tb\nc\x00d\u009be", want: `a\x09b\x0ac\x00d\x9be`},
 		{in: `projects["/p"].trust_level`, want: `projects["/p"].trust_level`},
+		{in: "https://ci:literal'REVIEW_URL_SUFFIX@example.invalid/team/utility.git?token=REVIEW_QUERY", want: "https://example.invalid/team/utility.git"},
+		{in: "ci:literal'sec@host.tld/repo?tok=1", want: "host.tld/repo"},
+		{in: `"https://u:p@h.invalid/x?q=1"`, want: `"https://h.invalid/x"`},
+		{in: "https://u:p@'evil'/x", want: "<redacted-url>"},
+		{in: "://u:p@h/x", want: "<redacted-url>"},
+		{in: "bark-notify@market", want: "bark-notify@market"},
+		{in: "npm:@scope/name@1.2.3", want: "npm:@scope/name@1.2.3"},
+		{in: "Bash\u202eTEXT\u2066", want: `Bash\u202eTEXT\u2066`},
+		{in: "a\u061cb\u200ec\ufeffd\U000e0001", want: `a\u061cb\u200ec\ufeffd\U000e0001`},
 	} {
 		if got := humanText(tt.in); got != tt.want {
 			t.Errorf("humanText(%q) = %q, want %q", tt.in, got, tt.want)
@@ -420,5 +434,83 @@ func TestHooksAuditHumanViewNeverPrintsSecretsOrControls(t *testing.T) {
 		if !strings.Contains(raw, native) {
 			t.Errorf("--json lost the native value %q", native)
 		}
+	}
+}
+
+func TestHooksAuditPackageLabelFailsClosed(t *testing.T) {
+	for _, tt := range []struct{ in, want string }{
+		{in: "https://ci:literal'REVIEW_URL_SUFFIX@example.invalid/team/utility.git?token=REVIEW_QUERY", want: "https://example.invalid/team/utility.git"},
+		{in: "git:https://u:p@example.invalid/a/b.git#ref", want: "git:https://example.invalid/a/b.git"},
+		{in: "git:ci:tok@example.invalid/team/repo", want: "git:example.invalid/team/repo"},
+		{in: "git:github.com/est7/1st-pi", want: "git:github.com/est7/1st-pi"},
+		{in: "npm:@scope/name@1.2.3", want: "npm:@scope/name@1.2.3"},
+		{in: "./vendor/local pkg", want: "<package>"},
+		{in: "user@host.invalid", want: "<package>"},
+		{in: "https://u:p@bad host/x", want: "<package>"},
+	} {
+		if got := packageLabel(tt.in); got != tt.want {
+			t.Errorf("packageLabel(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// TestHooksAuditHumanViewFailsClosedOnRoundTwoEdges covers the append
+// assignment, an apostrophe inside URL credentials, and bidi controls end
+// to end: none reaches the human view, and --json keeps every raw value.
+func TestHooksAuditHumanViewFailsClosedOnRoundTwoEdges(t *testing.T) {
+	f, base := auditFixture(t, false)
+	write := func(path, contents string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(f.Home, ".claude", "settings.json"), `{"hooks": {
+  "PreToolUse": [{"matcher": "Bash\u202eTEXT\u2066", "hooks": [
+    {"type": "command", "command": "TOKEN+='ordinary REVIEW_APPEND_VALUE' notify"},
+    {"type": "command", "command": "arr[0]='ARRAY_SECRET' notify"}
+  ]}]
+}}`)
+	installed := "https://ci:literal'REVIEW_URL_SUFFIX@example.invalid/team/utility.git?token=REVIEW_QUERY"
+	missing := "https://ci:literal'REVIEW_URL_SUFFIX@example.invalid/team/missing.git?token=REVIEW_QUERY"
+	write(filepath.Join(f.Home, ".pi", "agent", "settings.json"), `{"packages": ["`+installed+`", "`+missing+`"]}`)
+	write(filepath.Join(f.Home, ".pi", "agent", "git", "example.invalid", "team", "utility", "extensions", "x.ts"), "export default () => {}\n")
+
+	human, _, err := runSplit(t, append(base, "--lang", "en", "hooks", "audit")...)
+	if ExitCode(err) != ExitIncomplete {
+		t.Fatalf("exit code = %d (err %v), want %d (the missing package)", ExitCode(err), err, ExitIncomplete)
+	}
+	for _, leak := range []string{"REVIEW_APPEND_VALUE", "ARRAY_SECRET", "REVIEW_URL_SUFFIX", "REVIEW_QUERY", "literal", "\u202e", "\u2066"} {
+		if strings.Contains(human, leak) {
+			t.Errorf("human view leaks %q:\n%s", leak, human)
+		}
+	}
+	for _, want := range []string{"notify", shellPlaceholder, "https://example.invalid/team/utility.git", `Bash\u202eTEXT\u2066`} {
+		if !strings.Contains(human, want) {
+			t.Errorf("human view lacks %q:\n%s", want, human)
+		}
+	}
+	raw, _, _ := runSplit(t, append(base, "hooks", "audit", "--json")...)
+	var report hooks.Report
+	if err := json.Unmarshal([]byte(raw), &report); err != nil {
+		t.Fatal(err)
+	}
+	natives := map[string]bool{}
+	for _, item := range report.Items {
+		natives[item.Command], natives[item.Source.Package] = true, true
+		if item.Matcher != nil {
+			natives[*item.Matcher] = true
+		}
+	}
+	for _, native := range []string{"TOKEN+='ordinary REVIEW_APPEND_VALUE' notify", "arr[0]='ARRAY_SECRET' notify", installed, "Bash\u202eTEXT\u2066"} {
+		if !natives[native] {
+			t.Errorf("--json lost the native value %q", native)
+		}
+	}
+	if !strings.Contains(raw, "REVIEW_QUERY") {
+		t.Error("--json lost the missing package source")
 	}
 }
