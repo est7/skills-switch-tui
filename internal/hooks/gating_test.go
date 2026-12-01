@@ -164,19 +164,53 @@ func TestAuditCodexProjectTrustLookup(t *testing.T) {
 	}
 }
 
-func TestAuditCodexTrustsALinkedWorktreeThroughItsMainCheckout(t *testing.T) {
+// TestAuditCodexLinkedWorktreeTakesHooksFromTheMainCheckout pins how
+// Codex 0.172.0 loads a linked worktree's project layer: trust and
+// [features] from the worktree's own .codex, hook declarations (hooks.json
+// and inline config.toml hooks) from the main checkout's matching folder.
+func TestAuditCodexLinkedWorktreeTakesHooksFromTheMainCheckout(t *testing.T) {
 	f := newCodexFixture(t)
 	main := filepath.Join(f.home, "repo")
 	f.write(filepath.Join(main, ".git", "worktrees", "lane", "commondir"), "../..\n")
+	mainHooks := f.write(filepath.Join(main, ".codex", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "main-stop"}]}]}}`)
+	mainConfig := f.write(filepath.Join(main, ".codex", "config.toml"), "[features]\nhooks = false\n\n[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = \"command\"\ncommand = \"main-inline-start\"\n")
 	worktree := filepath.Join(f.home, "repo-lane")
 	f.write(filepath.Join(worktree, ".git"), "gitdir: "+filepath.Join(main, ".git", "worktrees", "lane")+"\n")
 	f.write(filepath.Join(worktree, ".codex", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "worktree-stop"}]}]}}`)
-	f.write(f.userConfig, "[projects.\""+canonical(main)+"\"]\ntrust_level = \"trusted\"\n")
-	report, err := Audit(Options{UserHome: f.home, ProjectRoot: worktree, Clients: client.DefaultRegistry(), Only: []client.ID{client.Codex}})
-	if err != nil {
-		t.Fatal(err)
+	worktreeConfig := f.write(filepath.Join(worktree, ".codex", "config.toml"), "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"worktree-inline\"\n")
+	auditWorktree := func() Report {
+		report, err := Audit(Options{UserHome: f.home, ProjectRoot: worktree, Clients: client.DefaultRegistry(), Only: []client.ID{client.Codex}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report
 	}
-	assertState(t, find(t, report, byCommand("worktree-stop"), "linked worktree hook"), StateEnabled)
+
+	f.write(f.userConfig, "[projects.\""+canonical(main)+"\"]\ntrust_level = \"trusted\"\n")
+	report := auditWorktree()
+	stop := find(t, report, byCommand("main-stop"), "main checkout hooks.json hook")
+	if stop.Scope != ScopeProject || stop.Source.Path != mainHooks || stop.Trust.Key != mainHooks+":stop:0:0" {
+		t.Fatalf("mapped hook = %+v trust %+v", stop, stop.Trust)
+	}
+	assertState(t, stop, StateEnabled)
+	inline := find(t, report, byCommand("main-inline-start"), "main checkout inline hook")
+	if inline.Source.Path != mainConfig || inline.Trust.Key != mainConfig+":session_start:0:0" {
+		t.Fatalf("mapped inline hook = %+v trust %+v", inline, inline.Trust)
+	}
+	assertState(t, inline, StateEnabled)
+	absent(t, report, byCommand("worktree-stop"), "worktree-local hooks.json hook")
+	absent(t, report, byCommand("worktree-inline"), "worktree-local inline hook")
+	assertState(t, find(t, report, byCommand("rtk hook codex"), "user hook, untouched by the main checkout's features.hooks"), StateEnabled)
+
+	f.write(worktreeConfig, "[features]\nhooks = false\n")
+	kill := Cause{Setting: "features.hooks", Value: "false", Path: worktreeConfig}
+	assertState(t, find(t, auditWorktree(), byCommand("main-stop"), "mapped hook under the worktree's features.hooks"), StateDisabled, kill)
+
+	f.write(f.userConfig, "[projects.\""+canonical(worktree)+"\"]\ntrust_level = \"untrusted\"\n[projects.\""+canonical(main)+"\"]\ntrust_level = \"trusted\"\n")
+	gate := Cause{Setting: fmt.Sprintf("projects.%q.trust_level", canonical(worktree)), Value: "untrusted", Path: f.userConfig}
+	report = auditWorktree()
+	assertState(t, find(t, report, byCommand("main-stop"), "mapped hook of an untrusted worktree layer"), StateGated, gate)
+	assertState(t, find(t, report, byCommand("main-inline-start"), "mapped inline hook of an untrusted worktree layer"), StateGated, gate)
 }
 
 // TestAuditUntrustedProjectGatesProjectSourcesAcrossClients holds every

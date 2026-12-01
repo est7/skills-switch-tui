@@ -69,9 +69,14 @@ func readCodex(a *audit, definition client.Definition) {
 	for _, dir := range codexProjectDirs(a.options.ProjectRoot, user, codexHome) {
 		trust := codexTrustFor(dir, user)
 		dotCodex := filepath.Join(dir, ".codex")
-		layer := a.readCodexHooksFile(definition.ID, ScopeProject, filepath.Join(dotCodex, "hooks.json"))
 		config := a.readCodexConfig(definition.ID, filepath.Join(dotCodex, "config.toml"))
-		layer = append(layer, a.codexInlineItems(definition.ID, ScopeProject, config)...)
+		hooksDir, mapped := codexHooksFolder(dir)
+		layer := a.readCodexHooksFile(definition.ID, ScopeProject, filepath.Join(hooksDir, "hooks.json"))
+		declared := config
+		if mapped {
+			declared = a.readCodexConfig(definition.ID, filepath.Join(hooksDir, "config.toml"))
+		}
+		layer = append(layer, a.codexInlineItems(definition.ID, ScopeProject, declared)...)
 		if trust.trusted {
 			configs = append(configs, config)
 		}
@@ -127,6 +132,30 @@ func codexProjectDirs(project string, user codexConfig, codexHome string) []stri
 		dirs = append([]string{dir}, dirs...)
 	}
 	return dirs
+}
+
+// codexHooksFolder is the .codex folder a project layer at dir takes its
+// hook declarations from. In a linked Git worktree Codex 0.172.0 keeps the
+// worktree layer's other settings, [features] and trust included, but reads
+// both hooks.json and inline config.toml hooks from the same relative
+// folder of the main checkout (config/src/loader/mod.rs
+// root_checkout_hooks_folder_for_dir, merge_root_checkout_project_hooks).
+// It reports whether the folder was mapped.
+func codexHooksFolder(dir string) (string, bool) {
+	own := filepath.Join(dir, ".codex")
+	checkout, ok := gitCheckoutRoot(dir)
+	if !ok {
+		return own, false
+	}
+	main := mainRepoRoot(checkout)
+	if main == checkout {
+		return own, false
+	}
+	relative, err := filepath.Rel(checkout, dir)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return own, false
+	}
+	return filepath.Join(main, relative, ".codex"), true
 }
 
 // codexProjectTrust is whether Codex loads a project .codex layer: its

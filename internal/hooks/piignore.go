@@ -3,9 +3,8 @@ package hooks
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
-
-	"github.com/bmatcuk/doublestar/v4"
 )
 
 // piIgnoreFiles are the ignore files Pi 0.84.2 reads in each directory it
@@ -16,7 +15,7 @@ var piIgnoreFiles = []string{".gitignore", ".ignore", ".fdignore"}
 // that declared it relative to the scan root, as Pi's prefixIgnorePattern
 // does.
 type piIgnoreRule struct {
-	pattern string
+	pattern *regexp.Regexp
 	negated bool
 	dirOnly bool
 }
@@ -74,11 +73,62 @@ func parsePiIgnoreLine(line, prefix string) (piIgnoreRule, bool) {
 	if pattern == "" {
 		return piIgnoreRule{}, false
 	}
-	rule.pattern = prefix + pattern
+	glob := prefix + pattern
 	if !anchored {
-		rule.pattern = "**/" + pattern
+		glob = "**/" + pattern
 	}
+	compiled, err := regexp.Compile("(?i)^" + gitignoreRegexp(glob) + "$")
+	if err != nil {
+		return piIgnoreRule{}, false
+	}
+	rule.pattern = compiled
 	return rule, true
+}
+
+// gitignoreRegexp translates a gitignore glob the way the ignore package
+// Pi uses reads it: `*` and `?` stay inside one path segment, a `**`
+// segment spans any number of them, `[...]` is a character class (`!` or
+// `^` negates it), a backslash escapes the next character, and everything
+// else, braces included, is literal. Matching is case-insensitive, the
+// package's default.
+func gitignoreRegexp(glob string) string {
+	var out strings.Builder
+	for index := 0; index < len(glob); index++ {
+		c := glob[index]
+		switch {
+		case strings.HasPrefix(glob[index:], "**/"):
+			out.WriteString("(?:.*/)?")
+			index += 2
+		case strings.HasPrefix(glob[index:], "/**") && index+3 == len(glob):
+			out.WriteString("/.*")
+			index += 2
+		case strings.HasPrefix(glob[index:], "**") && (index == 0 || glob[index-1] == '/') && index+2 == len(glob):
+			out.WriteString(".*")
+			index++
+		case c == '*':
+			out.WriteString("[^/]*")
+		case c == '?':
+			out.WriteString("[^/]")
+		case c == '\\' && index+1 < len(glob):
+			index++
+			out.WriteString(regexp.QuoteMeta(glob[index : index+1]))
+		case c == '[':
+			end := strings.IndexByte(glob[index+1:], ']')
+			if end < 0 {
+				out.WriteString(`\[`)
+				continue
+			}
+			class := glob[index+1 : index+1+end]
+			if strings.HasPrefix(class, "!") {
+				class = "^" + class[1:]
+			}
+			out.WriteString("[" + strings.ReplaceAll(class, `\`, `\\`) + "]")
+			index += end + 1
+		default:
+			out.WriteString(regexp.QuoteMeta(string(c)))
+		}
+	}
+	return out.String()
 }
 
 // ignores reports whether rel, a slash-separated path relative to the scan
@@ -101,7 +151,7 @@ func (m *piIgnore) matches(rel string, isDir bool) bool {
 		if rule.dirOnly && !isDir {
 			continue
 		}
-		if ok, err := doublestar.Match(rule.pattern, rel); err == nil && ok {
+		if rule.pattern.MatchString(rel) {
 			ignored = !rule.negated
 		}
 	}

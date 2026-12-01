@@ -81,6 +81,9 @@ func parsePiGit(source string) (piSource, bool) {
 			return piSource{}, false
 		}
 		host, path = parsed.Hostname(), strings.TrimLeft(parsed.Path, "/")
+	case piHostedGitShortcuts[strings.SplitN(rest, ":", 2)[0]] != "" && strings.Contains(rest, ":"):
+		shortcut, repo, _ := strings.Cut(rest, ":")
+		host, path = piHostedGitShortcuts[shortcut], repo
 	default:
 		var ok bool
 		host, path, ok = strings.Cut(rest, "/")
@@ -88,6 +91,7 @@ func parsePiGit(source string) (piSource, bool) {
 			return piSource{}, false
 		}
 	}
+	host = strings.ToLower(host)
 	// A URL keeps its #fragment out of the path; hosted-git-info strips one
 	// from a shorthand on the hosts it knows. Elsewhere Pi keeps it.
 	if scheme != "" || piHostedGitHosts[host] {
@@ -100,6 +104,10 @@ func parsePiGit(source string) (piSource, bool) {
 	}
 	return piSource{kind: "git", host: host, path: path}, true
 }
+
+// piHostedGitShortcuts are the <shortcut>:<user>/<repo> forms
+// hosted-git-info accepts after Pi's git: prefix.
+var piHostedGitShortcuts = map[string]string{"github": "github.com", "gitlab": "gitlab.com", "bitbucket": "bitbucket.org", "gist": "gist.github.com", "sourcehut": "git.sr.ht"}
 
 // piHostedGitHosts are the hosts hosted-git-info, which Pi parses git
 // shorthands with, recognises.
@@ -124,13 +132,59 @@ func checkNpmInstall(root string, parsed piSource) error {
 	if !ok || installed == "" {
 		return errors.New("installed npm package.json has no version")
 	}
-	constraint, err := npmsemver.NewConstraint(parsed.version)
-	if parsed.version == "" || err != nil {
+	if parsed.version == "" {
 		return nil
 	}
-	version, err := npmsemver.StrictNewVersion(installed)
-	if err != nil || !constraint.Check(version) {
+	satisfied, known := npmSatisfies(installed, parsed.version)
+	if known && !satisfied {
 		return fmt.Errorf("installed version %q does not satisfy %q", installed, parsed.version)
 	}
 	return nil
+}
+
+// npmSemverVersion is a full version with optional prerelease and build.
+var npmSemverVersion = regexp.MustCompile(`\d+\.\d+\.\d+-[0-9A-Za-z.-]+`)
+
+// npmSatisfies is node-semver's satisfies(version, range) as Pi calls it
+// (no loose parsing, no includePrerelease). The version may be padded with
+// spaces and carry one leading "v". A prerelease version satisfies a
+// `||` branch only when a comparator of that branch is a prerelease of the
+// same major.minor.patch. known is false when the range is no semver range,
+// for which Pi accepts any installed version.
+func npmSatisfies(installed, spec string) (satisfied, known bool) {
+	if _, err := npmsemver.NewConstraint(spec); err != nil {
+		return false, false
+	}
+	version, err := npmsemver.StrictNewVersion(strings.TrimPrefix(strings.TrimSpace(installed), "v"))
+	if err != nil {
+		return false, true
+	}
+	for branch := range strings.SplitSeq(spec, "||") {
+		constraint, err := npmsemver.NewConstraint(branch)
+		if err != nil {
+			continue
+		}
+		if version.Prerelease() != "" && !npmBranchAdmitsPrerelease(branch, version) {
+			continue
+		}
+		if constraint.Check(version) {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// npmBranchAdmitsPrerelease reports whether a branch names a prerelease of
+// version's major.minor.patch, which node-semver requires before a
+// prerelease version can satisfy it. The -0 upper bounds node-semver adds
+// to caret, tilde, and x-ranges never admit a version, so they need no
+// stand-in here.
+func npmBranchAdmitsPrerelease(branch string, version *npmsemver.Version) bool {
+	for _, match := range npmSemverVersion.FindAllString(branch, -1) {
+		comparator, err := npmsemver.StrictNewVersion(match)
+		if err == nil && comparator.Major() == version.Major() && comparator.Minor() == version.Minor() && comparator.Patch() == version.Patch() {
+			return true
+		}
+	}
+	return false
 }

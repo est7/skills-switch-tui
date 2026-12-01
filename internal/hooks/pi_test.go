@@ -3,6 +3,8 @@ package hooks
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/est7/skills-switch-tui/internal/client"
@@ -312,16 +314,18 @@ func TestAuditPiNpmInstallMustSatisfyTheConfiguredSpec(t *testing.T) {
 		manifest *string
 		loads    bool
 	}{
-		"exact match":       {"npm:@scope/demo@2.0.0", strPtr(`{"version": "2.0.0"}`), true},
-		"range match":       {"npm:@scope/demo@^2.0.0", strPtr(`{"version": "2.3.1"}`), true},
-		"no spec":           {"npm:@scope/demo", strPtr(`{"version": "0.0.1"}`), true},
-		"dist tag":          {"npm:@scope/demo@latest", strPtr(`{"version": "9.9.9"}`), true},
-		"older than exact":  {"npm:@scope/demo@2.0.0", strPtr(`{"version": "1.0.0"}`), false},
-		"outside the range": {"npm:@scope/demo@^2.0.0", strPtr(`{"version": "3.0.0"}`), false},
-		"prerelease":        {"npm:@scope/demo@^2.0.0", strPtr(`{"version": "2.1.0-beta.1"}`), false},
-		"no version":        {"npm:@scope/demo@2.0.0", strPtr(`{"name": "demo"}`), false},
-		"malformed":         {"npm:@scope/demo@2.0.0", strPtr(`{"version": `), false},
-		"no package.json":   {"npm:@scope/demo@2.0.0", nil, false},
+		"exact match":                 {"npm:@scope/demo@2.0.0", strPtr(`{"version": "2.0.0"}`), true},
+		"range match":                 {"npm:@scope/demo@^2.0.0", strPtr(`{"version": "2.3.1"}`), true},
+		"no spec":                     {"npm:@scope/demo", strPtr(`{"version": "0.0.1"}`), true},
+		"dist tag":                    {"npm:@scope/demo@latest", strPtr(`{"version": "9.9.9"}`), true},
+		"older than exact":            {"npm:@scope/demo@2.0.0", strPtr(`{"version": "1.0.0"}`), false},
+		"outside the range":           {"npm:@scope/demo@^2.0.0", strPtr(`{"version": "3.0.0"}`), false},
+		"prerelease":                  {"npm:@scope/demo@^2.0.0", strPtr(`{"version": "2.1.0-beta.1"}`), false},
+		"v-prefixed version":          {"npm:@scope/demo@<2.0.0", strPtr(`{"version": "v1.9.0"}`), true},
+		"prerelease of another tuple": {"npm:@scope/demo@>=1.2.3-alpha <=1.3.0-rc", strPtr(`{"version": "1.2.5-beta"}`), false},
+		"no version":                  {"npm:@scope/demo@2.0.0", strPtr(`{"name": "demo"}`), false},
+		"malformed":                   {"npm:@scope/demo@2.0.0", strPtr(`{"version": `), false},
+		"no package.json":             {"npm:@scope/demo@2.0.0", nil, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newPiFixture(t)
@@ -449,6 +453,24 @@ func TestPiIgnoreMatchesPi(t *testing.T) {
 		{"#c", "#c", false, false},
 		{`\#h.ts`, "#h.ts", false, true},
 		{"d/\n!d/keep.ts", "d/keep.ts", false, true},
+		{"UPPER.ts", "upper.ts", false, true},
+		{"brace{1,2}.ts", "brace{1,2}.ts", false, true},
+		{"brace{1,2}.ts", "brace1.ts", false, false},
+		{"a/**/b.ts", "a/b.ts", false, true},
+		{"a/**/b.ts", "a/x/y/b.ts", false, true},
+		{"a/**", "a/x", false, true},
+		{"a/**", "a", false, false},
+		{"d/*", "d/e/x", false, true},
+		{"[!a].ts", "b.ts", false, true},
+		{"[!a].ts", "a.ts", false, false},
+		{"[^a].ts", "b.ts", false, true},
+		{"x?.ts", "x/.ts", false, false},
+		{`\*.ts`, "*.ts", false, true},
+		{`\*.ts`, "a.ts", false, false},
+		{"a**b", "axyb", false, true},
+		{"a**b", "ax/yb", false, false},
+		{"[A-C].ts", "b.ts", false, true},
+		{"*.JS", "x.js", false, true},
 	} {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(test.lines+"\n"), 0o644); err != nil {
@@ -495,4 +517,81 @@ func TestAuditPiMalformedPackageJSONIsASourceError(t *testing.T) {
 		t.Fatalf("manifest source = %+v complete=%v, want an error", source, report.Complete)
 	}
 	find(t, report, byPath(filepath.Join(f.gitPackage, "extensions", "unlisted.ts")), "extension Pi finds by convention without a manifest")
+}
+
+// TestNpmSatisfiesMatchesNodeSemver pins node-semver 7 satisfies(version,
+// range) answers, as Pi 0.84.2 calls it (Node REPL against the semver
+// Pi ships).
+func TestNpmSatisfiesMatchesNodeSemver(t *testing.T) {
+	for _, test := range []struct {
+		spec, installed string
+		want            bool
+	}{
+		{">=1.2.3-alpha <=1.3.0-rc", "1.2.5-beta", false},
+		{">=1.2.3-alpha <=1.3.0-rc", "1.2.3-beta", true},
+		{"<2.0.0", "v1.9.0", true},
+		{"<2.0.0", " 1.9.0 ", true},
+		{"<2.0.0", "=1.9.0", false},
+		{"<2.0.0", "1.9", false},
+		{">=1.0.0", "V1.0.0", false},
+		{"^1.2.3-beta.2", "1.2.4-beta", false},
+		{"^1.2.3-beta.2", "1.2.3-beta.3", true},
+		{"^1.2.3", "2.0.0-alpha", false},
+		{"1.x || >=2.5.0-rc.1", "2.5.0-rc.2", true},
+		{"1.x || >=2.5.0-rc.1", "2.6.0-rc.1", false},
+		{"*", "1.0.0-pre", false},
+		{"1.2.3 - 2.3.4", "2.3.4", true},
+		{"~1.2.3-beta", "1.2.3-rc", true},
+		{"^2.0.0", "2.3.1", true},
+		{"2.0.0", "2.0.1", false},
+	} {
+		got, known := npmSatisfies(test.installed, test.spec)
+		if !known || got != test.want {
+			t.Errorf("npmSatisfies(%q, %q) = %v (known %v), want %v", test.installed, test.spec, got, known, test.want)
+		}
+	}
+	if _, known := npmSatisfies("1.0.0", "latest"); known {
+		t.Error("a dist tag is treated as a semver range")
+	}
+}
+
+func TestParsePiGitReadsHostedShortcuts(t *testing.T) {
+	for source, want := range map[string]string{
+		"git:github:example/demo#v1": "github.com/example/demo",
+		"git:gitlab:g/r@v2":          "gitlab.com/g/r",
+		"git:bitbucket:u/r":          "bitbucket.org/u/r",
+		"git:GitHub.com/u/r":         "github.com/u/r",
+		"github:example/demo":        "",
+	} {
+		parsed, ok := parsePiGit(source)
+		got := ""
+		if ok {
+			got = parsed.host + "/" + parsed.path
+		}
+		if got != want {
+			t.Errorf("parsePiGit(%q) = %q, want %q", source, got, want)
+		}
+	}
+}
+
+func TestAuditPiIgnoreFilesAreCaseInsensitiveAndBraceLiteral(t *testing.T) {
+	f := newPiFixture(t)
+	dir := filepath.Join(f.home, "pi-ext")
+	f.write(filepath.Join(dir, ".gitignore"), "UPPER.ts\nbrace{1,2}.ts\n")
+	for _, name := range []string{"upper.ts", "brace{1,2}.ts", "brace1.ts", "keep.ts"} {
+		f.write(filepath.Join(dir, name), "export default () => {}\n")
+	}
+	f.write(f.userSettings, `{"extensions": ["~/pi-ext"]}`)
+	report := f.audit()
+
+	var found []string
+	for _, item := range report.Items {
+		if filepath.Dir(item.Source.Path) == dir {
+			found = append(found, filepath.Base(item.Source.Path))
+		}
+	}
+	sort.Strings(found)
+	if want := []string{"brace1.ts", "keep.ts"}; !reflect.DeepEqual(found, want) {
+		t.Fatalf("extensions = %v, want %v (Pi 0.84.2 with ignore defaults)", found, want)
+	}
 }
