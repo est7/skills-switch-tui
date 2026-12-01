@@ -2,9 +2,11 @@ package hooks
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"regexp/syntax"
 	"strings"
+	"unicode"
 )
 
 // matcherVerdict is whether Codex compiles a group matcher, and so loads
@@ -69,7 +71,11 @@ type rustPatternScan struct {
 	noUnicode bool
 }
 
-var rustCountedRepeat = regexp.MustCompile(`^\{[0-9]+(,[0-9]*)?\}`)
+// rustCountedRepeat is a regex-crate counted repetition, which allows
+// ASCII whitespace around its numbers and comma.
+var rustCountedRepeat = regexp.MustCompile(`^\{[ \t\n\v\f\r]*[0-9]+[ \t\n\v\f\r]*(,[ \t\n\v\f\r]*([0-9]+[ \t\n\v\f\r]*)?)?\}`)
+
+var rustRepeatSpace = regexp.MustCompile(`[ \t\n\v\f\r]+`)
 
 func (s *rustPatternScan) translate(pattern string) (string, matcherVerdict, string) {
 	var out strings.Builder
@@ -87,8 +93,9 @@ func (s *rustPatternScan) translate(pattern string) (string, matcherVerdict, str
 			if length == 0 {
 				verdict, reason = matcherSkipped, "a { that does not start a counted repetition"
 			}
+			written = rustRepeatSpace.ReplaceAllString(rest[:length], "")
 		case '[':
-			length, verdict, reason = rustClass(rest)
+			length, verdict, reason = rustClass(rest, s.noUnicode)
 		case '(':
 			if strings.HasPrefix(rest, "(?") {
 				length, written, verdict, reason = s.group(rest)
@@ -177,7 +184,7 @@ var rustPOSIXClasses = map[string]bool{
 // rustClass measures the bracketed class at the start of pattern. Nested
 // classes and set operations (&&, --, ~~), which RE2 reads as literals,
 // leave the matcher unsure.
-func rustClass(pattern string) (int, matcherVerdict, string) {
+func rustClass(pattern string, noUnicode bool) (int, matcherVerdict, string) {
 	index := 1
 	if index < len(pattern) && pattern[index] == '^' {
 		index++
@@ -198,6 +205,8 @@ func rustClass(pattern string) (int, matcherVerdict, string) {
 			index += end + 2
 		case rest[0] == '[':
 			return 0, matcherUnsure, "nested classes are not modeled"
+		case rest[0] >= 0x80 && noUnicode:
+			return 0, matcherUnsure, "a non-ASCII class member with Unicode off (-u) is not modeled"
 		case strings.HasPrefix(rest, "&&"), strings.HasPrefix(rest, "--"), strings.HasPrefix(rest, "~~"):
 			return 0, matcherUnsure, "class set operations are not modeled"
 		case rest[0] == '\\':
@@ -237,7 +246,9 @@ func (s *rustPatternScan) group(pattern string) (int, string, matcherVerdict, st
 			return 0, "", matcherSkipped, "duplicate group name " + name
 		}
 		s.names[name] = true
-		return len(opener) + end + 1, "(", matcherLoads, ""
+		// RE2 accepts only ASCII names, so a valid name goes in as a
+		// placeholder.
+		return len(opener) + end + 1, fmt.Sprintf("(?P<g%d>", len(s.names)), matcherLoads, ""
 	}
 	var on, off strings.Builder
 	seen := map[byte]bool{}
@@ -296,18 +307,18 @@ func (s *rustPatternScan) group(pattern string) (int, string, matcherVerdict, st
 	}
 }
 
-// rustGroupName is the regex crate's capture name rule: a letter or _
-// first, then letters, digits, _, ., [, or ].
+// rustGroupName is the regex crate's capture name rule: a Unicode letter
+// or _ first, then Unicode letters and digits, _, ., [, or ].
 func rustGroupName(name string) bool {
 	if name == "" {
 		return false
 	}
 	for index, r := range name {
-		letter := r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		letter := r == '_' || unicode.IsLetter(r)
 		if index == 0 && !letter {
 			return false
 		}
-		if !letter && (r < '0' || r > '9') && r != '.' && r != '[' && r != ']' {
+		if !letter && !unicode.IsDigit(r) && !unicode.IsNumber(r) && r != '.' && r != '[' && r != ']' {
 			return false
 		}
 	}

@@ -637,10 +637,13 @@ func TestCodexMatcherVerdictMatchesCodex(t *testing.T) {
 			t.Errorf("matcher %q: audit verdict %d (%s), Codex loads = %v", c.Matcher, verdict, reason, c.CodexLoads)
 		}
 	}
-	for _, rustOnly := range []string{"(?i-u:^bash$)", "(?u:^Bash$)", "(?R)^Bash$", "(?P<a.b>x)", `\b{end}`} {
+	for _, rustOnly := range []string{"(?i-u:^bash$)", "(?u:^Bash$)", "(?R)^Bash$", "(?P<a.b>x)", `\b{end}`, "x{ 2 }", "x{2, 3}", "x{2,3 }", "(?<α>foo)", "(?<名字>foo)"} {
 		if verdict, reason := codexMatcherVerdict(rustOnly); verdict != matcherLoads {
 			t.Errorf("Rust-valid matcher %q: verdict %d (%s), want loads", rustOnly, verdict, reason)
 		}
+	}
+	if verdict, _ := codexMatcherVerdict("(?-u:[é])"); verdict == matcherLoads {
+		t.Error(`matcher "(?-u:[é])" loads in the audit, but Codex rejects it`)
 	}
 	t.Logf("%d of %d matchers settled", settled, len(cases))
 }
