@@ -290,3 +290,109 @@ func TestAuditClaudeRejectsNonBooleanEnabledPlugins(t *testing.T) {
 	assertState(t, find(t, report, byCommand("clarify-stop"), "plugin the malformed layer named"), StateDisabled,
 		Cause{Setting: `enabledPlugins["clarify@1st-cc-plugin"]`, Value: "false", Path: f.userSettings})
 }
+
+// Round 2 S1: handler fields decode as Codex's per-variant types.
+func TestAuditCodexRejectsMistypedNativeHandlerFields(t *testing.T) {
+	for name, handler := range map[string]string{
+		"async string":             `{"type": "command", "command": "x", "async": "true"}`,
+		"async null":               `{"type": "command", "command": "x", "async": null}`,
+		"timeout string":           `{"type": "command", "command": "x", "timeout": "3"}`,
+		"context limit string":     `{"type": "command", "command": "x", "additionalContextLimit": "1"}`,
+		"status message number":    `{"type": "command", "command": "x", "statusMessage": 1}`,
+		"command null":             `{"type": "command", "command": null}`,
+		"mcp input null":           `{"type": "mcp_tool", "server": "s", "tool": "t", "input": null}`,
+		"mcp input list":           `{"type": "mcp_tool", "server": "s", "tool": "t", "input": []}`,
+		"mcp timeout string":       `{"type": "mcp_tool", "server": "s", "tool": "t", "timeout": "3"}`,
+		"type null":                `{"type": null, "command": "x"}`,
+		"group hooks null":         `__hooks_null__`,
+		"hooks file hooks null":    `__file_hooks_null__`,
+		"group matcher non-string": `__matcher_number__`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCodexFixture(t)
+			body := `{"hooks": {"Stop": [{"hooks": [` + handler + `]}]}}`
+			switch handler {
+			case "__hooks_null__":
+				body = `{"hooks": {"Stop": [{"hooks": null}]}}`
+			case "__file_hooks_null__":
+				body = `{"hooks": null}`
+			case "__matcher_number__":
+				body = `{"hooks": {"Stop": [{"matcher": 1, "hooks": []}]}}`
+			}
+			f.write(f.userHooks, body)
+			report := f.audit(client.Codex)
+			if source := sourceState(t, report, f.userHooks); source.State != SourceError || report.Complete {
+				t.Fatalf("source = %+v complete = %v, want error", source, report.Complete)
+			}
+			find(t, report, byCommand("project-stop"), "surviving project hook")
+		})
+	}
+}
+
+func TestAuditCodexAcceptsEveryNativeHandlerField(t *testing.T) {
+	f := newCodexFixture(t)
+	f.write(f.userHooks, `{"hooks": {
+  "PreToolUse": [{"matcher": null, "hooks": [
+    {"type": "command", "command": "full", "commandWindows": "full.exe", "timeout": 5, "async": true, "statusMessage": "s", "additionalContextLimit": 0, "server": "ignored by command"},
+    {"type": "command", "command": "nulls", "commandWindows": null, "timeout": null, "statusMessage": null, "additionalContextLimit": null}
+  ]}],
+  "Stop": [{"hooks": [
+    {"type": "mcp_tool", "server": "s", "tool": "t", "input": {"k": [1, "a", {"n": 1.5}]}, "timeout": 2, "statusMessage": "m", "command": "ignored by mcp_tool"},
+    {"type": "mcp_tool", "server": "s", "tool": "no-input"},
+    {"type": "prompt", "prompt": "anything"},
+    {"type": "agent"}
+  ]}],
+  "SessionStart": [{}]
+}}`)
+	report := f.audit(client.Codex)
+	if source := sourceState(t, report, f.userHooks); source.State != SourceRead || !report.Complete {
+		t.Fatalf("source = %+v complete = %v, want every native field accepted", source, report.Complete)
+	}
+	if full := find(t, report, byCommand("full"), "command with every field"); full.Timeout == nil || *full.Timeout != 5 {
+		t.Fatalf("full item = %+v", full)
+	}
+	if nulls := find(t, report, byCommand("nulls"), "command with null optionals"); nulls.Timeout != nil {
+		t.Fatalf("null timeout kept as %v", *nulls.Timeout)
+	}
+	find(t, report, func(item Item) bool { return item.Tool == "no-input" }, "mcp_tool without input")
+	find(t, report, func(item Item) bool { return item.Type == TypePrompt }, "prompt handler")
+}
+
+// Round 2 S5: a manifest that names the default file makes it required.
+func TestAuditClaudeExplicitDefaultHookFileIsRequired(t *testing.T) {
+	f := newClaudeFixture(t)
+	bark := filepath.Join(f.cache, "1st-cc-plugin", "bark-notify", "0.3.0")
+	f.write(filepath.Join(bark, ".claude-plugin", "plugin.json"), `{"name": "bark-notify", "hooks": ["./hooks/hooks.json", "./hooks/claude.json"]}`)
+	report := f.audit(client.Claude)
+
+	defaultFile := filepath.Join(bark, "hooks", "hooks.json")
+	if source := sourceState(t, report, defaultFile); source.State != SourceError || report.Complete {
+		t.Fatalf("missing named default file = %+v complete = %v, want error", source, report.Complete)
+	}
+	find(t, report, byCommand("bark permission"), "surviving sibling hook file")
+	reads := 0
+	for _, source := range report.Sources {
+		if source.Path == defaultFile {
+			reads++
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("default file recorded %d times, want once", reads)
+	}
+
+	f.write(defaultFile, `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "bark default"}]}]}}`)
+	report = f.audit(client.Claude)
+	find(t, report, byCommand("bark default"), "named default file read once")
+}
+
+// Round 2 S7: a null enabledPlugins entry is malformed, not false.
+func TestAuditClaudeRejectsNullEnabledPlugins(t *testing.T) {
+	f := newClaudeFixture(t)
+	f.write(f.localSettings, `{"enabledPlugins": {"bark-notify@1st-cc-plugin": null}}`)
+	report := f.audit(client.Claude)
+
+	if source := sourceState(t, report, f.localSettings); source.State != SourceError || report.Complete {
+		t.Fatalf("settings with a null enabledPlugins value = %+v complete = %v, want error", source, report.Complete)
+	}
+	assertState(t, find(t, report, byCommand("bark permission"), "plugin the user layer enables"), StateEnabled)
+}

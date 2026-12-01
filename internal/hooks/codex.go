@@ -150,12 +150,17 @@ func decodeCodexHooksFile(data []byte) (hookEvents, []string, error) {
 	if !ok {
 		return hookEvents{}, nil, nil
 	}
+	if isJSONNull(raw) {
+		return nil, nil, errors.New("hooks: null is not allowed here")
+	}
 	return decodeCodexEvents(raw)
 }
 
 // decodeCodexEvents decodes Codex's HookEventsToml: known event names to
 // matcher groups whose handlers parse as Codex's tagged handler enum. It
-// returns the event names Codex ignores.
+// returns the event names Codex ignores. serde's `default` covers a missing
+// field only, so an explicit null where Codex expects a list or object is
+// an error, as it is for Codex.
 func decodeCodexEvents(raw json.RawMessage) (hookEvents, []string, error) {
 	var byEvent map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &byEvent); err != nil {
@@ -168,79 +173,169 @@ func decodeCodexEvents(raw json.RawMessage) (hookEvents, []string, error) {
 			unknown = append(unknown, event)
 			continue
 		}
-		var groups []struct {
-			Matcher *string           `json:"matcher"`
-			Hooks   []json.RawMessage `json:"hooks"`
+		groups, err := decodeCodexGroups(rawGroups)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s%w", event, err)
 		}
-		if err := json.Unmarshal(rawGroups, &groups); err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", event, err)
-		}
-		decoded := make([]hookGroup, 0, len(groups))
-		for groupIndex, group := range groups {
-			handlers := make([]hookHandler, 0, len(group.Hooks))
-			for handlerIndex, rawHandler := range group.Hooks {
-				handler, err := decodeCodexHandler(rawHandler)
-				if err != nil {
-					return nil, nil, fmt.Errorf("%s[%d].hooks[%d]: %w", event, groupIndex, handlerIndex, err)
-				}
-				handlers = append(handlers, handler)
-			}
-			decoded = append(decoded, hookGroup{Matcher: group.Matcher, Hooks: handlers})
-		}
-		events[event] = decoded
+		events[event] = groups
 	}
 	sort.Strings(unknown)
 	return events, unknown, nil
 }
 
-// decodeCodexHandler checks one handler against Codex's HookHandlerConfig:
-// type command (command required), mcp_tool (server and tool required,
-// input an object Codex can hash), prompt, or agent; timeout a
-// non-negative integer.
-func decodeCodexHandler(raw json.RawMessage) (hookHandler, error) {
-	var fields struct {
-		Type    *string          `json:"type"`
-		Command *string          `json:"command"`
-		Server  *string          `json:"server"`
-		Tool    *string          `json:"tool"`
-		Timeout *json.Number     `json:"timeout"`
-		Input   *json.RawMessage `json:"input"`
+// decodeCodexGroups decodes Vec<MatcherGroup>: each group an object with an
+// optional string matcher and a list of handlers.
+func decodeCodexGroups(raw json.RawMessage) ([]hookGroup, error) {
+	var groups []json.RawMessage
+	if err := decodeNonNull(raw, &groups); err != nil {
+		return nil, fmt.Errorf(": %w", err)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if err := decoder.Decode(&fields); err != nil {
+	decoded := make([]hookGroup, 0, len(groups))
+	for groupIndex, rawGroup := range groups {
+		var group map[string]json.RawMessage
+		if err := decodeNonNull(rawGroup, &group); err != nil {
+			return nil, fmt.Errorf("[%d]: %w", groupIndex, err)
+		}
+		var matcher *string
+		if err := optionalField(group, "matcher", &matcher); err != nil {
+			return nil, fmt.Errorf("[%d]: %w", groupIndex, err)
+		}
+		var rawHandlers []json.RawMessage
+		if rawList, ok := group["hooks"]; ok {
+			if err := decodeNonNull(rawList, &rawHandlers); err != nil {
+				return nil, fmt.Errorf("[%d].hooks: %w", groupIndex, err)
+			}
+		}
+		handlers := make([]hookHandler, 0, len(rawHandlers))
+		for handlerIndex, rawHandler := range rawHandlers {
+			handler, err := decodeCodexHandler(rawHandler)
+			if err != nil {
+				return nil, fmt.Errorf("[%d].hooks[%d]: %w", groupIndex, handlerIndex, err)
+			}
+			handlers = append(handlers, handler)
+		}
+		decoded = append(decoded, hookGroup{Matcher: matcher, Hooks: handlers})
+	}
+	return decoded, nil
+}
+
+// decodeCodexHandler decodes one handler as pinned Codex
+// protocol/src/hooks.rs HookHandlerConfig does: an internally tagged enum
+// whose variants ignore keys they do not declare.
+//   - command: command (string), commandWindows and statusMessage
+//     (optional strings), timeout and additionalContextLimit (optional
+//     unsigned integers), async (Boolean, default false).
+//   - mcp_tool: server and tool (strings), input (an object Codex can
+//     hash, default empty), timeout (optional unsigned integer),
+//     statusMessage (optional string).
+//   - prompt, agent: no fields.
+//
+// An optional field accepts null; a defaulted one does not.
+func decodeCodexHandler(raw json.RawMessage) (hookHandler, error) {
+	var fields map[string]json.RawMessage
+	if err := decodeNonNull(raw, &fields); err != nil {
 		return hookHandler{}, err
 	}
-	if fields.Type == nil {
-		return hookHandler{}, errors.New("missing type")
+	var kind string
+	if err := requiredField(fields, "type", &kind); err != nil {
+		return hookHandler{}, err
 	}
-	handler := hookHandler{Type: *fields.Type}
-	if fields.Timeout != nil {
-		if _, err := strconv.ParseUint(fields.Timeout.String(), 10, 64); err != nil {
-			return hookHandler{}, fmt.Errorf("timeout %s is not a non-negative integer", fields.Timeout)
+	handler := hookHandler{Type: kind}
+	var err error
+	switch kind {
+	case string(TypeCommand):
+		err = errors.Join(
+			requiredField(fields, "command", &handler.Command),
+			optionalField(fields, "commandWindows", new(*string)),
+			optionalField(fields, "statusMessage", new(*string)),
+			optionalUint(fields, "additionalContextLimit"),
+			defaultedField(fields, "async", new(bool)),
+		)
+	case string(TypeMCPTool):
+		err = errors.Join(
+			requiredField(fields, "server", &handler.Server),
+			requiredField(fields, "tool", &handler.Tool),
+			optionalField(fields, "statusMessage", new(*string)),
+		)
+		if input, ok := fields["input"]; ok && !codexMCPInputValid(input) {
+			err = errors.Join(err, errors.New("input must be an object without null values"))
 		}
-		timeout, _ := fields.Timeout.Float64()
+	case string(TypePrompt), string(TypeAgent):
+		return handler, nil
+	default:
+		return hookHandler{}, fmt.Errorf("unknown handler type %q", kind)
+	}
+	if timeoutErr := optionalUint(fields, "timeout"); timeoutErr != nil {
+		err = errors.Join(err, timeoutErr)
+	} else if rawTimeout := fields["timeout"]; !isJSONNull(rawTimeout) && rawTimeout != nil {
+		var timeout float64
+		_ = json.Unmarshal(rawTimeout, &timeout)
 		handler.Timeout = &timeout
 	}
-	switch handler.Type {
-	case string(TypeCommand):
-		if fields.Command == nil {
-			return hookHandler{}, errors.New("command hook without command")
-		}
-		handler.Command = *fields.Command
-	case string(TypeMCPTool):
-		if fields.Server == nil || fields.Tool == nil {
-			return hookHandler{}, errors.New("mcp_tool hook without server and tool")
-		}
-		if fields.Input != nil && !codexMCPInputValid(*fields.Input) {
-			return hookHandler{}, errors.New("mcp_tool input must be an object without null values")
-		}
-		handler.Server, handler.Tool = *fields.Server, *fields.Tool
-	case string(TypePrompt), string(TypeAgent):
-	default:
-		return hookHandler{}, fmt.Errorf("unknown handler type %q", handler.Type)
+	if err != nil {
+		return hookHandler{}, err
 	}
 	return handler, nil
+}
+
+// requiredField decodes a field serde requires: present and not null.
+func requiredField(fields map[string]json.RawMessage, name string, target any) error {
+	raw, ok := fields[name]
+	if !ok {
+		return fmt.Errorf("missing field %q", name)
+	}
+	if err := decodeNonNull(raw, target); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
+}
+
+// defaultedField decodes a `#[serde(default)]` field: it may be missing,
+// but when present it must hold the type, not null.
+func defaultedField(fields map[string]json.RawMessage, name string, target any) error {
+	if _, ok := fields[name]; !ok {
+		return nil
+	}
+	return requiredField(fields, name, target)
+}
+
+// optionalField decodes an Option field: missing or null is None. target
+// must be a pointer to a pointer so null stays representable.
+func optionalField(fields map[string]json.RawMessage, name string, target any) error {
+	raw, ok := fields[name]
+	if !ok {
+		return nil
+	}
+	if err := json.Unmarshal(raw, target); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
+}
+
+// optionalUint checks an Option<u64> field: missing, null, or an unquoted
+// non-negative integer that fits 64 bits.
+func optionalUint(fields map[string]json.RawMessage, name string) error {
+	raw, ok := fields[name]
+	if !ok || isJSONNull(raw) {
+		return nil
+	}
+	if _, err := strconv.ParseUint(string(bytes.TrimSpace(raw)), 10, 64); err != nil {
+		return fmt.Errorf("%s: %s is not a non-negative integer", name, bytes.TrimSpace(raw))
+	}
+	return nil
+}
+
+// decodeNonNull decodes raw into target, rejecting an explicit null that
+// encoding/json would otherwise turn into a zero value.
+func decodeNonNull(raw json.RawMessage, target any) error {
+	if isJSONNull(raw) {
+		return errors.New("null is not allowed here")
+	}
+	return json.Unmarshal(raw, target)
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return string(bytes.TrimSpace(raw)) == "null"
 }
 
 // codexMCPInputValid is Codex's deserialize_mcp_tool_input: an object with

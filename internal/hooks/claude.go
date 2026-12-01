@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -12,12 +13,32 @@ import (
 )
 
 // claudeSettings is the part of a Claude Code settings file that decides
-// which hooks run. enabledPlugins values are Booleans; any other value makes
-// the settings file malformed.
+// which hooks run. enabledPlugins values are Booleans; any other value,
+// null included, makes the settings file malformed.
 type claudeSettings struct {
-	Hooks           hookEvents      `json:"hooks"`
-	DisableAllHooks *bool           `json:"disableAllHooks"`
-	EnabledPlugins  map[string]bool `json:"enabledPlugins"`
+	Hooks           hookEvents     `json:"hooks"`
+	DisableAllHooks *bool          `json:"disableAllHooks"`
+	EnabledPlugins  enabledPlugins `json:"enabledPlugins"`
+}
+
+type enabledPlugins map[string]bool
+
+// UnmarshalJSON rejects a null entry, which encoding/json would otherwise
+// decode as false and let override a lower layer's true.
+func (e *enabledPlugins) UnmarshalJSON(data []byte) error {
+	var raw map[string]*bool
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	plugins := make(enabledPlugins, len(raw))
+	for name, enabled := range raw {
+		if enabled == nil {
+			return fmt.Errorf("enabledPlugins[%q] must be a Boolean, not null", name)
+		}
+		plugins[name] = *enabled
+	}
+	*e = plugins
+	return nil
 }
 
 type claudeSettingsLayer struct {
@@ -162,22 +183,35 @@ func (a *audit) readClaudePlugin(clientID client.ID, name string, install claude
 		Source: ItemSource{Plugin: name, Version: install.Version},
 	}
 	defaultFile := filepath.Join(root, "hooks", "hooks.json")
-	items := a.readClaudeHookFile(clientID, defaultFile, false, base)
-
 	manifestPath := filepath.Join(root, ".claude-plugin", "plugin.json")
-	if raw, ok := a.readManifest(clientID, manifestPath); ok {
-		refs, inline, problems := claudeManifestHooks(raw)
+	var files []string
+	var inline []hookEvents
+	var problems []error
+	raw, manifestRead := a.readManifest(clientID, manifestPath)
+	if manifestRead {
+		var refs []string
+		refs, inline, problems = claudeManifestHooks(raw)
 		for _, ref := range refs {
 			path, _, valid := pluginRef(root, ref)
 			if !valid {
 				problems = append(problems, fmt.Errorf("hooks path %q escapes the plugin root", ref))
 				continue
 			}
-			if filepath.Clean(path) == filepath.Clean(defaultFile) {
-				continue
+			if !slices.Contains(files, path) {
+				files = append(files, path)
 			}
+		}
+	}
+	// The default file loads whether or not the manifest names it; naming it
+	// makes it required.
+	namesDefault := slices.Contains(files, defaultFile)
+	items := a.readClaudeHookFile(clientID, defaultFile, namesDefault, base)
+	for _, path := range files {
+		if path != defaultFile {
 			items = append(items, a.readClaudeHookFile(clientID, path, true, base)...)
 		}
+	}
+	if manifestRead {
 		a.recordManifest(clientID, manifestPath, problems)
 		inlineBase := base
 		inlineBase.Source.Kind = "plugin-manifest"
