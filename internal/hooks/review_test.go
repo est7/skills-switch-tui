@@ -194,7 +194,7 @@ enabled = false
 	assertState(t, first, StateEnabled)
 	second := find(t, report, func(item Item) bool { return item.Tool == "second" }, "second inline block")
 	key := "browser@openai-bundled:plugin.json#hooks[1]:stop:0:0"
-	if want := (Trust{Key: key, Status: TrustUnknown}); *second.Trust != want {
+	if want := (Trust{Key: key, Status: TrustUntrusted}); *second.Trust != want {
 		t.Fatalf("second block trust = %+v, want %+v", *second.Trust, want)
 	}
 	assertState(t, second, StateDisabled, Cause{Setting: `hooks.state."` + key + `".enabled`, Value: "false", Path: f.userConfig})
@@ -355,7 +355,17 @@ func TestAuditCodexAcceptsEveryNativeHandlerField(t *testing.T) {
 		t.Fatalf("null timeout kept as %v", *nulls.Timeout)
 	}
 	find(t, report, func(item Item) bool { return item.Tool == "no-input" }, "mcp_tool without input")
-	find(t, report, func(item Item) bool { return item.Type == TypePrompt }, "prompt handler")
+	// Codex parses prompt and agent handlers but skips them at load.
+	absent(t, report, func(item Item) bool { return item.Type == TypePrompt || item.Type == TypeAgent }, "prompt or agent handler Codex never loads")
+	skipped := 0
+	for _, diagnostic := range report.Diagnostics {
+		if diagnostic.Code == "skipped-hook" && diagnostic.Path == f.userHooks {
+			skipped++
+		}
+	}
+	if skipped != 2 {
+		t.Fatalf("diagnostics = %+v, want skipped-hook for the prompt and agent handlers", report.Diagnostics)
+	}
 }
 
 // Round 2 S5: a manifest that names the default file makes it required.

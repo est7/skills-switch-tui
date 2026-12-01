@@ -23,6 +23,8 @@ type hookHandler struct {
 	URL     string   `json:"url"`
 	Server  string   `json:"server"`
 	Tool    string   `json:"tool"`
+	// codex holds the fields Codex hashes; only the Codex decoder sets it.
+	codex *codexHandler
 }
 
 // items expands the map into one positioned item per handler, events in

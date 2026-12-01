@@ -112,6 +112,8 @@ type Item struct {
 	DisabledBy []Cause           `json:"disabledBy,omitempty"`
 	Trust      *Trust            `json:"trust,omitempty"`
 	Policy     map[string]string `json:"policy,omitempty"`
+	// codex is what the Codex reader needs to decide Trust.Status.
+	codex *codexTrustInput
 }
 
 // ItemSource names the file an item was declared in and, for plugin or
