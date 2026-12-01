@@ -1,6 +1,6 @@
 ---
 name: skills-switch
-description: Manage mutually exclusive project or user-global Skills, project MCP servers, commands, and hooks, plus user-global agents, output styles, and system prompts through the skills-switch CLI. Use when the user asks to manage these resources for a project or user account.
+description: Manage mutually exclusive project or user-global Skills, project MCP servers, commands, and hooks, plus user-global agents, output styles, and system prompts through the skills-switch CLI, and audit every hook Claude Code, Codex, Antigravity, and Pi can run. Use when the user asks to manage these resources for a project or user account, or to inspect which hooks are active.
 ---
 
 # Skills Switch
@@ -340,6 +340,23 @@ skills-switch output-styles enable claude-only/<path> --client claude
 
 Commands and hooks are project-scoped. Agents and output styles are user-global; agents are model-specific and output styles currently have only a Claude adapter. All preserve unmanaged files. Do not create or remove target symlinks manually.
 
+## Audit Client Hooks
+
+`hooks list|enable|disable` manage only the project hook files skills-switch projects. To see every hook a client can actually run, use the read-only audit, which covers Claude Code, Codex, Antigravity (`agy`), and Pi:
+
+```bash
+skills-switch --project "$PROJECT" hooks audit --json
+skills-switch --project "$PROJECT" hooks audit --client codex --client claude --json
+```
+
+It reads user-global and project config, native plugins and packages, and legacy projections, and never runs a hook or writes a file, so it is safe on any home. Pass the directory the user works in as `--project`; a nested directory is fine. Read the exit code before the JSON:
+
+- `0`: every source was read; `complete` is `true`.
+- `6`: at least one expected source could not be read or parsed. Stdout still holds the full report with `complete: false`; report each `sources[]` entry whose `state` is `error`, and do not treat a hook missing from that report as absent.
+- `1`: fatal error (unknown `--client`, a missing `--project` directory, an unreadable `registry.yaml`); stdout is empty and stderr says why.
+
+Each `items[]` entry keeps its client's native `event` and fields. Its `state` is `enabled`, `disabled`, `gated` (project trust withheld), or `unknown`, and `disabledBy[]` names each setting and file responsible. Codex items carry `trust.status` (`trusted`, `untrusted`, `modified`, `managed`, or `unknown`). The audit only reports: change a native hook in the client's own configuration, never by editing plugin or package files.
+
 ## Verify Every Mutation
 
 Run the nearest read command after each change:
@@ -349,6 +366,7 @@ Run the nearest read command after each change:
 - MCP server projection or definition: `skills-switch --project "$PROJECT" mcp list --json`
 - Project command: `skills-switch --project "$PROJECT" commands list --json`
 - Project hook: `skills-switch --project "$PROJECT" hooks list --json`
+- Hooks a client can run (read-only): `skills-switch --project "$PROJECT" hooks audit --json` (exit `6` means incomplete)
 - User-global agent: `skills-switch agents list --json`
 - User-global output style: `skills-switch output-styles list --json`
 - Source repository: `skills-switch source list --json`
