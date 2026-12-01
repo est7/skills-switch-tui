@@ -61,6 +61,9 @@ command = "project-inline"
 [features]
 hooks = true
 
+[projects."`+canonical(f.project)+`"]
+trust_level = "trusted"
+
 [[hooks.SessionStart]]
 matcher = "startup"
 [[hooks.SessionStart.hooks]]

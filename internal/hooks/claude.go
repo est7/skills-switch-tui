@@ -86,6 +86,10 @@ func readClaude(a *audit, definition client.Definition) {
 		layer.read = a.readJSON(definition.ID, "settings", layer.path, false, &layer.settings) == SourceRead
 	}
 	kill := claudeDisableAllHooks(layers)
+	trust := claudeWorkspaceTrust{}
+	if a.options.ProjectRoot != "" {
+		trust = a.readClaudeTrust(definition.ID, configDir)
+	}
 	for _, layer := range layers {
 		if !layer.read {
 			continue
@@ -97,9 +101,70 @@ func readClaude(a *audit, definition client.Definition) {
 			Owner:  OwnerExternal,
 			State:  StateEnabled,
 		})
-		a.add(applyKill(items, kill)...)
+		items = applyKill(items, kill)
+		if layer.scope != ScopeUser {
+			items = trust.apply(items)
+		}
+		a.add(items...)
 	}
-	a.readClaudePlugins(definition.ID, configDir, layers, kill)
+	a.readClaudePlugins(definition.ID, configDir, layers, kill, trust)
+}
+
+// claudeWorkspaceTrust is whether the project's workspace trust dialog was
+// accepted. Claude Code 2.1.332 runs no hook of an interactive session in
+// a folder whose trust is not recorded; the project and local settings and
+// the plugins installed for the project are what that trust vouches for.
+// A non-interactive `claude -p` run trusts the folder without asking.
+type claudeWorkspaceTrust struct {
+	known   bool
+	trusted bool
+	cause   Cause
+}
+
+func (t claudeWorkspaceTrust) apply(items []Item) []Item {
+	switch {
+	case !t.known:
+		return markAllUnknown(items)
+	case t.trusted:
+		return items
+	}
+	return gateAll(items, t.cause)
+}
+
+// readClaudeTrust looks up the project in the global config's
+// projects[<dir>].hasTrustDialogAccepted, from the project up to its Git
+// root (or the filesystem root outside a checkout): the nearest accepted
+// record trusts it. The global config is <config dir>/.config.json when
+// that legacy file holds anything, else .claude.json beside the config dir.
+func (a *audit) readClaudeTrust(clientID client.ID, configDir string) claudeWorkspaceTrust {
+	path := filepath.Join(configDir, ".config.json")
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		path = filepath.Join(filepath.Dir(configDir), ".claude.json")
+	}
+	var global struct {
+		Projects map[string]struct {
+			HasTrustDialogAccepted *bool `json:"hasTrustDialogAccepted"`
+		} `json:"projects"`
+	}
+	switch a.readJSON(clientID, "workspace-trust", path, false, &global) {
+	case SourceError:
+		return claudeWorkspaceTrust{}
+	}
+	project := canonical(a.options.ProjectRoot)
+	stop := ""
+	if root, ok := gitCheckoutRoot(project); ok {
+		stop = root
+	}
+	for _, dir := range ancestors(project, stop) {
+		if accepted := global.Projects[dir].HasTrustDialogAccepted; accepted != nil && *accepted {
+			return claudeWorkspaceTrust{known: true, trusted: true}
+		}
+	}
+	value := "unset"
+	if accepted := global.Projects[project].HasTrustDialogAccepted; accepted != nil {
+		value = "false"
+	}
+	return claudeWorkspaceTrust{known: true, cause: Cause{Setting: fmt.Sprintf("projects[%q].hasTrustDialogAccepted", project), Value: value, Path: path}}
 }
 
 // claudeDisableAllHooks returns the cause that switches every hook off, from
@@ -131,7 +196,7 @@ func applyKill(items []Item, kill *Cause) []Item {
 // readClaudePlugins audits the installation of every plugin that applies to
 // this project, which installed_plugins.json names, then reports every
 // other cached version as a diagnostic.
-func (a *audit) readClaudePlugins(clientID client.ID, configDir string, layers []claudeSettingsLayer, kill *Cause) {
+func (a *audit) readClaudePlugins(clientID client.ID, configDir string, layers []claudeSettingsLayer, kill *Cause, trust claudeWorkspaceTrust) {
 	pluginsDir := filepath.Join(configDir, "plugins")
 	var installed claudeInstalledPlugins
 	if a.readJSON(clientID, "installed-plugins", filepath.Join(pluginsDir, "installed_plugins.json"), false, &installed) == SourceError {
@@ -150,7 +215,7 @@ func (a *audit) readClaudePlugins(clientID client.ID, configDir string, layers [
 			if !applies {
 				continue
 			}
-			a.readClaudePlugin(clientID, name, install, scope, layers, kill)
+			a.readClaudePlugin(clientID, name, install, scope, layers, kill, trust)
 		}
 	}
 	a.claudeCacheOnly(clientID, filepath.Join(pluginsDir, "cache"), recorded)
@@ -173,7 +238,7 @@ func (a *audit) claudeInstallScope(install claudeInstall) (Scope, bool) {
 
 // readClaudePlugin reads a plugin's hooks: the optional default
 // hooks/hooks.json merged with whatever the manifest's "hooks" declares.
-func (a *audit) readClaudePlugin(clientID client.ID, name string, install claudeInstall, scope Scope, layers []claudeSettingsLayer, kill *Cause) {
+func (a *audit) readClaudePlugin(clientID client.ID, name string, install claudeInstall, scope Scope, layers []claudeSettingsLayer, kill *Cause, trust claudeWorkspaceTrust) {
 	root := install.InstallPath
 	base := Item{
 		Client: clientID,
@@ -225,7 +290,11 @@ func (a *audit) readClaudePlugin(clientID client.ID, name string, install claude
 			items[index].disable(*cause)
 		}
 	}
-	a.add(applyKill(items, kill)...)
+	items = applyKill(items, kill)
+	if scope != ScopeUser {
+		items = trust.apply(items)
+	}
+	a.add(items...)
 }
 
 // readClaudeHookFile reads one plugin hook file. A file the manifest names

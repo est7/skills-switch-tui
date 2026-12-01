@@ -154,11 +154,11 @@ func TestAuditOnEmptyHomeIsCompleteAndReportsSourcesAbsent(t *testing.T) {
 	}
 }
 
-func TestAuditReportsReaderlessAdaptersAsUnsupported(t *testing.T) {
+func TestAuditReadsEveryBuiltinAdapter(t *testing.T) {
 	f := newFixture(t)
 	report := f.audit(client.Agy, client.Pi)
 	if !report.Complete {
-		t.Fatalf("unsupported adapters made the report incomplete: %+v", report.Sources)
+		t.Fatalf("empty agy and Pi homes made the report incomplete: %+v", report.Sources)
 	}
 	for _, want := range []struct {
 		id   client.ID
@@ -168,8 +168,8 @@ func TestAuditReportsReaderlessAdaptersAsUnsupported(t *testing.T) {
 		{client.Pi, filepath.Join(f.home, ".pi", "agent", "extensions")},
 	} {
 		source := sourceState(t, report, want.path)
-		if source.State != SourceUnsupported || source.Client != want.id {
-			t.Fatalf("%s source = %+v, want unsupported", want.id, source)
+		if source.State != SourceAbsent || source.Client != want.id {
+			t.Fatalf("%s source = %+v, want a reader that finds it absent", want.id, source)
 		}
 	}
 }

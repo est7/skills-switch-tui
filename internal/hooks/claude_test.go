@@ -37,6 +37,7 @@ func newClaudeFixture(t *testing.T) claudeFixture {
     "clarify@1st-cc-plugin": false
   }
 }`)
+	f.write(filepath.Join(f.home, ".claude.json"), `{"projects": {"`+canonical(f.project)+`": {"hasTrustDialogAccepted": true}}}`)
 	f.projectSettings = f.write(filepath.Join(f.project, ".claude", "settings.json"), `{
   "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "project-start"}]}]}
 }`)

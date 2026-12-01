@@ -21,11 +21,14 @@ import (
 type codexConfig struct {
 	path     string
 	read     bool
+	absent   bool
 	features *bool
 	hooks    hookEvents
 	hooksErr error
 	state    map[string]codexHookState
 	plugins  map[string]codexPluginState
+	projects map[string]string
+	markers  []string
 }
 
 type codexHookState struct {
@@ -66,6 +69,13 @@ func readCodex(a *audit, definition client.Definition) {
 		items = append(items, a.codexInlineItems(definition.ID, ScopeProject, project)...)
 	}
 	items = append(items, a.readCodexPlugins(definition.ID, codexHome, user)...)
+	trust := codexProjectTrust{trusted: true}
+	if a.options.ProjectRoot != "" {
+		trust = codexTrustFor(a.options.ProjectRoot, user)
+	}
+	if !trust.trusted {
+		project = codexConfig{}
+	}
 	kill := codexFeatureKill(user, project)
 	for index := range items {
 		item := &items[index]
@@ -73,8 +83,68 @@ func readCodex(a *audit, definition client.Definition) {
 		if kill != nil {
 			item.disable(*kill)
 		}
+		if item.Scope == ScopeProject {
+			trust.apply(item)
+		}
 	}
 	a.add(items...)
+}
+
+// codexProjectTrust is whether Codex loads the project's .codex layer: its
+// hooks.json, inline hooks, and [features]. Codex 0.172.0 loads a project
+// layer only when the project's [projects."<dir>"].trust_level in the user
+// config is "trusted" (codex-rs config/src/loader/mod.rs decision_for_dir).
+type codexProjectTrust struct {
+	known   bool
+	trusted bool
+	cause   Cause
+}
+
+func (t codexProjectTrust) apply(item *Item) {
+	switch {
+	case t.trusted:
+	case !t.known:
+		item.markUnknown()
+	default:
+		item.gate(t.cause)
+	}
+}
+
+// codexTrustFor looks up the trust decision as Codex does: the project
+// directory's key, then its project root's (the nearest ancestor holding a
+// project_root_markers entry, .git by default), then the repository root's,
+// which for a linked worktree is the main checkout. Each key is tried as
+// the canonical path, then as given. Unreadable user config leaves trust
+// unknown.
+func codexTrustFor(projectRoot string, user codexConfig) codexProjectTrust {
+	if !user.read && !user.absent {
+		return codexProjectTrust{}
+	}
+	markers := user.markers
+	if markers == nil {
+		markers = []string{".git"}
+	}
+	dirs := []string{projectRoot}
+	if root, ok := markerRoot(projectRoot, markers); ok {
+		dirs = append(dirs, root)
+	}
+	if checkout, ok := gitCheckoutRoot(projectRoot); ok {
+		dirs = append(dirs, mainRepoRoot(checkout))
+	}
+	for _, dir := range dirs {
+		for _, key := range []string{canonical(dir), filepath.Clean(dir)} {
+			level, ok := user.projects[key]
+			if !ok {
+				continue
+			}
+			if level == "trusted" {
+				return codexProjectTrust{known: true, trusted: true}
+			}
+			return codexProjectTrust{known: true, cause: Cause{Setting: fmt.Sprintf("projects.%q.trust_level", key), Value: level, Path: user.path}}
+		}
+	}
+	key := canonical(dirs[len(dirs)-1])
+	return codexProjectTrust{known: true, cause: Cause{Setting: fmt.Sprintf("projects.%q.trust_level", key), Value: "unset", Path: user.path}}
 }
 
 // codexItems expands Codex hook events into items, each carrying the
@@ -388,18 +458,21 @@ func (a *audit) readCodexConfig(clientID client.ID, path string) codexConfig {
 	config := codexConfig{path: path}
 	data, state := a.readFile(clientID, "config", path, false)
 	if state != SourceRead {
+		config.absent = state == SourceAbsent
 		return config
 	}
 	var raw struct {
-		Features map[string]any            `toml:"features"`
-		Hooks    map[string]any            `toml:"hooks"`
-		Plugins  map[string]map[string]any `toml:"plugins"`
+		Features           map[string]any            `toml:"features"`
+		Hooks              map[string]any            `toml:"hooks"`
+		Plugins            map[string]map[string]any `toml:"plugins"`
+		Projects           map[string]map[string]any `toml:"projects"`
+		ProjectRootMarkers any                       `toml:"project_root_markers"`
 	}
 	if _, err := toml.Decode(string(data), &raw); err != nil {
 		a.source(clientID, "config", path, SourceError, fmt.Errorf("parse config: %w", err))
 		return config
 	}
-	if err := config.decode(raw.Features, raw.Hooks, raw.Plugins); err != nil {
+	if err := errors.Join(config.decode(raw.Features, raw.Hooks, raw.Plugins), config.decodeProjects(raw.Projects, raw.ProjectRootMarkers)); err != nil {
 		a.source(clientID, "config", path, SourceError, fmt.Errorf("parse config: %w", err))
 		return config
 	}
@@ -435,6 +508,39 @@ func (c *codexConfig) decode(features, hooks map[string]any, plugins map[string]
 		return fmt.Errorf("hooks: %w", err)
 	}
 	c.hooks, _, c.hooksErr = decodeCodexEvents(data)
+	return nil
+}
+
+// decodeProjects reads the project trust table and project_root_markers.
+// A trust_level must be "trusted" or "untrusted", as Codex's TrustLevel.
+func (c *codexConfig) decodeProjects(projects map[string]map[string]any, markers any) error {
+	c.projects = map[string]string{}
+	for key, project := range projects {
+		value, ok := project["trust_level"]
+		if !ok {
+			continue
+		}
+		level, isString := value.(string)
+		if !isString || (level != "trusted" && level != "untrusted") {
+			return fmt.Errorf("projects.%q.trust_level must be \"trusted\" or \"untrusted\"", key)
+		}
+		c.projects[key] = level
+	}
+	if markers == nil {
+		return nil
+	}
+	list, ok := markers.([]any)
+	if !ok {
+		return errors.New("project_root_markers must be a list of strings")
+	}
+	c.markers = []string{}
+	for _, marker := range list {
+		name, isString := marker.(string)
+		if !isString {
+			return errors.New("project_root_markers must be a list of strings")
+		}
+		c.markers = append(c.markers, name)
+	}
 	return nil
 }
 
