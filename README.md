@@ -61,10 +61,13 @@ The built-in client registry owns both project-local and user-global client adap
 | `codex` | `.agents/skills` (symlink) | `~/.agents/skills` | `.codex/config.toml` | `.codex/prompts`, `.codex/hooks` | `.codex/agents` | — | `.codex/` (`AGENTS.md`) |
 | `claude` | `.claude/skills` (symlink) | `~/.claude/skills` | `.mcp.json` | `.claude/commands`, `.claude/hooks` | `.claude/agents` | `.claude/output-styles` | `.claude/` |
 | `agy` | `.agents/skills` (managed copy) | `~/.gemini/config/skills` | `.agents/mcp_config.json` | — | `.gemini/config/agents` | — | `.gemini/config/` (`AGENTS.md`) |
+| `pi` | — | — | — | — | — | — | — |
+
+Each built-in also declares where its native user-global hooks live, for the read-only hook audit: `codex` `~/.codex/hooks.json` (`codex-json`), `claude` `~/.claude/settings.json` (`claude-json`), `agy` `~/.gemini/config/plugins` (`agy-plugin-dir`), and `pi` `~/.pi/agent/extensions` (`pi-extension`). Built-in `pi` declares nothing else; add its Skill, prompt, or project adapters in `resources/registry.yaml` as below.
 
 Antigravity (`agy`) ignores project-scope symlinks whose target resolves outside the workspace root, so enabling a project Skill for `agy` materializes a managed directory copy (carrying an internal `.skills-switch-managed.json` ownership and content-hash marker) under `.agents/skills/<name>`. Because `codex` and `agy` share `.agents/skills`, a managed copy is visible to both clients: enabling `codex` alone keeps a lightweight symlink (`agy` stays disabled), enabling `agy` upgrades a managed symlink to a copy (rejected if a peer sharing `.agents/skills`, such as `codex`, does not support the Skill or already has it configured globally — disable the peer's global projection first or use `--scope global --client agy`), and disabling or promoting `codex` alone on an existing shared copy is refused so `agy` is not silently wiped (include `--client agy`, or disable/promote `agy`, to remove the shared copy). `source update` refreshes clean copies automatically while refusing to overwrite locally edited copies (`conflict`). User-global `agy` Skills under `~/.gemini/config/skills` use symlinks and stay isolated from `~/.agents/skills` — remove any `~/.gemini/config/skills.json` entry bridging `~/.agents/skills` if you want `codex` and `agy` global Skills toggled independently.
 
-Clients are data, not a closed enum. Built-ins live in the binary; `resources/registry.yaml` can override them (including `projectSkillsMode: symlink|copy` and `projectMCPFormat: claude-json|codex-toml|agy-json`) or add another client without changing Go code:
+Clients are data, not a closed enum. Built-ins live in the binary; `resources/registry.yaml` can override them (including `projectSkillsMode: symlink|copy`, `projectMCPFormat: claude-json|codex-toml|agy-json`, and `userHooksTarget` with `userHooksAdapter: claude-json|codex-json|agy-plugin-dir|pi-extension`) or add another client without changing Go code:
 
 ```yaml
 version: 1
@@ -97,7 +100,7 @@ sources:
 
 Override the complete resource root with `--resources` or `SKILLS_SWITCH_RESOURCES`. The old pre-release `--sources` surface is intentionally unsupported.
 
-When `defaults.targets` is omitted, shared local and vendor Skills support every registered client. A physical scope directory named after a registered client supports only that client, so adding the `pi` adapter automatically makes `local/pi`, `vendor/pi`, and `archived/pi` valid scopes. Their logical IDs become `local-pi-only`, `vendor-pi-only/*`, and `archived-pi-only/*`. Unknown scope directories fail catalog loading instead of being ignored. Per-Skill overrides remain available for exceptions within a shared source. A new MCP serialization format still requires a Go adapter; Pi intentionally has no built-in MCP adapter because Pi core does not implement MCP.
+When `defaults.targets` is omitted, shared local and vendor Skills support every registered client. A physical scope directory named after a client with a Skill adapter supports only that client, so adding a `pi` Skill adapter automatically makes `local/pi`, `vendor/pi`, and `archived/pi` valid scopes. Their logical IDs become `local-pi-only`, `vendor-pi-only/*`, and `archived-pi-only/*`. Unknown scope directories fail catalog loading instead of being ignored. Per-Skill overrides remain available for exceptions within a shared source. A new MCP serialization format still requires a Go adapter; Pi intentionally has no built-in MCP adapter because Pi core does not implement MCP.
 
 ## Install and build
 

@@ -1,0 +1,239 @@
+package hooks
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/est7/skills-switch-tui/internal/client"
+)
+
+// Options is one audit's inputs. ProjectRoot and ResourcesRoot are optional:
+// without a project the audit reads only user-global sources, and without a
+// resources root it reports no legacy projections. Only narrows the audit to
+// those client IDs; empty means every client the registry declares user hooks
+// for.
+type Options struct {
+	UserHome      string
+	ProjectRoot   string
+	ResourcesRoot string
+	Clients       client.Registry
+	Only          []client.ID
+}
+
+// reader audits one client's native hooks. Each registry UserHooksAdapter
+// value maps to one reader; the audit never switches on client IDs.
+type reader func(*audit, client.Definition)
+
+var readers = map[client.UserHooksAdapter]reader{
+	client.UserHooksClaudeJSON: readClaude,
+	client.UserHooksCodexJSON:  readCodex,
+}
+
+// Audit statically scans every selected client's hook sources. It returns an
+// error only for invalid options; a source it cannot read or parse makes the
+// report incomplete instead, keeping every row that survived.
+func Audit(options Options) (Report, error) {
+	if options.UserHome == "" {
+		return Report{}, errors.New("hooks audit requires a user home")
+	}
+	definitions, err := selectClients(options.Clients, options.Only)
+	if err != nil {
+		return Report{}, err
+	}
+	a := &audit{
+		options: options,
+		report: Report{
+			Version:     ReportVersion,
+			Complete:    true,
+			Sources:     []Source{},
+			Items:       []Item{},
+			Diagnostics: []Diagnostic{},
+		},
+	}
+	for _, definition := range definitions {
+		read, ok := readers[definition.UserHooksAdapter]
+		if !ok {
+			target, _, _ := options.Clients.UserHooks(options.UserHome, definition.ID)
+			a.source(definition.ID, string(definition.UserHooksAdapter), target, SourceUnsupported, nil)
+			continue
+		}
+		read(a, definition)
+		a.legacyProjections(definition)
+	}
+	return a.report, nil
+}
+
+func selectClients(registry client.Registry, ids []client.ID) ([]client.Definition, error) {
+	if len(ids) == 0 {
+		var definitions []client.Definition
+		for _, definition := range registry.Definitions() {
+			if definition.Supports(client.CapabilityUserHooks) {
+				definitions = append(definitions, definition)
+			}
+		}
+		return definitions, nil
+	}
+	definitions := make([]client.Definition, 0, len(ids))
+	seen := make(map[client.ID]bool, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if err := registry.Require(id, client.CapabilityUserHooks); err != nil {
+			return nil, err
+		}
+		definition, _ := registry.Definition(id)
+		definitions = append(definitions, definition)
+	}
+	return definitions, nil
+}
+
+type audit struct {
+	options Options
+	report  Report
+}
+
+func (a *audit) source(clientID client.ID, kind, path string, state SourceState, err error) {
+	source := Source{Client: clientID, Kind: kind, Path: path, State: state}
+	if err != nil {
+		source.Error = err.Error()
+	}
+	if state == SourceError {
+		a.report.Complete = false
+	}
+	a.report.Sources = append(a.report.Sources, source)
+}
+
+func (a *audit) diagnose(clientID client.ID, code, path, message string) {
+	a.report.Diagnostics = append(a.report.Diagnostics, Diagnostic{Client: clientID, Code: code, Path: path, Message: message})
+}
+
+func (a *audit) add(items ...Item) {
+	a.report.Items = append(a.report.Items, items...)
+}
+
+// readJSON reads an optional JSON source into target and records it. It
+// reports whether target holds the file's contents.
+func (a *audit) readJSON(clientID client.ID, kind, path string, target any) bool {
+	data, ok := a.readFile(clientID, kind, path)
+	if !ok {
+		return false
+	}
+	if err := json.Unmarshal(data, target); err != nil {
+		a.source(clientID, kind, path, SourceError, fmt.Errorf("parse %s: %w", kind, err))
+		return false
+	}
+	a.source(clientID, kind, path, SourceRead, nil)
+	return true
+}
+
+// readFile reads an optional source. A missing file is recorded as absent;
+// any other failure makes the report incomplete.
+func (a *audit) readFile(clientID client.ID, kind, path string) ([]byte, bool) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		a.source(clientID, kind, path, SourceAbsent, nil)
+		return nil, false
+	}
+	if err != nil {
+		a.source(clientID, kind, path, SourceError, err)
+		return nil, false
+	}
+	return data, true
+}
+
+type pluginManifest struct {
+	Name    string          `json:"name"`
+	Version string          `json:"version"`
+	Hooks   json.RawMessage `json:"hooks"`
+}
+
+// readPluginManifest reads a plugin manifest's hook declaration: hook file
+// paths relative to the plugin root, an inline hooks object, or neither. A
+// malformed manifest or hooks value is a source error.
+func (a *audit) readPluginManifest(clientID client.ID, path string) ([]string, *hooksFile) {
+	data, ok := a.readFile(clientID, "plugin-manifest", path)
+	if !ok {
+		return nil, nil
+	}
+	var manifest pluginManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		a.source(clientID, "plugin-manifest", path, SourceError, fmt.Errorf("parse plugin-manifest: %w", err))
+		return nil, nil
+	}
+	refs, inline, err := pluginHookRefs(manifest.Hooks)
+	if err != nil {
+		a.source(clientID, "plugin-manifest", path, SourceError, err)
+		return nil, nil
+	}
+	a.source(clientID, "plugin-manifest", path, SourceRead, nil)
+	return refs, inline
+}
+
+// legacyProjections reports links under the client's v0.20.0 project hooks
+// directory that resolve into the SSOT hooks catalog. Other files there are
+// not skills-switch's and are left out.
+func (a *audit) legacyProjections(definition client.Definition) {
+	if a.options.ProjectRoot == "" || a.options.ResourcesRoot == "" || definition.ProjectHooksDir == "" {
+		return
+	}
+	root := filepath.Join(a.options.ProjectRoot, filepath.FromSlash(definition.ProjectHooksDir))
+	if _, err := os.Lstat(root); errors.Is(err, fs.ErrNotExist) {
+		a.source(definition.ID, "legacy-projection", root, SourceAbsent, nil)
+		return
+	}
+	catalogRoot := canonical(filepath.Join(a.options.ResourcesRoot, "hooks"))
+	var items []Item
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&fs.ModeSymlink == 0 {
+			return nil
+		}
+		target, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			a.diagnose(definition.ID, "broken-legacy-projection", path, err.Error())
+			return nil
+		}
+		if !within(target, catalogRoot) {
+			return nil
+		}
+		items = append(items, Item{
+			Client: definition.ID,
+			Scope:  ScopeProject,
+			Source: ItemSource{Kind: "legacy-projection", Path: path, Target: target},
+			Event:  EventUnknown,
+			Type:   TypeCommand,
+			Owner:  OwnerLegacyProjection,
+			State:  StateEnabled,
+		})
+		return nil
+	})
+	if err != nil {
+		a.source(definition.ID, "legacy-projection", root, SourceError, err)
+	} else {
+		a.source(definition.ID, "legacy-projection", root, SourceRead, nil)
+	}
+	a.add(items...)
+}
+
+// canonical resolves symlinks in path, or returns it cleaned when it cannot
+// be resolved, so macOS /var and /private/var aliases compare equal.
+func canonical(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return filepath.Clean(path)
+}
+
+func within(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
