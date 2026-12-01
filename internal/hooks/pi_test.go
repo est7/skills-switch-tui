@@ -595,3 +595,16 @@ func TestAuditPiIgnoreFilesAreCaseInsensitiveAndBraceLiteral(t *testing.T) {
 		t.Fatalf("extensions = %v, want %v (Pi 0.84.2 with ignore defaults)", found, want)
 	}
 }
+
+func TestAuditPiIgnoreFilesMatchNonASCIINames(t *testing.T) {
+	f := newPiFixture(t)
+	f.write(filepath.Join(f.userExt, ".gitignore"), "旧版.ts\n\\é*.ts\n")
+	for _, name := range []string{"旧版.ts", "保留.ts", "étape.ts"} {
+		f.write(filepath.Join(f.userExt, name), "export default () => {}\n")
+	}
+	report := f.audit()
+
+	find(t, report, byPath(filepath.Join(f.userExt, "保留.ts")), "extension no rule ignores")
+	absent(t, report, byPath(filepath.Join(f.userExt, "旧版.ts")), "extension a non-ASCII rule ignores")
+	absent(t, report, byPath(filepath.Join(f.userExt, "étape.ts")), "extension an escaped non-ASCII rule ignores")
+}

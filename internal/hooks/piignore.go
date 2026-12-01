@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // piIgnoreFiles are the ignore files Pi 0.84.2 reads in each directory it
@@ -110,8 +111,9 @@ func gitignoreRegexp(glob string) string {
 		case c == '?':
 			out.WriteString("[^/]")
 		case c == '\\' && index+1 < len(glob):
-			index++
-			out.WriteString(regexp.QuoteMeta(glob[index : index+1]))
+			_, width := utf8.DecodeRuneInString(glob[index+1:])
+			out.WriteString(regexp.QuoteMeta(glob[index+1 : index+1+width]))
+			index += width
 		case c == '[':
 			end := strings.IndexByte(glob[index+1:], ']')
 			if end < 0 {
@@ -125,7 +127,9 @@ func gitignoreRegexp(glob string) string {
 			out.WriteString("[" + strings.ReplaceAll(class, `\`, `\\`) + "]")
 			index += end + 1
 		default:
-			out.WriteString(regexp.QuoteMeta(string(c)))
+			_, width := utf8.DecodeRuneInString(glob[index:])
+			out.WriteString(regexp.QuoteMeta(glob[index : index+width]))
+			index += width - 1
 		}
 	}
 	return out.String()
