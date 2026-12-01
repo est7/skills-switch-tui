@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
-	"strings"
 
 	"github.com/est7/skills-switch-tui/internal/client"
 )
@@ -54,6 +53,7 @@ func (p *piPackageEntry) UnmarshalJSON(data []byte) error {
 type piLayer struct {
 	scope    Scope
 	baseDir  string
+	extDir   string
 	path     string
 	settings piSettings
 	present  bool
@@ -100,12 +100,13 @@ type piReader struct {
 func readPi(a *audit, definition client.Definition) {
 	extensionsDir, _, _ := a.options.Clients.UserHooks(a.options.UserHome, definition.ID)
 	r := &piReader{a: a, id: definition.ID, agentDir: filepath.Dir(extensionsDir), recorded: map[string]bool{}}
-	r.user = r.readLayer(ScopeUser, r.agentDir)
+	r.user = r.readLayer(ScopeUser, r.agentDir, extensionsDir)
 	if a.options.ProjectRoot == "" {
 		a.add(r.items(r.resolve(false))...)
 		return
 	}
-	r.project = r.readLayer(ScopeProject, filepath.Join(a.options.ProjectRoot, ".pi"))
+	projectDir := filepath.Join(a.options.ProjectRoot, ".pi")
+	r.project = r.readLayer(ScopeProject, projectDir, filepath.Join(projectDir, "extensions"))
 	withProject := r.resolve(true)
 	var projectItems []Item
 	for _, resource := range withProject {
@@ -129,8 +130,11 @@ func readPi(a *audit, definition client.Definition) {
 	}
 }
 
-func (r *piReader) readLayer(scope Scope, baseDir string) piLayer {
-	layer := piLayer{scope: scope, baseDir: baseDir, path: filepath.Join(baseDir, "settings.json")}
+// readLayer reads one settings scope. baseDir roots its settings, packages,
+// and relative paths; extDir is the directory it auto-discovers extensions
+// in, which for the user scope is the registry's UserHooksTarget.
+func (r *piReader) readLayer(scope Scope, baseDir, extDir string) piLayer {
+	layer := piLayer{scope: scope, baseDir: baseDir, extDir: extDir, path: filepath.Join(baseDir, "settings.json")}
 	state := r.a.readJSON(r.id, "settings", layer.path, false, &layer.settings)
 	layer.present = state != SourceAbsent
 	layer.known = state != SourceError
@@ -235,77 +239,6 @@ func (p piPackageEntry) autoloadOff() bool {
 	return p.object && p.Autoload != nil && !*p.Autoload
 }
 
-// piSource is a parsed package source.
-type piSource struct {
-	kind string
-	name string
-	host string
-	path string
-}
-
-// parsePiSource is parseSource: npm:<spec>, a git source, or a local path.
-// Only the parts the audit needs to find the installed copy are kept.
-func parsePiSource(source string) piSource {
-	source = strings.TrimSpace(source)
-	if spec, ok := strings.CutPrefix(source, "npm:"); ok {
-		spec = strings.TrimSpace(spec)
-		name := spec
-		if at := strings.LastIndex(spec, "@"); at > 0 {
-			name = spec[:at]
-		}
-		return piSource{kind: "npm", name: name}
-	}
-	if git, ok := parsePiGit(source); ok {
-		return git
-	}
-	return piSource{kind: "local", path: source}
-}
-
-// parsePiGit reads git:<host>/<path>[@ref], an https://, ssh://, or git://
-// URL, or git@<host>:<path>, into the host and repository path Pi installs
-// it under.
-func parsePiGit(source string) (piSource, bool) {
-	url, prefixed := strings.CutPrefix(source, "git:")
-	url = strings.TrimSpace(url)
-	scheme := ""
-	for _, candidate := range []string{"https://", "http://", "ssh://", "git://"} {
-		if strings.HasPrefix(url, candidate) {
-			scheme = candidate
-		}
-	}
-	if !prefixed && scheme == "" {
-		return piSource{}, false
-	}
-	var host, path string
-	switch {
-	case strings.HasPrefix(url, "git@"):
-		var ok bool
-		host, path, ok = strings.Cut(strings.TrimPrefix(url, "git@"), ":")
-		if !ok {
-			return piSource{}, false
-		}
-	default:
-		rest := strings.TrimPrefix(url, scheme)
-		if at := strings.Index(rest, "@"); at >= 0 && at < strings.Index(rest+"/", "/") {
-			rest = rest[at+1:]
-		}
-		var ok bool
-		host, path, ok = strings.Cut(rest, "/")
-		if !ok {
-			return piSource{}, false
-		}
-		host, _, _ = strings.Cut(host, ":")
-	}
-	if at := strings.Index(path, "@"); at >= 0 {
-		path = path[:at]
-	}
-	path = strings.TrimSuffix(strings.Trim(path, "/"), ".git")
-	if host == "" || strings.Count(path, "/") < 1 || strings.Contains(path, "..") {
-		return piSource{}, false
-	}
-	return piSource{kind: "git", host: host, path: path}, true
-}
-
 func (r *piReader) packageIdentity(source string, layer *piLayer) string {
 	parsed := parsePiSource(source)
 	switch parsed.kind {
@@ -346,6 +279,12 @@ func (r *piReader) packageResources(pkg *piPackage) []piResource {
 		r.record("package", root, SourceError, fmt.Errorf("configured package %q is not installed at %s", pkg.entry.Source, root))
 		return nil
 	}
+	if parsed.kind == "npm" {
+		if err := checkNpmInstall(root, parsed); err != nil {
+			r.record("package", root, SourceError, fmt.Errorf("configured package %q: %w", pkg.entry.Source, err))
+			return nil
+		}
+	}
 	r.record("package", root, SourceRead, nil)
 	base := Item{
 		Client: r.id,
@@ -368,6 +307,9 @@ func (r *piReader) packageResources(pkg *piPackage) []piResource {
 	enabled := piVerdict{enabled: true}
 	if !info.IsDir() {
 		return []piResource{resource(root, enabled)}
+	}
+	if err := piManifestProblem(root); err != nil {
+		r.record("package-manifest", filepath.Join(root, "package.json"), SourceError, err)
 	}
 	home := r.a.options.UserHome
 	manifest, _ := readPiManifest(filepath.Join(root, "package.json"))
@@ -450,7 +392,7 @@ func packageVersion(root string) string {
 	var pkg struct {
 		Version string `json:"version"`
 	}
-	if json.Unmarshal(data, &pkg) != nil {
+	if json.Unmarshal(stripBOM(data), &pkg) != nil {
 		return ""
 	}
 	return pkg.Version
@@ -483,7 +425,7 @@ func (r *piReader) settingsEntries(layer *piLayer) []piResource {
 // autoDiscovered lists the layer's extensions directory, each entry
 // switched by the layer's own `!`, `+`, and `-` entries only.
 func (r *piReader) autoDiscovered(layer *piLayer) []piResource {
-	dir := filepath.Join(layer.baseDir, "extensions")
+	dir := layer.extDir
 	if !isDir(dir) {
 		r.record("extensions", dir, SourceAbsent, nil)
 		return nil

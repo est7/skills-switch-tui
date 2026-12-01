@@ -58,41 +58,80 @@ func readCodex(a *audit, definition client.Definition) {
 	userHooks, _, _ := a.options.Clients.UserHooks(a.options.UserHome, definition.ID)
 	codexHome := filepath.Dir(userHooks)
 	user := a.readCodexConfig(definition.ID, filepath.Join(codexHome, "config.toml"))
-	project := codexConfig{}
 	var items []Item
 	items = append(items, a.readCodexHooksFile(definition.ID, ScopeUser, userHooks)...)
 	items = append(items, a.codexInlineItems(definition.ID, ScopeUser, user)...)
-	if a.options.ProjectRoot != "" {
-		projectDir := filepath.Join(a.options.ProjectRoot, ".codex")
-		items = append(items, a.readCodexHooksFile(definition.ID, ScopeProject, filepath.Join(projectDir, "hooks.json"))...)
-		project = a.readCodexConfig(definition.ID, filepath.Join(projectDir, "config.toml"))
-		items = append(items, a.codexInlineItems(definition.ID, ScopeProject, project)...)
-	}
-	items = append(items, a.readCodexPlugins(definition.ID, codexHome, user)...)
-	trust := codexProjectTrust{trusted: true}
-	if a.options.ProjectRoot != "" {
-		trust = codexTrustFor(a.options.ProjectRoot, user)
-	}
-	if !trust.trusted {
-		project = codexConfig{}
-	}
-	kill := codexFeatureKill(user, project)
-	for index := range items {
-		item := &items[index]
-		codexResolve(item, user)
-		if kill != nil {
-			item.disable(*kill)
+	// Feature precedence runs from the user config up through every project
+	// layer Codex loads, the closest to the project winning.
+	configs := []codexConfig{user}
+	var layerItems [][]Item
+	var layerTrust []codexProjectTrust
+	for _, dir := range codexProjectDirs(a.options.ProjectRoot, user, codexHome) {
+		trust := codexTrustFor(dir, user)
+		dotCodex := filepath.Join(dir, ".codex")
+		layer := a.readCodexHooksFile(definition.ID, ScopeProject, filepath.Join(dotCodex, "hooks.json"))
+		config := a.readCodexConfig(definition.ID, filepath.Join(dotCodex, "config.toml"))
+		layer = append(layer, a.codexInlineItems(definition.ID, ScopeProject, config)...)
+		if trust.trusted {
+			configs = append(configs, config)
 		}
-		if item.Scope == ScopeProject {
-			trust.apply(item)
-		}
+		layerItems = append(layerItems, layer)
+		layerTrust = append(layerTrust, trust)
 	}
-	a.add(items...)
+	plugins := a.readCodexPlugins(definition.ID, codexHome, user)
+	kill := codexFeatureKill(configs)
+	resolve := func(group []Item, trust *codexProjectTrust) []Item {
+		for index := range group {
+			item := &group[index]
+			codexResolve(item, user)
+			if kill != nil {
+				item.disable(*kill)
+			}
+			if trust != nil {
+				trust.apply(item)
+			}
+		}
+		return group
+	}
+	a.add(resolve(items, nil)...)
+	for index := range layerItems {
+		a.add(resolve(layerItems[index], &layerTrust[index])...)
+	}
+	a.add(resolve(plugins, nil)...)
 }
 
-// codexProjectTrust is whether Codex loads the project's .codex layer: its
+// codexProjectDirs lists the directories whose .codex folder Codex 0.172.0
+// reads as project layers: from the project root (the nearest ancestor of
+// the project holding a project_root_markers entry, .git by default) down
+// to the project itself, lowest precedence first (config/src/loader/mod.rs
+// discover_project_layers). Without a marker only the project counts. A
+// .codex folder that is CODEX_HOME is the user layer, not a project one.
+func codexProjectDirs(project string, user codexConfig, codexHome string) []string {
+	if project == "" {
+		return nil
+	}
+	markers := user.markers
+	if markers == nil {
+		markers = []string{".git"}
+	}
+	stop := project
+	if root, ok := markerRoot(project, markers); ok {
+		stop = root
+	}
+	var dirs []string
+	for _, dir := range ancestors(project, stop) {
+		dotCodex := filepath.Join(dir, ".codex")
+		if !isDir(dotCodex) || canonical(dotCodex) == canonical(codexHome) {
+			continue
+		}
+		dirs = append([]string{dir}, dirs...)
+	}
+	return dirs
+}
+
+// codexProjectTrust is whether Codex loads a project .codex layer: its
 // hooks.json, inline hooks, and [features]. Codex 0.172.0 loads a project
-// layer only when the project's [projects."<dir>"].trust_level in the user
+// layer only when its directory's [projects."<dir>"].trust_level in the user
 // config is "trusted" (codex-rs config/src/loader/mod.rs decision_for_dir).
 type codexProjectTrust struct {
 	known   bool
@@ -110,13 +149,13 @@ func (t codexProjectTrust) apply(item *Item) {
 	}
 }
 
-// codexTrustFor looks up the trust decision as Codex does: the project
-// directory's key, then its project root's (the nearest ancestor holding a
-// project_root_markers entry, .git by default), then the repository root's,
-// which for a linked worktree is the main checkout. Each key is tried as
-// the canonical path, then as given. Unreadable user config leaves trust
-// unknown.
-func codexTrustFor(projectRoot string, user codexConfig) codexProjectTrust {
+// codexTrustFor looks up a layer directory's trust as Codex's
+// decision_for_dir does: the directory's key, then its project root's (the
+// nearest ancestor holding a project_root_markers entry, .git by default),
+// then the repository root's, which for a linked worktree is the main
+// checkout. Each key is tried as the canonical path, then as given.
+// Unreadable user config leaves trust unknown.
+func codexTrustFor(dir string, user codexConfig) codexProjectTrust {
 	if !user.read && !user.absent {
 		return codexProjectTrust{}
 	}
@@ -124,15 +163,15 @@ func codexTrustFor(projectRoot string, user codexConfig) codexProjectTrust {
 	if markers == nil {
 		markers = []string{".git"}
 	}
-	dirs := []string{projectRoot}
-	if root, ok := markerRoot(projectRoot, markers); ok {
+	dirs := []string{dir}
+	if root, ok := markerRoot(dir, markers); ok {
 		dirs = append(dirs, root)
 	}
-	if checkout, ok := gitCheckoutRoot(projectRoot); ok {
+	if checkout, ok := gitCheckoutRoot(dir); ok {
 		dirs = append(dirs, mainRepoRoot(checkout))
 	}
-	for _, dir := range dirs {
-		for _, key := range []string{canonical(dir), filepath.Clean(dir)} {
+	for _, candidate := range dirs {
+		for _, key := range []string{canonical(candidate), filepath.Clean(candidate)} {
 			level, ok := user.projects[key]
 			if !ok {
 				continue
@@ -766,9 +805,11 @@ func codexResolve(item *Item, user codexConfig) {
 }
 
 // codexFeatureKill returns the cause when [features].hooks switches every
-// hook off; a project config that sets it overrides the user config.
-func codexFeatureKill(user, project codexConfig) *Cause {
-	for _, config := range []codexConfig{project, user} {
+// hook off. configs run from the user config to the closest loaded project
+// layer; the last that sets it wins.
+func codexFeatureKill(configs []codexConfig) *Cause {
+	for index := len(configs) - 1; index >= 0; index-- {
+		config := configs[index]
 		if !config.read || config.features == nil {
 			continue
 		}

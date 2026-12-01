@@ -388,3 +388,52 @@ func TestAuditAgyHookNameIsInTheItemJSON(t *testing.T) {
 		t.Fatalf("source JSON = %v, want hook rex-amq-adapter", decoded.Source)
 	}
 }
+
+func TestAuditAgyWorkspaceRegistryPathsAreRepositoryRelative(t *testing.T) {
+	f := newAgyFixture(t)
+	if err := os.MkdirAll(filepath.Join(f.project, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(f.project, "app")
+	for _, dir := range []string{filepath.Join(f.project, "team", "root-plugin"), filepath.Join(sub, "team", "app-plugin")} {
+		name := filepath.Base(dir)
+		f.write(filepath.Join(dir, "plugin.json"), `{"name": "`+name+`"}`)
+		f.write(filepath.Join(dir, "hooks.json"), `{"h": {"Stop": [{"command": "`+name+`-stop"}]}}`)
+	}
+	f.write(filepath.Join(sub, ".agents", "plugins.json"), `{"entries": [{"path": "team"}]}`)
+	f.write(f.trustFile, `{"trustedWorkspaces": ["`+f.project+`"]}`)
+	report := f.auditProject(sub)
+
+	find(t, report, byCommand("root-plugin-stop"), "plugin under <repo>/team")
+	absent(t, report, byCommand("app-plugin-stop"), "plugin under the declaring directory's team")
+}
+
+func TestAuditAgyRegistryInheritedTwiceCombinesBothFilters(t *testing.T) {
+	f := newAgyFixture(t)
+	shared := filepath.Join(f.home, "shared-plugins")
+	for _, name := range []string{"foo", "bar", "baz"} {
+		f.write(filepath.Join(shared, name, "plugin.json"), `{"name": "`+name+`"}`)
+		f.write(filepath.Join(shared, name, "hooks.json"), `{"h": {"Stop": [{"command": "`+name+`-stop"}]}}`)
+	}
+	f.write(filepath.Join(f.home, "shared.json"), `{"entries": [{"path": "~/shared-plugins"}]}`)
+	f.write(filepath.Join(f.home, "loop.json"), `{"inherits": [{"path": "~/loop.json"}]}`)
+	f.write(filepath.Join(f.configDir, "plugins.json"), `{"inherits": [
+  {"path": "~/shared.json", "include_only": ["foo"]},
+  {"path": "~/shared.json", "include_only": ["bar"]},
+  {"path": "~/loop.json"}
+]}`)
+	report := f.audit()
+
+	find(t, report, byCommand("foo-stop"), "plugin the first import includes")
+	find(t, report, byCommand("bar-stop"), "plugin the second import includes")
+	absent(t, report, byCommand("baz-stop"), "plugin neither import includes")
+	var cycles []string
+	for _, diagnostic := range report.Diagnostics {
+		if diagnostic.Code == "plugin-registry-cycle" {
+			cycles = append(cycles, diagnostic.Path)
+		}
+	}
+	if len(cycles) != 1 || cycles[0] != filepath.Join(f.home, "loop.json") {
+		t.Fatalf("cycle diagnostics = %v, want only the self-inheriting loop.json", cycles)
+	}
+}

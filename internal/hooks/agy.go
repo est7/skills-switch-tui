@@ -243,25 +243,26 @@ func jsonString(raw json.RawMessage) string {
 	return value
 }
 
-// agyRegistryScope says how one plugins.json resolves its paths: relative
-// to base, or to fallback when nothing exists there, and, for a workspace
-// file, only inside confine.
+// agyRegistryScope says how one plugins.json resolves its relative paths:
+// against base, and, for a workspace file, only inside confine.
 type agyRegistryScope struct {
-	base     string
-	fallback string
-	confine  string
+	base    string
+	confine string
 }
 
 // registry reads a plugins.json: each entry directory is scanned one level
 // deep for plugins that pass the filters, and each inherited file adds its
-// entries under its own filters. An inherited file must exist.
-func (r *agyReader) registry(path string, required bool, scope agyRegistryScope, filters []agyFilter, visited map[string]bool) []Item {
+// entries under its own filters. An inherited file must exist. inStack holds
+// the files being read on the way here, so only a file that inherits itself
+// is a cycle; one inherited twice with different filters is read twice.
+func (r *agyReader) registry(path string, required bool, scope agyRegistryScope, filters []agyFilter, inStack map[string]bool) []Item {
 	key := canonical(path)
-	if visited[key] {
+	if inStack[key] {
 		r.a.diagnose(r.id, "plugin-registry-cycle", path, "plugins.json inherits itself")
 		return nil
 	}
-	visited[key] = true
+	inStack[key] = true
+	defer delete(inStack, key)
 	var registry agyRegistry
 	if r.a.readJSON(r.id, "plugin-registry", path, required, &registry) != SourceRead {
 		return nil
@@ -277,7 +278,7 @@ func (r *agyReader) registry(path string, required bool, scope agyRegistryScope,
 		if !ok {
 			continue
 		}
-		items = append(items, r.registry(inherited, true, scope, append(slicesClone(filters), filter), visited)...)
+		items = append(items, r.registry(inherited, true, scope, append(slicesClone(filters), filter), inStack)...)
 	}
 	for _, entry := range registry.Entries {
 		filter, err := compileAgyFilter(entry)
@@ -305,9 +306,10 @@ func (r *agyReader) registry(path string, required bool, scope agyRegistryScope,
 }
 
 // registryPath resolves a plugins.json path: absolute, home-relative, or
-// relative to the scope's base, falling back to its fallback directory when
-// nothing exists there. A workspace path that resolves outside the
-// workspace is skipped, as Antigravity skips it.
+// relative to the scope's base, which for a workspace file is the
+// repository root (docs/json_configs.md "Workspace-Relative Paths"). A
+// workspace path that resolves outside the workspace is skipped, as
+// Antigravity skips it.
 func (r *agyReader) registryPath(path string, scope agyRegistryScope) (string, bool) {
 	var resolved string
 	switch {
@@ -317,9 +319,6 @@ func (r *agyReader) registryPath(path string, scope agyRegistryScope) (string, b
 		resolved = filepath.Join(r.a.options.UserHome, strings.TrimPrefix(path[1:], "/"))
 	default:
 		resolved = filepath.Join(scope.base, filepath.FromSlash(path))
-		if _, err := os.Stat(resolved); errors.Is(err, fs.ErrNotExist) && scope.fallback != "" {
-			resolved = filepath.Join(scope.fallback, filepath.FromSlash(path))
-		}
 	}
 	if scope.confine != "" && !within(canonical(resolved), scope.confine) {
 		r.a.diagnose(r.id, "plugin-registry-outside-workspace", resolved, "Antigravity skips a workspace plugins.json path outside the workspace")
@@ -378,7 +377,7 @@ func (r *agyReader) workspace() []Item {
 			base := Item{Client: r.id, Scope: ScopeProject, Owner: OwnerExternal, State: StateEnabled, Source: ItemSource{Kind: "hooks"}}
 			items = append(items, r.hookFile(filepath.Join(root, "hooks.json"), base)...)
 			items = append(items, r.pluginsDir(filepath.Join(root, "plugins"), confine)...)
-			scope := agyRegistryScope{base: dir, fallback: stop, confine: confine}
+			scope := agyRegistryScope{base: stop, confine: confine}
 			items = append(items, r.registry(filepath.Join(root, "plugins.json"), false, scope, nil, map[string]bool{})...)
 		}
 	}

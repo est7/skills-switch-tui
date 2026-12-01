@@ -1,7 +1,9 @@
 package hooks
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,8 +13,7 @@ import (
 )
 
 // Extension discovery as Pi 0.84.2 dist/core/package-manager.js does it,
-// statically: nothing is imported or run. Pi also honours .gitignore,
-// .ignore, and .fdignore files while it scans; the audit does not.
+// statically: nothing is imported or run.
 
 // piManifest is the `pi` field of a package.json: the resource lists Pi
 // reads, nil when the field is absent or not a list of strings
@@ -30,7 +31,7 @@ func readPiManifest(packageJSON string) (piManifest, bool) {
 	var pkg struct {
 		Pi map[string]json.RawMessage `json:"pi"`
 	}
-	if json.Unmarshal(data, &pkg) != nil || pkg.Pi == nil {
+	if json.Unmarshal(stripBOM(data), &pkg) != nil || pkg.Pi == nil {
 		return piManifest{}, false
 	}
 	var manifest piManifest
@@ -72,8 +73,9 @@ func piEntryPoints(dir string) []string {
 
 // piDiscover is collectAutoExtensionEntries: the directory's own entry
 // points, else each .ts or .js file in it and each subdirectory's entry
-// points, one level deep. Symlinks are followed; dot entries and
-// node_modules are skipped.
+// points, one level deep. Symlinks are followed; dot entries, node_modules,
+// and what the directory's .gitignore, .ignore, or .fdignore ignore are
+// skipped. An entry point a manifest or index names is never ignored.
 func piDiscover(dir string) []string {
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		return nil
@@ -85,6 +87,8 @@ func piDiscover(dir string) []string {
 	if err != nil {
 		return nil
 	}
+	ignore := &piIgnore{}
+	ignore.add(dir, "")
 	var entries []string
 	for _, child := range children {
 		name := child.Name()
@@ -93,7 +97,7 @@ func piDiscover(dir string) []string {
 		}
 		path := filepath.Join(dir, name)
 		info, err := os.Stat(path)
-		if err != nil {
+		if err != nil || ignore.ignores(name, info.IsDir()) {
 			continue
 		}
 		switch {
@@ -159,6 +163,26 @@ func hasDotSegment(path string) bool {
 		}
 	}
 	return false
+}
+
+// stripBOM drops a leading UTF-8 byte order mark, as Pi's stripBom does
+// before it parses JSON.
+func stripBOM(data []byte) []byte {
+	return bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+}
+
+// piManifestProblem reports a package.json that exists but is not JSON.
+// Pi then reads the package as having no manifest.
+func piManifestProblem(root string) error {
+	data, err := os.ReadFile(filepath.Join(root, "package.json"))
+	if err != nil {
+		return nil
+	}
+	var value any
+	if err := json.Unmarshal(stripBOM(data), &value); err != nil {
+		return fmt.Errorf("parse package.json: %w", err)
+	}
+	return nil
 }
 
 func isDir(path string) bool {

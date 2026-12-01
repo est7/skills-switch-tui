@@ -211,3 +211,46 @@ func TestAuditUntrustedProjectGatesProjectSourcesAcrossClients(t *testing.T) {
 		t.Fatalf("missing trust stores made the report incomplete: %+v", report.Sources)
 	}
 }
+
+func TestAuditCodexReadsEveryProjectLayerFromTheProjectRoot(t *testing.T) {
+	f := newCodexFixture(t)
+	if err := os.MkdirAll(filepath.Join(f.project, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(f.project, "app")
+	rootConfig := f.write(filepath.Join(f.project, ".codex", "config.toml"), "[features]\nhooks = false\n")
+	f.write(filepath.Join(filepath.Dir(f.project), ".codex", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "above-root"}]}]}}`)
+	subHooks := f.write(filepath.Join(sub, ".codex", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "sub-stop"}]}]}}`)
+	f.write(f.userConfig, "[projects.\""+canonical(f.project)+"\"]\ntrust_level = \"trusted\"\n")
+	auditSub := func() Report {
+		report, err := Audit(Options{UserHome: f.home, ProjectRoot: sub, Clients: client.DefaultRegistry(), Only: []client.ID{client.Codex}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+
+	kill := Cause{Setting: "features.hooks", Value: "false", Path: rootConfig}
+	report := auditSub()
+	root := find(t, report, byCommand("project-stop"), "trusted root layer hook")
+	if root.Scope != ScopeProject || root.Source.Path != f.projectHooks {
+		t.Fatalf("root layer hook = %+v", root)
+	}
+	assertState(t, root, StateDisabled, kill)
+	assertState(t, find(t, report, byCommand("sub-stop"), "nested layer hook"), StateDisabled, kill)
+	assertState(t, find(t, report, byCommand("rtk hook codex"), "user hook under the root layer's features.hooks"), StateDisabled, kill)
+
+	f.write(filepath.Join(sub, ".codex", "config.toml"), "[features]\nhooks = true\n")
+	report = auditSub()
+	assertState(t, find(t, report, byCommand("rtk hook codex"), "user hook after the closer layer re-enables hooks"), StateEnabled)
+	if item := find(t, report, byCommand("sub-stop"), "nested hook"); item.Source.Path != subHooks {
+		t.Fatalf("nested hook source = %q", item.Source.Path)
+	}
+
+	f.write(f.userConfig, "[projects.\""+canonical(f.project)+"\"]\ntrust_level = \"trusted\"\n[projects.\""+canonical(sub)+"\"]\ntrust_level = \"untrusted\"\n")
+	report = auditSub()
+	gate := Cause{Setting: fmt.Sprintf("projects.%q.trust_level", canonical(sub)), Value: "untrusted", Path: f.userConfig}
+	assertState(t, find(t, report, byCommand("sub-stop"), "hook of an untrusted nested layer"), StateDisabled, kill, gate)
+	assertState(t, find(t, report, byCommand("project-stop"), "hook of the trusted root layer"), StateDisabled, kill)
+	absent(t, report, byCommand("above-root"), "layer above the project root")
+}

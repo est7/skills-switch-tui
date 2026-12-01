@@ -300,3 +300,199 @@ func TestPiPatternsMatchLikePi(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditPiNpmInstallMustSatisfyTheConfiguredSpec(t *testing.T) {
+	demo := func(f piFixture) string {
+		root := filepath.Join(f.agentDir, "npm", "node_modules", "@scope", "demo")
+		f.write(filepath.Join(root, "extensions", "demo.ts"), "export default () => {}\n")
+		return root
+	}
+	for name, test := range map[string]struct {
+		spec     string
+		manifest *string
+		loads    bool
+	}{
+		"exact match":       {"npm:@scope/demo@2.0.0", strPtr(`{"version": "2.0.0"}`), true},
+		"range match":       {"npm:@scope/demo@^2.0.0", strPtr(`{"version": "2.3.1"}`), true},
+		"no spec":           {"npm:@scope/demo", strPtr(`{"version": "0.0.1"}`), true},
+		"dist tag":          {"npm:@scope/demo@latest", strPtr(`{"version": "9.9.9"}`), true},
+		"older than exact":  {"npm:@scope/demo@2.0.0", strPtr(`{"version": "1.0.0"}`), false},
+		"outside the range": {"npm:@scope/demo@^2.0.0", strPtr(`{"version": "3.0.0"}`), false},
+		"prerelease":        {"npm:@scope/demo@^2.0.0", strPtr(`{"version": "2.1.0-beta.1"}`), false},
+		"no version":        {"npm:@scope/demo@2.0.0", strPtr(`{"name": "demo"}`), false},
+		"malformed":         {"npm:@scope/demo@2.0.0", strPtr(`{"version": `), false},
+		"no package.json":   {"npm:@scope/demo@2.0.0", nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPiFixture(t)
+			root := demo(f)
+			if test.manifest != nil {
+				f.write(filepath.Join(root, "package.json"), *test.manifest)
+			}
+			f.write(f.userSettings, `{"packages": ["`+test.spec+`"]}`)
+			report := f.audit()
+
+			extension := filepath.Join(root, "extensions", "demo.ts")
+			source := sourceState(t, report, root)
+			if test.loads {
+				if source.State != SourceRead || !report.Complete {
+					t.Fatalf("source = %+v complete=%v, want read", source, report.Complete)
+				}
+				find(t, report, byPath(extension), "extension of a satisfying install")
+				return
+			}
+			if source.State != SourceError || source.Error == "" || report.Complete {
+				t.Fatalf("source = %+v complete=%v, want an error", source, report.Complete)
+			}
+			absent(t, report, byPath(extension), "extension of an install Pi would replace")
+			find(t, report, byPath(filepath.Join(f.userExt, "magpie.ts")), "surviving user extension")
+		})
+	}
+}
+
+func strPtr(value string) *string { return &value }
+
+func TestAuditPiFindsGitPackagesUnderTheirNativeCachePath(t *testing.T) {
+	for _, source := range []string{
+		"https://github.com/example/demo.git#v1",
+		"https://github.com/example/demo@v1",
+		"git:github.com/example/demo@v1",
+		"git:github.com/example/demo#v1",
+		"git:git@github.com:example/demo.git@main",
+		"ssh://git@github.com/example/demo.git",
+	} {
+		t.Run(source, func(t *testing.T) {
+			f := newPiFixture(t)
+			root := filepath.Join(f.agentDir, "git", "github.com", "example", "demo")
+			f.write(filepath.Join(root, "extensions", "demo.ts"), "export default () => {}\n")
+			f.write(f.userSettings, `{"packages": ["`+source+`"]}`)
+			report := f.audit()
+
+			if !report.Complete {
+				t.Fatalf("report incomplete: %+v", report.Sources)
+			}
+			item := find(t, report, byPath(filepath.Join(root, "extensions", "demo.ts")), "git package extension")
+			if item.Source.Package != source {
+				t.Fatalf("package = %q, want %q", item.Source.Package, source)
+			}
+		})
+	}
+}
+
+func TestParsePiGitMatchesPi(t *testing.T) {
+	for source, want := range map[string]string{
+		"https://github.com/example/demo.git#v1": "github.com/example/demo",
+		"git:example.org/team/repo#v1":           "example.org/team/repo#v1",
+		"https://example.org/team/repo.git#v1":   "example.org/team/repo",
+		"https://user@example.org/team/repo.git": "example.org/team/repo",
+		"git:gitlab.com/g/sub/r@v1":              "gitlab.com/g/sub/r",
+		"http://example.org:8080/t/r":            "example.org/t/r",
+		"git:localhost/t/r":                      "localhost/t/r",
+		"git:git@example.org:u/r#v2":             "example.org/u/r#v2",
+		"git@github.com:u/r":                     "",
+		"https://github.com/u":                   "",
+		"git:a/b/c":                              "",
+		"./local/pkg":                            "",
+	} {
+		parsed, ok := parsePiGit(source)
+		got := ""
+		if ok {
+			got = parsed.host + "/" + parsed.path
+		}
+		if got != want {
+			t.Errorf("parsePiGit(%q) = %q, want %q", source, got, want)
+		}
+	}
+}
+
+func TestAuditPiHonoursIgnoreFilesWhileDiscovering(t *testing.T) {
+	f := newPiFixture(t)
+	f.write(filepath.Join(f.userExt, ".gitignore"), "ignored.ts\n# comment\n")
+	f.write(filepath.Join(f.userExt, ".ignore"), "skipped/\n")
+	f.write(filepath.Join(f.userExt, ".fdignore"), "*.js\n!kept.js\n")
+	for _, name := range []string{"ignored.ts", "keep.ts", "drop.js", "kept.js", "skipped/index.ts"} {
+		f.write(filepath.Join(f.userExt, name), "export default () => {}\n")
+	}
+	f.write(filepath.Join(f.home, "listed", ".gitignore"), "index.ts\n")
+	f.write(filepath.Join(f.home, "listed", "index.ts"), "export default () => {}\n")
+	f.write(f.userSettings, `{"extensions": ["~/listed"]}`)
+	report := f.audit()
+
+	find(t, report, byPath(filepath.Join(f.userExt, "keep.ts")), "extension no rule ignores")
+	find(t, report, byPath(filepath.Join(f.userExt, "kept.js")), "extension a negated rule re-includes")
+	absent(t, report, byPath(filepath.Join(f.userExt, "ignored.ts")), ".gitignore-d extension")
+	absent(t, report, byPath(filepath.Join(f.userExt, "drop.js")), ".fdignore-d extension")
+	absent(t, report, byPath(filepath.Join(f.userExt, "skipped", "index.ts")), "index of an .ignore-d directory")
+	find(t, report, byPath(filepath.Join(f.home, "listed", "index.ts")), "index entry point a directory's own ignore file names")
+}
+
+func TestPiIgnoreMatchesPi(t *testing.T) {
+	for _, test := range []struct {
+		lines   string
+		path    string
+		dir     bool
+		ignored bool
+	}{
+		{"ignored.ts", "ignored.ts", false, true},
+		{"ignored.ts", "keep.ts", false, false},
+		{"sub/", "sub", true, true},
+		{"sub/", "sub", false, false},
+		{"/x.ts", "x.ts", false, true},
+		{"**/y.ts", "y.ts", false, true},
+		{"*.ts\n!keep.ts", "keep.ts", false, false},
+		{"*.ts\n!keep.ts", "drop.ts", false, true},
+		{"a/b.ts", "b.ts", false, false},
+		{"x.ts", "sub/x.ts", false, true},
+		{"sub/*.ts", "sub/d/a.ts", false, false},
+		{"sub", "sub/a.ts", false, true},
+		{"x.ts ", "x.ts", false, true},
+		{"#c", "#c", false, false},
+		{`\#h.ts`, "#h.ts", false, true},
+		{"d/\n!d/keep.ts", "d/keep.ts", false, true},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(test.lines+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		matcher := &piIgnore{}
+		matcher.add(dir, "")
+		if got := matcher.ignores(test.path, test.dir); got != test.ignored {
+			t.Errorf("rules %q ignore %q (dir %v) = %v, want %v", test.lines, test.path, test.dir, got, test.ignored)
+		}
+	}
+}
+
+func TestAuditPiDiscoversTheRegistryUserHooksTarget(t *testing.T) {
+	f := newPiFixture(t)
+	target := filepath.Join(f.home, ".custom", "user-extensions")
+	f.write(filepath.Join(target, "custom.ts"), "export default () => {}\n")
+	settings := f.write(filepath.Join(f.home, ".custom", "settings.json"), `{"extensions": ["!skip.ts"]}`)
+	f.write(filepath.Join(target, "skip.ts"), "export default () => {}\n")
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		client.Pi: {ID: client.Pi, UserHooksTarget: ".custom/user-extensions", UserHooksAdapter: client.UserHooksPiExtension},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := Audit(Options{UserHome: f.home, Clients: registry, Only: []client.ID{client.Pi}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	custom := find(t, report, byPath(filepath.Join(target, "custom.ts")), "extension in the registry target")
+	assertState(t, custom, StateEnabled)
+	assertState(t, find(t, report, byPath(filepath.Join(target, "skip.ts")), "extension the target's settings exclude"), StateDisabled,
+		Cause{Setting: "extensions", Value: "!skip.ts", Path: settings})
+	absent(t, report, byPath(filepath.Join(f.userExt, "magpie.ts")), "extension of the default directory")
+}
+
+func TestAuditPiMalformedPackageJSONIsASourceError(t *testing.T) {
+	f := newPiFixture(t)
+	manifest := f.write(filepath.Join(f.gitPackage, "package.json"), `{"pi": `)
+	report := f.audit()
+
+	if source := sourceState(t, report, manifest); source.State != SourceError || report.Complete {
+		t.Fatalf("manifest source = %+v complete=%v, want an error", source, report.Complete)
+	}
+	find(t, report, byPath(filepath.Join(f.gitPackage, "extensions", "unlisted.ts")), "extension Pi finds by convention without a manifest")
+}
