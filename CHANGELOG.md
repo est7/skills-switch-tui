@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.21.0] - 2026-12-02
+
+### Features
+
+- **hooks:** Add read-only `hooks audit` across Claude Code, Codex, Antigravity, and Pi, exiting 6 on an incomplete report
+- **hooks:** Add user-global managed hook bundles with `policy.yaml` runtime policy and the stable-command `hooks run` runner
+- **hooks:** Project bundles into Claude and Codex tail-append JSON, Antigravity plugin directories, and Pi extension symlinks with four-client atomic rollback
+- **cli:** Add `hooks bundle list|enable|disable` and `hooks policy show|set|unset` with English and Chinese output
+- **client:** Add the built-in `pi` client and registry-driven user hook adapters
+- **tui:** Toggle the Hooks tab between project hooks and global managed bundles
+
+### Bug Fixes
+
+- **hooks:** Decode each client's native hook shapes, matchers, trust entries, and plugin rules as the client itself does
+- **hooks:** Keep native bytes, symlinks, and Codex `[hooks.state]` approvals intact across enable, policy edits, and rollback
+- **hooks:** Treat async entries as non-enforcing, fail closed on unreadable payloads, and refuse retargeted or rechmodded configs
+- **hooks:** Keep non-ASCII Codex group names and repeated entries unsure instead of skipping them
+- **cli:** Keep secrets and terminal control characters out of the `hooks audit` human view
+- **source:** Discard the retirement commit error explicitly on projection retirement
+
 ## [v0.20.0] - 2026-11-25
 
 ### Features
