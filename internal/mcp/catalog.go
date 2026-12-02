@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/filelock"
 )
 
@@ -215,7 +216,7 @@ func mutateCatalogServers(path string, mutate func(map[string]any) error) error 
 }
 
 func mutateCatalogServersLocked(path string, mutate func(map[string]any) error) error {
-	data, exists, mode, err := readConfig(path)
+	data, exists, mode, err := atomicfile.Read(path)
 	if err != nil {
 		return fmt.Errorf("read MCP catalog %s: %w", path, err)
 	}
@@ -247,10 +248,10 @@ func mutateCatalogServersLocked(path string, mutate func(map[string]any) error) 
 	if mode == 0 {
 		mode = 0o644
 	}
-	if _, err := ensureParentDirectory(filepath.Dir(path)); err != nil {
+	if _, err := atomicfile.EnsureParentDirectory(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("prepare MCP catalog directory: %w", err)
 	}
-	return atomicWrite(path, encoded, mode)
+	return atomicfile.Write(path, encoded, mode)
 }
 
 // ParseServers parses a pasted MCP definition. It accepts either a full

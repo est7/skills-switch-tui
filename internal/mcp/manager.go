@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/client"
 )
 
@@ -53,7 +54,7 @@ type Manager struct {
 }
 
 func NewManager(projectRoot string, catalog Catalog, clients client.Registry) Manager {
-	return Manager{projectRoot: projectRoot, catalog: catalog, clients: clients, writeFile: atomicWrite}
+	return Manager{projectRoot: projectRoot, catalog: catalog, clients: clients, writeFile: atomicfile.Write}
 }
 
 func (m Manager) State(serverName string, clientID client.ID) (State, error) {
@@ -69,11 +70,11 @@ func (m Manager) State(serverName string, clientID client.ID) (State, error) {
 	if err != nil {
 		return StateIncompatible, nil
 	}
-	resolved, err := resolveConfigPath(path)
+	resolved, err := atomicfile.Resolve(path)
 	if err != nil {
 		return "", err
 	}
-	data, exists, _, err := readConfig(resolved)
+	data, exists, _, err := atomicfile.Read(resolved)
 	if err != nil {
 		return "", err
 	}
@@ -220,7 +221,7 @@ func (m Manager) Apply(operations []Operation) error {
 			}
 			return err
 		}
-		created, err := ensureParentDirectory(filepath.Dir(plan.resolvedPath))
+		created, err := atomicfile.EnsureParentDirectory(filepath.Dir(plan.resolvedPath))
 		if err != nil {
 			rollbackErr := rollbackPlans(committed)
 			if rollbackErr != nil {
@@ -235,10 +236,10 @@ func (m Manager) Apply(operations []Operation) error {
 		}
 		writeFile := m.writeFile
 		if writeFile == nil {
-			writeFile = atomicWrite
+			writeFile = atomicfile.Write
 		}
 		if err := writeFile(plan.resolvedPath, plan.result, mode); err != nil {
-			cleanupDirectories(created)
+			atomicfile.RemoveDirectories(created)
 			rollbackErr := rollbackPlans(committed)
 			operationErr := fmt.Errorf("write MCP config %s: %w", plan.requestedPath, err)
 			if rollbackErr != nil {
@@ -252,7 +253,7 @@ func (m Manager) Apply(operations []Operation) error {
 }
 
 func loadPlan(path string, format client.MCPFormat, existing map[string]*filePlan) (*filePlan, error) {
-	resolved, err := resolveConfigPath(path)
+	resolved, err := atomicfile.Resolve(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve MCP config %s: %w", path, err)
 	}
@@ -262,7 +263,7 @@ func loadPlan(path string, format client.MCPFormat, existing map[string]*filePla
 		}
 		return plan, nil
 	}
-	data, exists, mode, err := readConfig(resolved)
+	data, exists, mode, err := atomicfile.Read(resolved)
 	if err != nil {
 		return nil, fmt.Errorf("read MCP config %s: %w", path, err)
 	}

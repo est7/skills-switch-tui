@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/client"
 )
 
@@ -261,7 +262,7 @@ func TestWriteFailureRollsBackEarlierClient(t *testing.T) {
 		if strings.Contains(path, filepath.Join(".codex", "config.toml")) {
 			return errors.New("injected write failure")
 		}
-		return atomicWrite(path, data, mode)
+		return atomicfile.Write(path, data, mode)
 	}
 
 	err := manager.Apply([]Operation{
