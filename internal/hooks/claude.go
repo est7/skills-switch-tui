@@ -46,6 +46,7 @@ type claudeSettingsLayer struct {
 	path     string
 	settings claudeSettings
 	read     bool
+	data     []byte
 }
 
 // claudeHooksFile is a Claude plugin hook file: the event map under a
@@ -83,7 +84,9 @@ func readClaude(a *audit, definition client.Definition) {
 	}
 	for index := range layers {
 		layer := &layers[index]
-		layer.read = a.readJSON(definition.ID, "settings", layer.path, false, &layer.settings) == SourceRead
+		var state SourceState
+		layer.data, state = a.readJSONData(definition.ID, "settings", layer.path, false, &layer.settings)
+		layer.read = state == SourceRead
 	}
 	kill := claudeDisableAllHooks(layers)
 	trust := claudeWorkspaceTrust{}
@@ -101,6 +104,9 @@ func readClaude(a *audit, definition client.Definition) {
 			Owner:  OwnerExternal,
 			State:  StateEnabled,
 		})
+		if layer.scope == ScopeUser {
+			a.markManaged(definition, layer.path, layer.data, items)
+		}
 		items = applyKill(items, kill)
 		if layer.scope != ScopeUser {
 			items = trust.apply(items)

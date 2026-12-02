@@ -14,15 +14,18 @@ import (
 
 // Options is one audit's inputs. ProjectRoot and ResourcesRoot are optional:
 // without a project the audit reads only user-global sources, and without a
-// resources root it reports no legacy projections. Only narrows the audit to
-// those client IDs; empty means every client the registry declares user hooks
-// for.
+// resources root it reports no legacy projections and judges no managed
+// hooks. Only narrows the audit to those client IDs; empty means every
+// client the registry declares user hooks for. RunnerProgram is the
+// skills-switch a managed hook should run (RunnerProgram()); when it is
+// set, a managed row naming another program is drift.
 type Options struct {
 	UserHome      string
 	ProjectRoot   string
 	ResourcesRoot string
 	Clients       client.Registry
 	Only          []client.ID
+	RunnerProgram string
 }
 
 // reader audits one client's native hooks. Each registry UserHooksAdapter
@@ -99,6 +102,9 @@ func selectClients(registry client.Registry, ids []client.ID) ([]client.Definiti
 type audit struct {
 	options Options
 	report  Report
+	// catalog is the bundles and policy managed rows are judged against,
+	// loaded on the first managed row.
+	catalog *managedCatalog
 }
 
 func (a *audit) source(clientID client.ID, kind, path string, state SourceState, err error) {
@@ -124,16 +130,22 @@ func (a *audit) add(items ...Item) {
 // state. A missing file is absent unless required says the source was
 // declared, which makes it an error.
 func (a *audit) readJSON(clientID client.ID, kind, path string, required bool, target any) SourceState {
+	_, state := a.readJSONData(clientID, kind, path, required, target)
+	return state
+}
+
+// readJSONData is readJSON that also returns the bytes it decoded.
+func (a *audit) readJSONData(clientID client.ID, kind, path string, required bool, target any) ([]byte, SourceState) {
 	data, state := a.readFile(clientID, kind, path, required)
 	if state != SourceRead {
-		return state
+		return nil, state
 	}
 	if err := json.Unmarshal(data, target); err != nil {
 		a.source(clientID, kind, path, SourceError, fmt.Errorf("parse %s: %w", kind, err))
-		return SourceError
+		return nil, SourceError
 	}
 	a.source(clientID, kind, path, SourceRead, nil)
-	return SourceRead
+	return data, SourceRead
 }
 
 // readFile reads a source without recording a successful read, so the
