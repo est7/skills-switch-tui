@@ -107,7 +107,7 @@ func TestAuditCodexReportsHooksJSONWithTrustKeys(t *testing.T) {
 	if rtk.Scope != ScopeUser || rtk.Owner != OwnerExternal || *rtk.Position != (Position{Group: 0, Handler: 0}) || *rtk.Matcher != "Bash" {
 		t.Fatalf("user hook = %+v", rtk)
 	}
-	if want := (Trust{Key: f.userHooks + ":pre_tool_use:0:0", Status: TrustUnknown}); *rtk.Trust != want {
+	if want := (Trust{Key: f.userHooks + ":pre_tool_use:0:0", Status: TrustModified}); *rtk.Trust != want {
 		t.Fatalf("approved hook trust = %+v, want %+v", *rtk.Trust, want)
 	}
 	assertState(t, rtk, StateEnabled)
@@ -162,7 +162,8 @@ func TestAuditCodexReportsBundledInlineMCPToolPluginHooks(t *testing.T) {
 	if stop.Source.Version != "26.1027.61615" || stop.Source.Kind != "plugin-manifest" {
 		t.Fatalf("browser hook source = %+v", stop.Source)
 	}
-	if want := (Trust{Key: "browser@openai-bundled:plugin.json#hooks[0]:stop:0:0", Status: TrustUntrusted}); stop.Trust == nil || *stop.Trust != want {
+	// Codex runs the allowlisted bundled cleanup hook as trusted.
+	if want := (Trust{Key: "browser@openai-bundled:plugin.json#hooks[0]:stop:0:0", Status: TrustTrusted}); stop.Trust == nil || *stop.Trust != want {
 		t.Fatalf("browser hook trust = %+v, want %+v", stop.Trust, want)
 	}
 	assertState(t, stop, StateEnabled)
@@ -179,7 +180,7 @@ func TestAuditCodexReportsPluginHookFileWithPluginTrustKey(t *testing.T) {
 	if bark.Source.Path != filepath.Join(f.bark, "hooks", "codex.json") || bark.Source.Version != "0.3.0" {
 		t.Fatalf("bark hook source = %+v", bark.Source)
 	}
-	if want := (Trust{Key: "bark-notify@1st-cc-plugin:hooks/codex.json:permission_request:0:0", Status: TrustUnknown}); *bark.Trust != want {
+	if want := (Trust{Key: "bark-notify@1st-cc-plugin:hooks/codex.json:permission_request:0:0", Status: TrustModified}); *bark.Trust != want {
 		t.Fatalf("bark trust = %+v, want %+v", *bark.Trust, want)
 	}
 	absent(t, report, byCommand("agy-shaped"), "hook from a file the manifest does not name")
