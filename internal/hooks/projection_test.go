@@ -704,8 +704,8 @@ func TestProjectionRefusesWhatItCannotProject(t *testing.T) {
 	f := newProjectionFixture(t)
 	manager := f.manager()
 	for _, id := range []client.ID{client.Agy, client.Pi} {
-		if _, err := f.apply(manager, true, id); err == nil || !strings.Contains(err.Error(), "cannot be projected through the") {
-			t.Fatalf("Apply on %s error = %v, want unsupported adapter", id, err)
+		if _, err := f.apply(manager, true, id); err == nil || !strings.Contains(err.Error(), "is incompatible with client") {
+			t.Fatalf("Apply on %s error = %v, want incompatibility error", id, err)
 		}
 	}
 	if _, err := manager.Apply([]BundleOperation{{Bundle: "guard", Client: client.Claude, Enabled: true}, {Bundle: "guard", Client: client.Claude, Enabled: false}}); err == nil || !strings.Contains(err.Error(), "both enabled and disabled") {

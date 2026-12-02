@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -182,5 +183,108 @@ func policyFields(effective Effective) map[string]string {
 		"repos":      repos,
 		"timeout":    effective.Timeout.String(),
 		"failMode":   string(effective.FailMode),
+	}
+}
+
+// naPolicyFields is the audit policy map for Pi managed extension symlinks,
+// where Pi gets native enable only and policy fields do not apply globally
+// (spec §3.2, §3.4, C22).
+func naPolicyFields() map[string]string {
+	return map[string]string{
+		"enabled":    "n/a",
+		"unattended": "n/a",
+		"repos":      "n/a",
+		"timeout":    "n/a",
+		"failMode":   "n/a",
+	}
+}
+
+// markManagedAgyPlugin checks a managed Antigravity plugin directory against
+// its bundle projection for drift and populates each managed handler item's
+// effective policy (spec §3.4).
+func (a *audit) markManagedAgyPlugin(clientID client.ID, dir, pluginName string, items []Item) {
+	if a.options.ResourcesRoot == "" {
+		return
+	}
+	bundleID := strings.TrimPrefix(pluginName, managedPrefix)
+	catalog := a.managedCatalog(clientID)
+	load := catalog.bundle(bundleID, a.options.ResourcesRoot)
+	if load.err != nil {
+		a.diagnose(clientID, "drift", dir, fmt.Sprintf("managed plugin %s runs hook bundle %s, which cannot be loaded: %v", pluginName, bundleID, load.err))
+		return
+	}
+	state, conflicts, _, err := inspectAgyPluginDir(dir, dir, projectionRequest{
+		bundle:   load.bundle,
+		clientID: clientID,
+		program:  a.options.RunnerProgram,
+	})
+	if err != nil {
+		a.diagnose(clientID, "drift", dir, err.Error())
+	} else if state == BundleConflict {
+		for _, conflict := range conflicts {
+			a.diagnose(clientID, "drift", conflict.Path, conflict.Reason)
+		}
+	}
+	if catalog.policy == nil {
+		return
+	}
+	reportedInvalid := map[string]bool{}
+	for index := range items {
+		item := &items[index]
+		inv, ok := ParseRunnerCommand(item.Command, clientID)
+		if !ok || inv.Bundle != load.bundle.ID {
+			continue
+		}
+		handler, ok := load.bundle.Handler(inv.Handler)
+		if !ok {
+			continue
+		}
+		for _, binding := range load.bundle.HandlerBindings(inv.Handler, client.UserHooksAgyPluginDir) {
+			if binding.Event != item.Event {
+				continue
+			}
+			pair := binding.Pair()
+			effective := catalog.policy.Resolve(load.bundle.ID, binding.Handler, pair)
+			if err := effective.Check(pair); err != nil {
+				key := load.bundle.ID + "/" + handler.ID + ":" + binding.Event
+				if !reportedInvalid[key] {
+					reportedInvalid[key] = true
+					a.diagnose(clientID, "invalid-policy", PolicyPath(a.options.ResourcesRoot), fmt.Sprintf("%s/%s on %s %s: %v; the runner applies fallback %s", load.bundle.ID, handler.ID, binding.Adapter, binding.Event, err, handler.Fallback))
+				}
+				item.Policy = fallbackPolicyFields(handler, pair)
+				continue
+			}
+			item.Policy = policyFields(effective)
+		}
+	}
+}
+
+// markManagedPiExtension populates n/a policy fields on a managed Pi extension
+// symlink (spec §3.2, §3.4, C22) and reports drift when the link no longer
+// matches its bundle's Pi fragment.
+func (a *audit) markManagedPiExtension(clientID client.ID, path string, item *Item) {
+	item.Policy = naPolicyFields()
+	if a.options.ResourcesRoot == "" {
+		return
+	}
+	name := filepath.Base(path)
+	bundleID := strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), ".ts")
+	catalog := a.managedCatalog(clientID)
+	load := catalog.bundle(bundleID, a.options.ResourcesRoot)
+	if load.err != nil {
+		a.diagnose(clientID, "drift", path, fmt.Sprintf("managed extension %s runs hook bundle %s, which cannot be loaded: %v", name, bundleID, load.err))
+		return
+	}
+	state, conflicts, _, err := inspectPiExtensionSlot(path, path, projectionRequest{
+		bundle:   load.bundle,
+		clientID: clientID,
+		program:  a.options.RunnerProgram,
+	})
+	if err != nil {
+		a.diagnose(clientID, "drift", path, err.Error())
+	} else if state == BundleConflict {
+		for _, conflict := range conflicts {
+			a.diagnose(clientID, "drift", conflict.Path, conflict.Reason)
+		}
 	}
 }

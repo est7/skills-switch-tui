@@ -23,6 +23,9 @@ const (
 	// BundleConflict: rows run the bundle but are not exactly its
 	// projection; neither enable nor disable touches them.
 	BundleConflict BundleState = "conflict"
+	// BundleIncompatible: the bundle declares no fragment for the client's
+	// hook adapter, and nothing on disk projects it there.
+	BundleIncompatible BundleState = "incompatible"
 )
 
 // BundleOperation enables or disables one bundle on one client.
@@ -129,11 +132,12 @@ type projectionTarget interface {
 
 type writeFunc func(string, []byte, os.FileMode) error
 
-// targetOpeners opens each adapter's target at the registry path. An
-// adapter without an opener cannot be projected yet.
+// targetOpeners opens each adapter's target at the registry path.
 var targetOpeners = map[client.UserHooksAdapter]func(path string, adapter client.UserHooksAdapter) (projectionTarget, error){
-	client.UserHooksClaudeJSON: openJSONHooksTarget,
-	client.UserHooksCodexJSON:  openJSONHooksTarget,
+	client.UserHooksClaudeJSON:   openJSONHooksTarget,
+	client.UserHooksCodexJSON:    openJSONHooksTarget,
+	client.UserHooksAgyPluginDir: openAgyPluginTarget,
+	client.UserHooksPiExtension:  openPiExtensionTarget,
 }
 
 // BundleManager enables and disables hook bundles in clients' user-global
@@ -144,6 +148,7 @@ type BundleManager struct {
 	clients       client.Registry
 	program       string
 	beforeWrite   func(string)
+	beforeCommit  func(string) error
 	writeFile     writeFunc
 }
 
@@ -168,6 +173,41 @@ func (m BundleManager) State(bundleID string, clientID client.ID) (BundleState, 
 	}
 	state, _, err := target.inspect(projectionRequest{bundle: bundle, clientID: clientID, program: m.program})
 	return state, err
+}
+
+// InspectStates reports each bundle's projection state across clientIDs,
+// opening each client target once. When program is non-empty it must pass
+// CheckRunnerProgram and is used to detect runner binary path drift; when
+// program is empty, any valid runner program is accepted for read-only
+// inspection (as Audit does when skills-switch is not on PATH).
+func InspectStates(userHome, resourcesRoot string, clients client.Registry, program string, bundles []Bundle, clientIDs []client.ID) (map[string]map[client.ID]BundleState, error) {
+	if program != "" {
+		if err := CheckRunnerProgram(program); err != nil {
+			return nil, err
+		}
+	}
+	manager := BundleManager{userHome: userHome, resourcesRoot: resourcesRoot, clients: clients, program: program}
+	targets := make(map[client.ID]projectionTarget, len(clientIDs))
+	for _, clientID := range clientIDs {
+		target, err := manager.open(clientID)
+		if err != nil {
+			return nil, err
+		}
+		targets[clientID] = target
+	}
+	states := make(map[string]map[client.ID]BundleState, len(bundles))
+	for _, bundle := range bundles {
+		perClient := make(map[client.ID]BundleState, len(clientIDs))
+		for _, clientID := range clientIDs {
+			state, _, err := targets[clientID].inspect(projectionRequest{bundle: bundle, clientID: clientID, program: program})
+			if err != nil {
+				return nil, err
+			}
+			perClient[clientID] = state
+		}
+		states[bundle.ID] = perClient
+	}
+	return states, nil
 }
 
 // Apply plans every operation against every target before it writes
@@ -299,6 +339,8 @@ func (p *applyPlan) stage(operation BundleOperation) (bool, []Conflict, error) {
 	switch {
 	case state == BundleConflict:
 		return false, conflicts, nil
+	case state == BundleIncompatible:
+		return false, nil, fmt.Errorf("hook bundle %s is incompatible with client %s (no %s fragment)", bundle.ID, operation.Client, target.adapter())
 	case operation.Enabled && state == BundleDisabled:
 		if err := p.checkPolicy(bundle, target.adapter()); err != nil {
 			return false, nil, err
@@ -396,6 +438,9 @@ func (p *applyPlan) commit() error {
 			p.manager.beforeWrite(target.key())
 		}
 		err := target.verify()
+		if err == nil && p.manager.beforeCommit != nil {
+			err = p.manager.beforeCommit(target.key())
+		}
 		if err == nil {
 			err = target.commit(write)
 		}

@@ -202,10 +202,14 @@ func (r *agyReader) plugin(dir, confine string) []Item {
 		State:  StateEnabled,
 		Source: ItemSource{Kind: "plugin-hooks", Plugin: name, Version: jsonString(manifest.Version)},
 	}
-	if managedPluginDir(dir) {
+	isManagedPlugin := managedPluginDir(dir)
+	if isManagedPlugin {
 		base.Owner = OwnerManaged
 	}
 	items := r.hookFile(filepath.Join(dir, "hooks.json"), base)
+	if isManagedPlugin && confine == "" {
+		r.a.markManagedAgyPlugin(r.id, dir, name, items)
+	}
 	if entry, ok := r.config.Plugins[name]; ok && entry.Enabled != nil {
 		if !*entry.Enabled {
 			for index := range items {

@@ -122,6 +122,9 @@ func (t *jsonHooksTarget) inspect(request projectionRequest) (BundleState, []Con
 	}
 	rows := bundleRows(t.view().runnerRows(request.clientID), request.bundle.ID)
 	if len(rows) == 0 {
+		if !request.bundle.Supports(t.kind) {
+			return BundleIncompatible, nil, nil
+		}
 		return BundleDisabled, nil, nil
 	}
 	_, findings := classifyRows(rows, expected, request.bundle.ID, request.clientID, request.program)
