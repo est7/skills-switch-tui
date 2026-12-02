@@ -203,10 +203,9 @@ func onlyString(values []json.RawMessage) (string, bool) {
 
 // selectBinding finds the pair this call answers for: the handler's only
 // binding on the client's adapter, or, when it has several, the one the
-// payload's event names. When the payload could not be read, the event is
-// unknown, so it takes the strictest binding: one with no abstention, then
-// one the host enforces, so a failure still answers with a denial where
-// any of the handler's events would.
+// payload's event names. When the payload could not be read the event is
+// unknown; LoadBundle guarantees the bindings share one native form, so it
+// takes the one with the tightest host timeout.
 func selectBinding(bundle Bundle, handler Handler, clientID client.ID, adapter client.UserHooksAdapter, event string, unreadable bool) (Binding, error) {
 	bindings := bundle.HandlerBindings(handler.ID, adapter)
 	switch {
@@ -215,7 +214,7 @@ func selectBinding(bundle Bundle, handler Handler, clientID client.ID, adapter c
 	case len(bindings) == 1:
 		return bindings[0], nil
 	case unreadable:
-		return strictestBinding(bindings), nil
+		return tightestBinding(bindings), nil
 	}
 	for _, binding := range bindings {
 		if binding.Event == event {
@@ -225,26 +224,17 @@ func selectBinding(bundle Bundle, handler Handler, clientID client.ID, adapter c
 	return Binding{}, fmt.Errorf("hook handler %s/%s runs on several %s events; the payload names %q, which is none of them", bundle.ID, handler.ID, adapter, event)
 }
 
-// strictestBinding returns the first binding, in sorted order, of the
-// strictest kind: no native abstention, else enforcing, else any.
-func strictestBinding(bindings []Binding) Binding {
-	rank := func(binding Binding) int {
-		pair := binding.Pair()
-		switch {
-		case !pair.Abstains():
-			return 0
-		case pair.Enforcing():
-			return 1
-		}
-		return 2
-	}
-	strictest := bindings[0]
+// tightestBinding returns the first binding, in sorted order, whose host
+// timeout is the shortest, so a policy timeout checked against it fits
+// every event the handler answers.
+func tightestBinding(bindings []Binding) Binding {
+	tightest := bindings[0]
 	for _, binding := range bindings[1:] {
-		if rank(binding) < rank(strictest) {
-			strictest = binding
+		if limit := binding.Pair().MaxTimeout(); limit != 0 && (tightest.Pair().MaxTimeout() == 0 || limit < tightest.Pair().MaxTimeout()) {
+			tightest = binding
 		}
 	}
-	return strictest
+	return tightest
 }
 
 // failure answers an infrastructure failure: failMode closed gives the

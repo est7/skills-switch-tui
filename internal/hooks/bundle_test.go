@@ -126,7 +126,7 @@ func TestLoadBundlesReadsEveryAdapterFragment(t *testing.T) {
 		handlers: []Handler{{ID: "pre-bash", Argv: []string{"./scripts/guard.sh", "--mode", "strict"}, Fallback: FallbackRun}},
 		events: map[client.UserHooksAdapter][]string{
 			client.UserHooksClaudeJSON:   {"PreToolUse"},
-			client.UserHooksCodexJSON:    {"PreToolUse", "SessionEnd"},
+			client.UserHooksCodexJSON:    {"PostToolUse", "SessionEnd"},
 			client.UserHooksAgyPluginDir: {"PreToolUse"},
 			client.UserHooksPiExtension:  {"tool_call"},
 		},
@@ -146,7 +146,7 @@ func TestLoadBundlesReadsEveryAdapterFragment(t *testing.T) {
 	for _, binding := range bundles[0].Bindings {
 		got = append(got, string(binding.Adapter)+" "+binding.Event)
 	}
-	want := "agy-plugin-dir PreToolUse,claude-json PreToolUse,codex-json PreToolUse,codex-json SessionEnd,pi-extension tool_call"
+	want := "agy-plugin-dir PreToolUse,claude-json PreToolUse,codex-json PostToolUse,codex-json SessionEnd,pi-extension tool_call"
 	if strings.Join(got, ",") != want {
 		t.Fatalf("bindings = %s, want %s", strings.Join(got, ","), want)
 	}
@@ -341,6 +341,21 @@ func TestLoadBundleConfinesEverySymlink(t *testing.T) {
 			t.Fatalf("LoadBundles err = %v", err)
 		}
 	})
+	t.Run("bundle.yaml", func(t *testing.T) {
+		resources := tempResources(t)
+		dir := writeBundle(t, resources, bundleSpec{id: "gate", handlers: []Handler{handler}, events: agy})
+		path := filepath.Join(dir, BundleFile)
+		outside := filepath.Join(tempResources(t), BundleFile)
+		if err := os.Rename(path, outside); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadBundle(resources, "gate"); err == nil || !strings.Contains(err.Error(), `bundle.yaml: path "bundle.yaml" leaves the bundle directory`) {
+			t.Fatalf("err = %v", err)
+		}
+	})
 	t.Run("a file is not a bundle", func(t *testing.T) {
 		resources := tempResources(t)
 		writeFile(t, filepath.Join(BundlesRoot(resources), "notes"), "x")
@@ -388,5 +403,117 @@ func TestCanonicalKeepsTheAliasOfARemovedDirectory(t *testing.T) {
 	}
 	if got, want := canonical(gone), filepath.Join(resolvedParent, "worktree", "sub"); got != want {
 		t.Fatalf("canonical(%s) = %s, want %s", gone, got, want)
+	}
+}
+
+// TestLoadBundleRejectsAHandlerWithTwoNativeForms proves one handler cannot
+// answer events whose outputs differ: with an unreadable payload the runner
+// could not tell them apart and might, say, answer Claude PreToolUse with
+// PermissionRequest JSON that does not block it.
+func TestLoadBundleRejectsAHandlerWithTwoNativeForms(t *testing.T) {
+	handler := Handler{ID: "check", Argv: []string{"./check.sh"}, Fallback: FallbackRun}
+	for _, tt := range []struct {
+		adapter client.UserHooksAdapter
+		events  []string
+		reject  bool
+	}{
+		{adapter: client.UserHooksClaudeJSON, events: []string{"PreToolUse", "PermissionRequest"}, reject: true},
+		{adapter: client.UserHooksClaudeJSON, events: []string{"PreToolUse", "PostToolUse"}, reject: true},
+		{adapter: client.UserHooksCodexJSON, events: []string{"PreToolUse", "SessionEnd"}, reject: true},
+		{adapter: client.UserHooksAgyPluginDir, events: []string{"PreToolUse", "PreInvocation"}, reject: true},
+		{adapter: client.UserHooksAgyPluginDir, events: []string{"PreToolUse", "Stop"}, reject: true},
+		{adapter: client.UserHooksAgyPluginDir, events: []string{"PreInvocation", "PostInvocation"}},
+		{adapter: client.UserHooksAgyPluginDir, events: []string{"PostToolUse", "Stop"}},
+		{adapter: client.UserHooksClaudeJSON, events: []string{"PostToolUse", "Stop"}},
+	} {
+		t.Run(string(tt.adapter)+" "+strings.Join(tt.events, "+"), func(t *testing.T) {
+			resources := tempResources(t)
+			writeBundle(t, resources, bundleSpec{id: "gate", handlers: []Handler{handler}, events: map[client.UserHooksAdapter][]string{tt.adapter: tt.events}})
+			_, err := LoadBundle(resources, "gate")
+			if tt.reject && (err == nil || !strings.Contains(err.Error(), "answer in different native forms; declare a separate handler for each")) {
+				t.Fatalf("err = %v, want a rejection", err)
+			}
+			if !tt.reject && err != nil {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+	// The same argv under two handler IDs is how a bundle covers both.
+	resources := tempResources(t)
+	dir := writeBundle(t, resources, bundleSpec{id: "gate", handlers: []Handler{handler}, events: map[client.UserHooksAdapter][]string{client.UserHooksClaudeJSON: {"PreToolUse"}}})
+	rewrite(t, filepath.Join(dir, BundleFile), "fragments:", "  - {id: check-permission, argv: [./check.sh, permission], fallback: run}\nfragments:")
+	rewrite(t, filepath.Join(dir, "claude", "hooks.json"), `"PreToolUse": [`, `"PermissionRequest": [{"hooks": [{"type": "command", "command": "./check.sh permission"}]}], "PreToolUse": [`)
+	if _, err := LoadBundle(resources, "gate"); err != nil {
+		t.Fatalf("separate handlers rejected: %v", err)
+	}
+}
+
+func TestLoadBundleReadsTheExecutionMode(t *testing.T) {
+	handler := Handler{ID: "check", Argv: []string{"./check.sh"}, Fallback: FallbackRun}
+	for _, tt := range []struct {
+		name    string
+		adapter client.UserHooksAdapter
+		file    string
+		field   string
+		want    string
+		async   bool
+	}{
+		{name: "Claude async", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", field: `"async": true`, async: true},
+		{name: "Claude asyncRewake", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", field: `"asyncRewake": true`, async: true},
+		{name: "Claude async false", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", field: `"async": false`},
+		{name: "Codex async", adapter: client.UserHooksCodexJSON, file: "codex/hooks.json", field: `"async": true`, async: true},
+		{name: "Claude async not a Boolean", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", field: `"async": "yes"`, want: "async"},
+		{name: "Claude exec-form args", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", field: `"args": []`, want: "exec-form args would run the runner command as one executable"},
+		{name: "Claude PowerShell", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", field: `"shell": "powershell"`, want: `shell "powershell" cannot run the POSIX-quoted runner command`},
+		{name: "Claude bash", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", field: `"shell": "bash"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resources := tempResources(t)
+			dir := writeBundle(t, resources, bundleSpec{id: "gate", handlers: []Handler{handler}, events: map[client.UserHooksAdapter][]string{tt.adapter: {"PreToolUse"}}})
+			rewrite(t, filepath.Join(dir, filepath.FromSlash(tt.file)), `"type": "command"`, `"type": "command", `+tt.field)
+			bundle, err := LoadBundle(resources, "gate")
+			if tt.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Fatalf("err = %v, want %q", err, tt.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			pair := bundle.Bindings[0].Pair()
+			if bundle.Bindings[0].Async != tt.async || pair.Enforcing() == tt.async {
+				t.Fatalf("async = %t enforcing = %t, want async %t", bundle.Bindings[0].Async, pair.Enforcing(), tt.async)
+			}
+		})
+	}
+}
+
+// TestLoadBundleKeepsAgyDefaultTimeoutOfADuplicateEntry proves the omitted
+// timeout of one registration (agy's 30 s default) still bounds a handler
+// another registration gives 60 s.
+func TestLoadBundleKeepsAgyDefaultTimeoutOfADuplicateEntry(t *testing.T) {
+	resources := tempResources(t)
+	dir := writeBundle(t, resources, bundleSpec{
+		id:       "gate",
+		handlers: []Handler{{ID: "check", Argv: []string{"./check.sh"}, Fallback: FallbackRun}},
+		events:   map[client.UserHooksAdapter][]string{client.UserHooksAgyPluginDir: {"PreInvocation"}},
+	})
+	writeJSONFile(t, filepath.Join(dir, "agy", "hooks.json"), map[string]any{"gate": map[string]any{
+		"PreInvocation": []any{map[string]any{"command": "./check.sh"}, map[string]any{"command": "./check.sh", "timeout": 60}},
+	}})
+	bundles, err := LoadBundles(resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bundles[0].Bindings[0].Pair().NativeTimeout; got != agyDefaultTimeout {
+		t.Fatalf("native timeout = %s, want %s", got, agyDefaultTimeout)
+	}
+	policy, err := ParsePolicy([]byte("timeout: 40s\nfailMode: closed\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidatePolicy(policy, bundles); err == nil || !strings.Contains(err.Error(), "does not fit inside the host's 30s timeout") {
+		t.Fatalf("ValidatePolicy = %v", err)
 	}
 }

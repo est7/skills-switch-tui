@@ -104,9 +104,13 @@ type Binding struct {
 	Handler string
 	Adapter client.UserHooksAdapter
 	Event   string
-	// NativeTimeout is the per-handler timeout the fragment declares, which
-	// only agy keeps in its projection; 0 means the adapter default.
+	// NativeTimeout is the agy handler timeout the projection keeps: the
+	// fragment's own, or agy's default when it sets none. 0 elsewhere,
+	// where the adapter fixes the timeout.
 	NativeTimeout time.Duration
+	// Async is a Claude or Codex entry the host runs in the background, so
+	// it cannot block the action whatever the event.
+	Async bool
 	// Enforcing is a Pi callback's declaration that the extension blocks
 	// on the runner's exit code. Other adapters fix enforcement per event.
 	Enforcing bool
@@ -205,7 +209,7 @@ type piCallbackManifest struct {
 }
 
 func loadBundle(id, dir string) (Bundle, error) {
-	manifest, err := decodeBundleManifest(filepath.Join(dir, BundleFile))
+	manifest, err := decodeBundleManifest(dir)
 	if err != nil {
 		return Bundle{}, err
 	}
@@ -255,7 +259,7 @@ func loadBundle(id, dir string) (Bundle, error) {
 				// event; a second row would be a conflict once projected.
 				return Bundle{}, fmt.Errorf("fragments.%s %s: handler %s is listed twice", adapter, command.event, handlerID)
 			}
-			addBinding(bindings, Binding{Handler: handlerID, Adapter: adapter, Event: command.event, NativeTimeout: command.timeout})
+			addBinding(bindings, Binding{Handler: handlerID, Adapter: adapter, Event: command.event, NativeTimeout: command.timeout, Async: command.async})
 		}
 		bundle.Fragments[adapter] = path
 	}
@@ -263,19 +267,28 @@ func loadBundle(id, dir string) (Bundle, error) {
 		return Bundle{}, err
 	}
 	bundle.Bindings = sortedBindings(bindings)
-	for _, binding := range bundle.Bindings {
+	for index, binding := range bundle.Bindings {
 		handler, _ := bundle.Handler(binding.Handler)
 		if handler.Fallback == FallbackSkip && !binding.Pair().Abstains() {
 			return Bundle{}, fmt.Errorf("handler %s: fallback skip on %s %s has no native abstention", handler.ID, binding.Adapter, binding.Event)
+		}
+		if index == 0 {
+			continue
+		}
+		previous := bundle.Bindings[index-1]
+		if previous.Handler == binding.Handler && previous.Adapter == binding.Adapter && !previous.Pair().sameContract(binding.Pair()) {
+			// When the payload cannot be read the runner cannot tell these
+			// events apart, so it could answer one with the other's output.
+			return Bundle{}, fmt.Errorf("handler %s runs on %s %s and %s, which answer in different native forms; declare a separate handler for each (they may share argv)", handler.ID, binding.Adapter, previous.Event, binding.Event)
 		}
 	}
 	return bundle, nil
 }
 
-func decodeBundleManifest(path string) (bundleManifest, error) {
-	data, err := os.ReadFile(path)
+func decodeBundleManifest(dir string) (bundleManifest, error) {
+	data, err := readConfinedFile(dir, BundleFile)
 	if err != nil {
-		return bundleManifest{}, err
+		return bundleManifest{}, fmt.Errorf("%s: %w", BundleFile, err)
 	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
@@ -318,10 +331,10 @@ type bindingKey struct {
 
 // addBinding records one fragment occurrence. An agy handler listed twice
 // for one event keeps the tighter native timeout, since either entry may be
-// the one the client runs.
+// the one the client runs; Claude and Codex never list one twice.
 func addBinding(bindings map[bindingKey]Binding, binding Binding) {
 	key := bindingKey{binding.Handler, binding.Adapter, binding.Event}
-	if existing, ok := bindings[key]; ok && existing.NativeTimeout != 0 && (binding.NativeTimeout == 0 || existing.NativeTimeout < binding.NativeTimeout) {
+	if existing, ok := bindings[key]; ok && existing.NativeTimeout < binding.NativeTimeout {
 		binding.NativeTimeout = existing.NativeTimeout
 	}
 	bindings[key] = binding
@@ -401,6 +414,7 @@ type fragmentCommand struct {
 	event   string
 	command string
 	timeout time.Duration
+	async   bool
 }
 
 // readFragment reads one adapter's native fragment and returns its
@@ -470,11 +484,36 @@ func readClaudeFragment(path string) ([]fragmentCommand, error) {
 				if _, set := fields["timeout"]; set {
 					return nil, fmt.Errorf("%s: timeout is fixed by skills-switch; set it in %s", where, PolicyFile)
 				}
-				commands = append(commands, fragmentCommand{event: event, command: command})
+				if err := claudeShellForm(fields); err != nil {
+					return nil, fmt.Errorf("%s: %w", where, err)
+				}
+				var async, asyncRewake bool
+				if err := errors.Join(defaultedField(fields, "async", &async), defaultedField(fields, "asyncRewake", &asyncRewake)); err != nil {
+					return nil, fmt.Errorf("%s: %w", where, err)
+				}
+				commands = append(commands, fragmentCommand{event: event, command: command, async: async || asyncRewake})
 			}
 		}
 	}
 	return commands, nil
+}
+
+// claudeShellForm rejects the Claude handler fields that stop the command
+// string from running through a POSIX shell: exec-form args, which spawn
+// command as the executable itself, and a PowerShell interpreter. The
+// runner command the projection writes is a POSIX-quoted shell line.
+func claudeShellForm(fields map[string]json.RawMessage) error {
+	if _, set := fields["args"]; set {
+		return errors.New("exec-form args would run the runner command as one executable; use shell form")
+	}
+	var shell string
+	if err := defaultedField(fields, "shell", &shell); err != nil {
+		return err
+	}
+	if shell != "" && shell != "bash" {
+		return fmt.Errorf("shell %q cannot run the POSIX-quoted runner command; use bash", shell)
+	}
+	return nil
 }
 
 // decodeStrictJSON decodes exactly one JSON value with no unknown fields
@@ -521,7 +560,7 @@ func readCodexFragment(path string) ([]fragmentCommand, error) {
 					// command would run the handler without the runner.
 					return nil, fmt.Errorf("%s: commandWindows would bypass the runner", where)
 				}
-				commands = append(commands, fragmentCommand{event: event, command: handler.Command})
+				commands = append(commands, fragmentCommand{event: event, command: handler.Command, async: handler.codex.async})
 			}
 		}
 	}
@@ -563,7 +602,7 @@ func readAgyFragment(dir string) ([]fragmentCommand, error) {
 		for _, event := range sortedKeys(events) {
 			for _, group := range events[event] {
 				for _, handler := range group.Hooks {
-					var timeout time.Duration
+					timeout := agyDefaultTimeout
 					if handler.Timeout != nil {
 						if *handler.Timeout <= 0 || *handler.Timeout > math.MaxInt32 {
 							return nil, fmt.Errorf("hooks.json: %s.%s timeout must be a positive number of seconds", name, event)

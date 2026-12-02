@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -523,7 +524,7 @@ func TestRunnerSelectsTheEventOfAMultiEventHandler(t *testing.T) {
 	dir := writeBundle(t, f.resources, bundleSpec{
 		id:       "multi",
 		handlers: []Handler{{ID: "check", Argv: []string{"./child.sh", "sleep", filepath.Join(f.repo, "marker")}, Fallback: FallbackRun}},
-		events:   map[client.UserHooksAdapter][]string{client.UserHooksCodexJSON: {"PreToolUse", "SessionEnd"}},
+		events:   map[client.UserHooksAdapter][]string{client.UserHooksCodexJSON: {"PostToolUse", "SessionEnd"}},
 	})
 	if err := os.WriteFile(filepath.Join(dir, "child.sh"), []byte(childScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -626,22 +627,22 @@ func TestRunnerUnreadablePayloadNeverSkipsOnItsMissingFields(t *testing.T) {
 			},
 		},
 		{
-			name: "agy PreToolUse and PreInvocation with the event past the limit", client: client.Agy, adapter: client.UserHooksAgyPluginDir, events: []string{"PreInvocation", "PreToolUse"},
+			name: "Claude PreToolUse with the event past the limit", client: client.Claude, adapter: client.UserHooksClaudeJSON, events: []string{"PreToolUse"},
 			policy:  "failMode: closed\n",
-			payload: `{"toolCall":{"args":"` + huge + `"},"hookEventName":"PreToolUse","cwd":"REPO"}`,
+			payload: `{"tool_input":{"content":"` + huge + `"},"hook_event_name":"PreToolUse"}`,
 			check: func(t *testing.T, o Outcome) {
-				p := runnerPair{client: client.Agy, event: "PreToolUse"}
-				if m := p.denialMessage(t, o); !strings.Contains(m, "agy PreToolUse: payload exceeds") {
+				p := runnerPair{client: client.Claude, event: "PreToolUse"}
+				if m := p.denialMessage(t, o); !strings.Contains(m, "claude PreToolUse: payload exceeds") {
 					t.Fatalf("message %q", m)
 				}
 			},
 		},
 		{
-			name: "Claude PreToolUse and PermissionRequest with the event past the limit", client: client.Claude, adapter: client.UserHooksClaudeJSON, events: []string{"PermissionRequest", "PreToolUse"},
+			name: "agy PreInvocation and PostInvocation with the event past the limit", client: client.Agy, adapter: client.UserHooksAgyPluginDir, events: []string{"PostInvocation", "PreInvocation"},
 			policy:  "failMode: closed\n",
-			payload: `{"tool_input":{"content":"` + huge + `"},"hook_event_name":"PreToolUse"}`,
+			payload: `{"toolCall":{"args":"` + huge + `"},"hookEventName":"PreInvocation","cwd":"REPO"}`,
 			check: func(t *testing.T, o Outcome) {
-				p := runnerPair{client: client.Claude, event: "PermissionRequest"}
+				p := runnerPair{client: client.Agy, event: "PreInvocation"}
 				if m := p.denialMessage(t, o); !strings.Contains(m, "payload exceeds") {
 					t.Fatalf("message %q", m)
 				}
@@ -675,16 +676,41 @@ func TestRunnerUnreadablePayloadNeverSkipsOnItsMissingFields(t *testing.T) {
 				handlers: []Handler{{ID: "check", Argv: []string{"./child.sh", "echo"}, Fallback: FallbackSkip}},
 				events:   map[client.UserHooksAdapter][]string{tt.adapter: tt.events},
 			})
-			if tt.client == client.Agy {
-				// agy PreToolUse has no abstention, so its handler runs on fallback.
-				rewrite(t, filepath.Join(dir, BundleFile), "fallback: skip", "fallback: run")
-			}
 			if err := os.WriteFile(filepath.Join(dir, "child.sh"), []byte(childScript), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			writeFile(t, PolicyPath(f.resources), strings.ReplaceAll(tt.policy, "REPO", f.repo))
 			// The same payload under the limit is in scope and would run.
 			tt.check(t, f.run(t, runnerPair{client: tt.client}, "gate/check", []byte(strings.ReplaceAll(tt.payload, "REPO", f.repo))))
+		})
+	}
+}
+
+// TestRunnerAsyncEntriesNeverFailClosed proves the plan rejects failMode
+// closed on a Claude or Codex PreToolUse entry the host runs in the
+// background, and that the fallback treats such an entry as non-enforcing.
+func TestRunnerAsyncEntriesNeverFailClosed(t *testing.T) {
+	for _, adapter := range []client.UserHooksAdapter{client.UserHooksClaudeJSON, client.UserHooksCodexJSON} {
+		t.Run(string(adapter), func(t *testing.T) {
+			f := newRunnerFixture(t)
+			dir := f.addBundle(t, "gate", runnerPair{adapter: adapter, event: "PreToolUse"}, FallbackRun, []runnerCase{{handler: "check", argv: []string{"./child.sh", "crash"}}})
+			file := map[client.UserHooksAdapter]string{client.UserHooksClaudeJSON: "claude", client.UserHooksCodexJSON: "codex"}[adapter]
+			rewrite(t, filepath.Join(dir, file, "hooks.json"), `"type": "command"`, `"type": "command", "async": true`)
+			bundles, err := LoadBundles(f.resources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed, err := ParsePolicy([]byte("failMode: closed\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidatePolicy(closed, bundles); err == nil || !strings.Contains(err.Error(), "failMode: closed needs an enforcing pair") {
+				t.Fatalf("ValidatePolicy = %v", err)
+			}
+			call := Invocation{Bundle: "gate", Handler: bundles[0].Handlers[0], Pair: bundles[0].Bindings[0].Pair()}
+			if verdict := Evaluate(Policy{}, errors.New("corrupt"), call); !verdict.Run || verdict.FailMode != FailOpen {
+				t.Fatalf("fallback verdict = %+v, want run with failMode open", verdict)
+			}
 		})
 	}
 }

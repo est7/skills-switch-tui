@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"encoding/json"
+	"reflect"
 	"time"
 
 	"github.com/est7/skills-switch-tui/internal/client"
@@ -60,12 +61,14 @@ type Pair struct {
 	// piEnforcing is a Pi callback's declaration that it blocks on the
 	// runner's exit code.
 	piEnforcing bool
+	// async is an entry the host runs in the background.
+	async bool
 }
 
 // Pair returns the native contract the binding answers for, with the
 // host's outer timeout for that entry.
 func (binding Binding) Pair() Pair {
-	pair := Pair{Adapter: binding.Adapter, Event: binding.Event, piEnforcing: binding.Enforcing}
+	pair := Pair{Adapter: binding.Adapter, Event: binding.Event, piEnforcing: binding.Enforcing, async: binding.Async}
 	switch binding.Adapter {
 	case client.UserHooksClaudeJSON:
 		pair.NativeTimeout = claudeTimeout
@@ -78,17 +81,19 @@ func (binding Binding) Pair() Pair {
 			pair.NativeTimeout = codexShortTimeout
 		}
 	case client.UserHooksAgyPluginDir:
-		pair.NativeTimeout = agyDefaultTimeout
-		if binding.NativeTimeout > 0 {
-			pair.NativeTimeout = binding.NativeTimeout
-		}
+		pair.NativeTimeout = binding.NativeTimeout
 	}
 	return pair
 }
 
 // Enforcing reports whether the host blocks on this pair's verdict, so a
-// native denial exists and failMode closed means something.
+// native denial exists and failMode closed means something. An async
+// entry never blocks: the host goes ahead without waiting for it (Claude
+// Code "Run hooks in the background").
 func (p Pair) Enforcing() bool {
+	if p.async {
+		return false
+	}
 	switch p.Adapter {
 	case client.UserHooksClaudeJSON:
 		return p.Event == "PreToolUse" || p.Event == "PermissionRequest"
@@ -141,6 +146,21 @@ func (p Pair) Denial(message string) Outcome {
 		// callback declared enforcing blocks on the same exit code.
 		return Outcome{Stderr: []byte(message + "\n"), Code: 2}
 	}
+}
+
+// sameContract reports whether p and q answer in the same native form:
+// both enforce or neither does, both abstain or neither does, with the same
+// abstention and denial outputs. A handler bound to several events of one
+// adapter must keep one form, because when the payload cannot be read the
+// runner cannot tell which event called it.
+func (p Pair) sameContract(q Pair) bool {
+	if p.Enforcing() != q.Enforcing() || p.Abstains() != q.Abstains() {
+		return false
+	}
+	if p.Abstains() && !reflect.DeepEqual(p.Abstention(), q.Abstention()) {
+		return false
+	}
+	return !p.Enforcing() || reflect.DeepEqual(p.Denial(""), q.Denial(""))
 }
 
 // timeoutMargin is the time the runner keeps inside the host's timeout.
