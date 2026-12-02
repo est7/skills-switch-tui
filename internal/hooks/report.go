@@ -1,7 +1,10 @@
 // Package hooks is the read model for every native hook a client can run:
 // user-global and project config, native plugins and packages, and legacy
-// skills-switch file projections. It only reads; it never executes a hook,
-// writes a file, takes a lock, or touches the network.
+// skills-switch file projections. Audit only reads; it never executes a
+// hook, writes a file, takes a lock, or touches the network. Beside it the
+// package holds managed hook bundles: their catalog and policy, the
+// `hooks run` runner, and BundleManager, which projects bundles into
+// clients' user-global hook config.
 package hooks
 
 import "github.com/est7/skills-switch-tui/internal/client"

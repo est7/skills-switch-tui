@@ -21,22 +21,41 @@ const (
 	managedMarkerFile = ".skills-switch-managed.json"
 )
 
-// managedCommand reports whether command is the stable runner invocation
-// skills-switch writes for a bundle handler (spec §3.3):
+// RunnerInvocation is a parsed stable runner command: the program it names
+// and the bundle handler it runs.
+type RunnerInvocation struct {
+	Program string
+	Bundle  string
+	Handler string
+}
+
+// ParseRunnerCommand parses command as the stable runner invocation
+// skills-switch writes for a bundle handler on clientID (spec §3.3):
 // '<absolute skills-switch>' hooks run --client <client> <bundle>/<handler>.
-// A bare or relative program never counts, because skills-switch never
-// writes one.
-func managedCommand(command string, clientID client.ID) bool {
+// A bare or relative program never parses, because skills-switch never
+// writes one; a command for another client does not parse either. Any
+// absolute skills-switch counts, so a moved binary still names its rows.
+func ParseRunnerCommand(command string, clientID client.ID) (RunnerInvocation, bool) {
 	program, rest, ok := splitProgram(command)
-	if !ok || !filepath.IsAbs(program) || filepath.Base(program) != "skills-switch" {
-		return false
+	if !ok || !filepath.IsAbs(program) || filepath.Base(program) != runnerProgramName {
+		return RunnerInvocation{}, false
 	}
 	fields := strings.Fields(rest)
 	if len(fields) != 5 || fields[0] != "hooks" || fields[1] != "run" || fields[2] != "--client" || fields[3] != string(clientID) {
-		return false
+		return RunnerInvocation{}, false
 	}
 	bundle, handler, ok := strings.Cut(fields[4], "/")
-	return ok && bundle != "" && handler != "" && !strings.Contains(handler, "/")
+	if !ok || bundle == "" || handler == "" || strings.Contains(handler, "/") {
+		return RunnerInvocation{}, false
+	}
+	return RunnerInvocation{Program: program, Bundle: bundle, Handler: handler}, true
+}
+
+// managedCommand reports whether command is a stable runner invocation on
+// clientID.
+func managedCommand(command string, clientID client.ID) bool {
+	_, ok := ParseRunnerCommand(command, clientID)
+	return ok
 }
 
 // runnerProgramName is the executable the stable runner command names.

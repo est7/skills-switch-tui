@@ -59,7 +59,7 @@ func readCodex(a *audit, definition client.Definition) {
 	user := a.readCodexConfig(definition.ID, filepath.Join(codexHome, "config.toml"))
 	scan := newCodexScan()
 	var items []Item
-	items = append(items, a.readCodexHooksFile(definition.ID, scan, ScopeUser, userHooks)...)
+	items = append(items, a.readCodexHooksFile(definition, scan, ScopeUser, userHooks)...)
 	items = append(items, a.codexInlineItems(definition.ID, scan, ScopeUser, user)...)
 	// Feature precedence runs from the user config up through every project
 	// layer Codex loads, the closest to the project winning.
@@ -71,7 +71,7 @@ func readCodex(a *audit, definition client.Definition) {
 		dotCodex := filepath.Join(dir, ".codex")
 		config := a.readCodexConfig(definition.ID, filepath.Join(dotCodex, "config.toml"))
 		hooksDir, mapped := codexHooksFolder(dir)
-		layer := a.readCodexHooksFile(definition.ID, scan, ScopeProject, filepath.Join(hooksDir, "hooks.json"))
+		layer := a.readCodexHooksFile(definition, scan, ScopeProject, filepath.Join(hooksDir, "hooks.json"))
 		declared := config
 		if mapped {
 			declared = a.readCodexConfig(definition.ID, filepath.Join(hooksDir, "config.toml"))
@@ -257,36 +257,43 @@ func (a *audit) codexItems(clientID client.ID, scan *codexScan, events hookEvent
 	return items
 }
 
-func (a *audit) readCodexHooksFile(clientID client.ID, scan *codexScan, scope Scope, path string) []Item {
-	events, state := a.readCodexHookSource(clientID, "hooks", path, false)
+// readCodexHooksFile reads a user or project hooks.json. Rows of the user
+// file that run the stable runner are judged as managed hooks.
+func (a *audit) readCodexHooksFile(definition client.Definition, scan *codexScan, scope Scope, path string) []Item {
+	events, data, state := a.readCodexHookSource(definition.ID, "hooks", path, false)
 	scan.examined(filepath.Clean(path), state)
 	if state != SourceRead {
 		return nil
 	}
-	return a.codexItems(clientID, scan, events, Item{
-		Client: clientID,
+	items := a.codexItems(definition.ID, scan, events, Item{
+		Client: definition.ID,
 		Scope:  scope,
 		Source: ItemSource{Kind: "hooks", Path: path},
 		Owner:  OwnerExternal,
 		State:  StateEnabled,
 	}, filepath.Clean(path), nil)
+	if scope == ScopeUser {
+		a.markManaged(definition, path, data, items)
+	}
+	return items
 }
 
 // readCodexHookSource reads a JSON file in Codex's HooksFile shape and
-// records it. A file Codex would reject is a source error with no rows.
-func (a *audit) readCodexHookSource(clientID client.ID, kind, path string, required bool) (hookEvents, SourceState) {
+// records it, returning its events and bytes. A file Codex would reject is
+// a source error with no rows.
+func (a *audit) readCodexHookSource(clientID client.ID, kind, path string, required bool) (hookEvents, []byte, SourceState) {
 	data, state := a.readFile(clientID, kind, path, required)
 	if state != SourceRead {
-		return nil, state
+		return nil, nil, state
 	}
 	events, unknown, err := decodeCodexHooksFile(data)
 	if err != nil {
 		a.source(clientID, kind, path, SourceError, fmt.Errorf("parse %s: %w", kind, err))
-		return nil, SourceError
+		return nil, nil, SourceError
 	}
 	a.source(clientID, kind, path, SourceRead, nil)
 	a.diagnoseUnknownEvents(clientID, path, unknown)
-	return events, SourceRead
+	return events, data, SourceRead
 }
 
 func (a *audit) diagnoseUnknownEvents(clientID client.ID, path string, unknown []string) {
@@ -821,7 +828,7 @@ func (a *audit) readCodexPlugin(clientID client.ID, scan *codexScan, name, root,
 // when the file could not be read or parsed.
 func (a *audit) readCodexPluginFile(clientID client.ID, scan *codexScan, plugin *codexPlugin, root, relative string, required bool, base Item) ([]Item, bool) {
 	path := filepath.Join(root, filepath.FromSlash(relative))
-	events, state := a.readCodexHookSource(clientID, "plugin-hooks", path, required)
+	events, _, state := a.readCodexHookSource(clientID, "plugin-hooks", path, required)
 	if state != SourceRead {
 		return nil, state == SourceAbsent
 	}

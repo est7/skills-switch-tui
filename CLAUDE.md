@@ -55,7 +55,8 @@ Build the CLI path first, then wrap it in UI. A capability that exists only in t
 - `internal/linkprojection`: file-projection planning adapter over link transactions.
 - `internal/mcp`: MCP catalog and surgical client-config mutations.
 - `internal/userresource`: descriptor-driven command, hook, agent, and output-style discovery and projection.
-- `internal/hooks`: read-only audit of every native hook a client can run (user, project, plugin, legacy projection), dispatched by registry `userHooksAdapter`.
+- `internal/hooks`: read-only audit of every native hook a client can run (user, project, plugin, legacy projection), dispatched by registry `userHooksAdapter`; managed hook bundles, `policy.yaml`, the `hooks run` runner, and `BundleManager`, which tail-appends bundle projections into user-global Claude and Codex hook config with plan/verify/write/rollback.
+- `internal/atomicfile`: symlink-resolving read, atomic write, and parent-directory primitives shared by config transactions.
 - `internal/systemprompt`: user-global prompt discovery, concat builds, and projection.
 - `internal/source`: vendor Git mechanics plus cross-catalog project/global projection lifecycle.
 - `internal/filelock`: inter-process locks for persistent catalog and configuration mutations.

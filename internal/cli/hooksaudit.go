@@ -57,12 +57,20 @@ func newHooksAuditCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// A managed row naming another skills-switch than the one on
+			// PATH is drift. Without a usable one on PATH there is nothing
+			// to compare against, which is no reason to fail the audit.
+			program, err := hooks.RunnerProgram()
+			if err != nil {
+				program = ""
+			}
 			report, err := hooks.Audit(hooks.Options{
 				UserHome:      userHome,
 				ProjectRoot:   projectRoot,
 				ResourcesRoot: layout.Root,
 				Clients:       registry,
 				Only:          only,
+				RunnerProgram: program,
 			})
 			if err != nil {
 				return err
