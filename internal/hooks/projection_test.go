@@ -174,6 +174,48 @@ func assertPureInsertion(t *testing.T, path string, before, after []byte) {
 	}
 }
 
+// assertDisabledResidue fails unless path, after an enable and a disable,
+// holds original's bytes in order and original's hooks plus at most empty
+// event keys, and unless a second enable and disable leaves it unchanged.
+func assertDisabledResidue(t *testing.T, path string, original []byte) {
+	t.Helper()
+	disabled := readBytes(t, path)
+	assertPureInsertion(t, path, original, disabled)
+	var before, after map[string]any
+	if err := json.Unmarshal(original, &before); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(disabled, &after); err != nil {
+		t.Fatal(err)
+	}
+	beforeHooks, _ := before["hooks"].(map[string]any)
+	afterHooks, _ := after["hooks"].(map[string]any)
+	for event, groups := range afterHooks {
+		if previous, ok := beforeHooks[event]; ok {
+			if !reflect.DeepEqual(groups, previous) {
+				t.Fatalf("%s %s = %v after disable, want %v", path, event, groups, previous)
+			}
+		} else if list, _ := groups.([]any); groups == nil || len(list) != 0 {
+			t.Fatalf("%s %s = %v after disable, want an empty list", path, event, groups)
+		}
+	}
+	delete(before, "hooks")
+	delete(after, "hooks")
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("%s keys outside hooks = %v after disable, want %v", path, after, before)
+	}
+	id := client.Claude
+	if strings.HasSuffix(path, "hooks.json") {
+		id = client.Codex
+	}
+	f := projectionFixture{t: t, home: filepath.Dir(filepath.Dir(path)), resources: filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(path))), "resources")}
+	f.mustApply(true, id)
+	f.mustApply(false, id)
+	if again := readBytes(t, path); !bytes.Equal(again, disabled) {
+		t.Fatalf("%s after a second enable+disable:\n%s\nwant:\n%s", path, again, disabled)
+	}
+}
+
 // codexHashes returns every [hooks.state] key of a hooks.json and the
 // trusted_hash Codex approves it under.
 func codexHashes(t *testing.T, path string) map[string]string {
@@ -345,7 +387,7 @@ func TestProjectionDisableWithoutRowsChangesNothing(t *testing.T) {
 // nothing was added after it, and reports each later Codex group whose
 // index the removal shifts.
 func TestProjectionDisableRemovesOnlyManagedGroups(t *testing.T) {
-	t.Run("round trip", func(t *testing.T) {
+	t.Run("keeps every other byte", func(t *testing.T) {
 		f := newProjectionFixture(t)
 		claudeBefore, codexBefore := readBytes(t, f.claude), readBytes(t, f.codex)
 		f.mustApply(true, client.Claude, client.Codex)
@@ -353,12 +395,8 @@ func TestProjectionDisableRemovesOnlyManagedGroups(t *testing.T) {
 		if !result.Changed || len(result.Shifts) != 0 {
 			t.Fatalf("disable = %+v, want changed with no shifts", result)
 		}
-		if got := readBytes(t, f.claude); !bytes.Equal(got, claudeBefore) {
-			t.Fatalf("Claude settings after enable+disable:\n%s\nwant:\n%s", got, claudeBefore)
-		}
-		if got := readBytes(t, f.codex); !bytes.Equal(got, codexBefore) {
-			t.Fatalf("hooks.json after enable+disable:\n%s\nwant:\n%s", got, codexBefore)
-		}
+		assertDisabledResidue(t, f.claude, claudeBefore)
+		assertDisabledResidue(t, f.codex, codexBefore)
 	})
 	t.Run("later groups shift", func(t *testing.T) {
 		f := newProjectionFixture(t)
@@ -634,8 +672,9 @@ func TestProjectionCreatesMissingSettingsPrivately(t *testing.T) {
 		t.Fatalf("State = %q, %v", state, err)
 	}
 	f.mustApply(false, client.Claude)
-	if got := string(readBytes(t, f.claude)); got != "{}\n" {
-		t.Fatalf("settings after disable = %q, want an empty object", got)
+	assertDisabledResidue(t, f.claude, []byte("{\n}\n"))
+	if state, err := f.manager().State("guard", client.Claude); err != nil || state != BundleDisabled {
+		t.Fatalf("State after disable = %q, %v", state, err)
 	}
 }
 
@@ -759,8 +798,9 @@ func TestProjectionAuditReportsManagedPolicyAndDrift(t *testing.T) {
 }
 
 // TestProjectionKeepsForeignFormatting proves enable only inserts bytes and
-// disable restores the original bytes whatever layout the user's file has,
-// since Claude and Codex config is hand-edited and dotfile-synced.
+// disable removes only what enable wrote, leaving empty event keys,
+// whatever layout the user's file has, since Claude and Codex config is
+// hand-edited and dotfile-synced.
 func TestProjectionKeepsForeignFormatting(t *testing.T) {
 	for name, original := range map[string]string{
 		"tabs":       "{\n\t\"model\": \"x\",\n\t\"hooks\": {\n\t\t\"Stop\": [\n\t\t\t{\"hooks\": [{\"type\": \"command\", \"command\": \"q\"}]}\n\t\t]\n\t}\n}\n",
@@ -785,9 +825,7 @@ func TestProjectionKeepsForeignFormatting(t *testing.T) {
 					t.Fatalf("State = %q, %v\n%s", state, err, enabled)
 				}
 				f.mustApply(false, id)
-				if got := string(readBytes(t, path)); got != original {
-					t.Fatalf("after enable+disable:\n%s\nwant:\n%s", got, original)
-				}
+				assertDisabledResidue(t, path, []byte(original))
 			})
 		}
 	}

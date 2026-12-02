@@ -119,11 +119,21 @@ func (a *audit) judgeBundle(definition client.Definition, path string, bundle Bu
 		if item == nil {
 			continue
 		}
+		handler, _ := bundle.Handler(row.invocation.Handler)
 		for _, binding := range bundle.HandlerBindings(row.invocation.Handler, definition.UserHooksAdapter) {
-			if binding.Event == row.event {
-				pair := binding.Pair()
-				item.Policy = policyFields(policy.Resolve(bundle.ID, binding.Handler, pair))
+			if binding.Event != row.event {
+				continue
 			}
+			pair := binding.Pair()
+			effective := policy.Resolve(bundle.ID, binding.Handler, pair)
+			if err := effective.Check(pair); err != nil {
+				// The runner replaces a policy that does not fit the
+				// pair with the handler's fallback (Evaluate).
+				a.diagnose(definition.ID, "invalid-policy", PolicyPath(a.options.ResourcesRoot), fmt.Sprintf("%s/%s on %s %s: %v; the runner applies fallback %s", bundle.ID, handler.ID, binding.Adapter, binding.Event, err, handler.Fallback))
+				item.Policy = fallbackPolicyFields(handler, pair)
+				continue
+			}
+			item.Policy = policyFields(effective)
 		}
 	}
 }
@@ -142,6 +152,15 @@ func itemAt(items []Item, row runnerRow) *Item {
 
 func rowName(row runnerRow) string {
 	return fmt.Sprintf("%s/%s at %s[%d].hooks[%d]", row.invocation.Bundle, row.invocation.Handler, row.event, row.group, row.handler)
+}
+
+// fallbackPolicyFields is the policy fallbackVerdict puts in effect, as
+// the audit shows it, with the fallback named.
+func fallbackPolicyFields(handler Handler, pair Pair) map[string]string {
+	verdict := fallbackVerdict(Invocation{Handler: handler, Pair: pair}, "")
+	fields := policyFields(Effective{Enabled: verdict.Run, Unattended: UnattendedRun, Timeout: verdict.Timeout, FailMode: verdict.FailMode})
+	fields["fallback"] = string(handler.Fallback)
+	return fields
 }
 
 // policyFields is the effective policy as the audit shows it.

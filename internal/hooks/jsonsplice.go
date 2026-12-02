@@ -90,34 +90,37 @@ func memberSpans(object *jsonc.Object) []child {
 }
 
 // editComposite removes the children of an array or object marked in
-// removed, each with one adjoining comma, and appends items after the
-// last child. Items go on their own lines at the children's indentation
-// when the composite spans lines, else on the same line.
+// removed, each with one adjoining separator, and appends items after the
+// last child. Into a composite without children the items are inserted
+// right after its opening bracket, so every byte it held stays in place.
+// A composite left without children keeps its brackets: the edit removes
+// only the children, and the line breaks it wrote around them when they
+// still look exactly as an insertion writes them.
 func (d jsonDocument) editComposite(composite jsonc.Value, children []child, removed map[int]bool, items [][]byte) []splice {
-	open, closing := composite.StartOffset+1, composite.EndOffset-1
+	if len(children) == 0 {
+		if len(items) == 0 {
+			return nil
+		}
+		return []splice{d.insertIntoEmpty(composite, items)}
+	}
 	kept := 0
 	for index := range children {
 		if !removed[index] {
 			kept++
 		}
 	}
+	separator := d.separator(composite, children)
 	if kept == 0 {
-		if len(children) == 0 && len(items) == 0 {
-			return nil
-		}
-		var text bytes.Buffer
-		indent := d.childIndent(composite, children)
-		for index, item := range items {
-			if index > 0 {
-				text.WriteByte(',')
-			}
-			text.WriteString("\n" + indent)
-			text.Write(item)
-		}
+		all := splice{start: children[0].start, end: children[len(children)-1].end}
 		if len(items) > 0 {
-			text.WriteString("\n" + lineIndent(d.data, composite.StartOffset))
+			all.text = bytes.Join(items, []byte(separator))
+			return []splice{all}
 		}
-		return []splice{{start: open, end: closing, text: text.Bytes()}}
+		open, closing := composite.StartOffset+1, composite.EndOffset-1
+		if string(d.data[open:all.start]) == "\n"+d.childIndent(composite, children) && string(d.data[all.end:closing]) == "\n"+lineIndent(d.data, composite.StartOffset) {
+			all.start, all.end = open, closing
+		}
+		return []splice{all}
 	}
 	var splices []splice
 	for first := 0; first < len(children); first++ {
@@ -136,10 +139,6 @@ func (d jsonDocument) editComposite(composite jsonc.Value, children []child, rem
 		first = last
 	}
 	if len(items) > 0 {
-		separator := ",\n" + d.childIndent(composite, children)
-		if !d.multiline(composite) {
-			separator = d.inlineSeparator(children)
-		}
 		var text bytes.Buffer
 		for _, item := range items {
 			text.WriteString(separator)
@@ -149,6 +148,49 @@ func (d jsonDocument) editComposite(composite jsonc.Value, children []child, rem
 		splices = append(splices, splice{start: end, end: end, text: text.Bytes()})
 	}
 	return splices
+}
+
+// insertIntoEmpty inserts items right after a childless composite's
+// opening bracket. Inside a composite that already spans lines each item
+// gets its own line and the existing line break closes the last one; in a
+// pretty document an empty one-line composite is opened up the same way;
+// in a one-line document the items stay on the line.
+func (d jsonDocument) insertIntoEmpty(composite jsonc.Value, items [][]byte) splice {
+	open := composite.StartOffset + 1
+	var text bytes.Buffer
+	if !d.pretty(composite, nil) {
+		text.Write(bytes.Join(items, []byte(", ")))
+		return splice{start: open, end: open, text: text.Bytes()}
+	}
+	indent := d.childIndent(composite, nil)
+	for index, item := range items {
+		if index > 0 {
+			text.WriteByte(',')
+		}
+		text.WriteString("\n" + indent)
+		text.Write(item)
+	}
+	if !d.multiline(composite) {
+		text.WriteString("\n" + lineIndent(d.data, composite.StartOffset))
+	}
+	return splice{start: open, end: open, text: text.Bytes()}
+}
+
+// separator is what goes before each child appended after existing ones:
+// a comma and a line break at the children's indentation in a composite
+// that spans lines, else a comma spaced as its first two children are.
+func (d jsonDocument) separator(composite jsonc.Value, children []child) string {
+	if d.multiline(composite) {
+		return ",\n" + d.childIndent(composite, children)
+	}
+	return d.inlineSeparator(children)
+}
+
+// pretty reports whether children of composite are written indented on
+// lines of their own: in a composite that spans lines, or in an empty one
+// of a document that does.
+func (d jsonDocument) pretty(composite jsonc.Value, children []child) bool {
+	return d.multiline(composite) || (len(children) == 0 && bytes.ContainsRune(bytes.TrimSpace(d.data), '\n'))
 }
 
 func (d jsonDocument) multiline(composite jsonc.Value) bool {
@@ -166,14 +208,14 @@ func (d jsonDocument) inlineSeparator(children []child) string {
 	return ", "
 }
 
-// item renders value as a composite's child: compact inside a one-line
-// composite, else indented one level past the children; keys in native
-// order and HTML characters left unescaped.
+// item renders value as a composite's child: indented past the children
+// where they are pretty, else compact; keys in native order and HTML
+// characters left unescaped.
 func (d jsonDocument) item(composite jsonc.Value, children []child, value any) ([]byte, error) {
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(&buffer)
 	encoder.SetEscapeHTML(false)
-	if d.multiline(composite) || len(children) == 0 {
+	if d.pretty(composite, children) {
 		encoder.SetIndent(d.childIndent(composite, children), d.indentUnit())
 	}
 	if err := encoder.Encode(nativeOrder(value)); err != nil {

@@ -177,33 +177,52 @@ func (m BundleManager) State(bundleID string, clientID client.ID) (BundleState, 
 // and on any failure restores every target it already wrote, unless that
 // target changed again meanwhile.
 func (m BundleManager) Apply(operations []BundleOperation) (ApplyResult, error) {
-	ordered, err := orderOperations(operations)
+	plan, result, err := m.plan(operations)
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	plan := applyPlan{manager: m, targets: map[string]projectionTarget{}, bundles: map[string]Bundle{}}
+	if err := plan.commit(); err != nil {
+		return ApplyResult{}, err
+	}
+	return result, nil
+}
+
+// Preview plans operations exactly as Apply does and returns the result
+// Apply would, the Codex index shifts included, without writing: a caller
+// shows the approvals a disable will invalidate before it applies.
+func (m BundleManager) Preview(operations []BundleOperation) (ApplyResult, error) {
+	_, result, err := m.plan(operations)
+	return result, err
+}
+
+// plan stages every operation and renders every target.
+func (m BundleManager) plan(operations []BundleOperation) (*applyPlan, ApplyResult, error) {
+	ordered, err := orderOperations(operations)
+	if err != nil {
+		return nil, ApplyResult{}, err
+	}
+	plan := &applyPlan{manager: m, targets: map[string]projectionTarget{}, bundles: map[string]Bundle{}}
 	result := ApplyResult{Operations: []OperationResult{}, Shifts: []IndexShift{}}
 	var conflicts []Conflict
 	for _, operation := range ordered {
 		changed, found, err := plan.stage(operation)
 		if err != nil {
-			return ApplyResult{}, err
+			return nil, ApplyResult{}, err
 		}
 		conflicts = append(conflicts, found...)
 		result.Operations = append(result.Operations, OperationResult{Bundle: operation.Bundle, Client: operation.Client, Enabled: operation.Enabled, Changed: changed})
 	}
 	if len(conflicts) > 0 {
-		return ApplyResult{}, &ConflictError{Conflicts: conflicts}
+		return nil, ApplyResult{}, &ConflictError{Conflicts: conflicts}
 	}
-	changed, err := plan.commit()
-	if err != nil {
-		return ApplyResult{}, err
+	if err := plan.render(); err != nil {
+		return nil, ApplyResult{}, err
 	}
-	for _, target := range changed {
+	for _, target := range plan.changed {
 		result.Changed = true
 		result.Shifts = append(result.Shifts, target.shifts()...)
 	}
-	return result, nil
+	return plan, result, nil
 }
 
 // orderOperations drops repeated operations, refuses contradictory ones,
@@ -257,6 +276,8 @@ type applyPlan struct {
 	bundles    map[string]Bundle
 	policy     *Policy
 	policyRead bool
+	// changed is every rendered target whose content changes, in order.
+	changed []projectionTarget
 }
 
 // stage plans one operation and reports whether it changes anything, or
@@ -341,24 +362,28 @@ func (p *applyPlan) checkPolicy(bundle Bundle, adapter client.UserHooksAdapter) 
 	return errors.Join(problems...)
 }
 
-// commit renders and rechecks every target, then writes the changed ones
-// in order, rolling back the written ones on the first failure. It returns
-// the targets it wrote.
-func (p *applyPlan) commit() ([]projectionTarget, error) {
-	var changed []projectionTarget
+// render renders every target and keeps the ones whose content changes.
+func (p *applyPlan) render() error {
 	for _, key := range p.order {
 		target := p.targets[key]
 		differs, err := target.render()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if differs {
-			changed = append(changed, target)
+			p.changed = append(p.changed, target)
 		}
 	}
-	for _, target := range changed {
+	return nil
+}
+
+// commit rechecks every changed target, then writes them in order,
+// rechecking each again right before its write, and rolls back the
+// written ones on the first failure.
+func (p *applyPlan) commit() error {
+	for _, target := range p.changed {
 		if err := target.verify(); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	write := p.manager.writeFile
@@ -366,7 +391,7 @@ func (p *applyPlan) commit() ([]projectionTarget, error) {
 		write = atomicfile.Write
 	}
 	var committed []projectionTarget
-	for _, target := range changed {
+	for _, target := range p.changed {
 		if p.manager.beforeWrite != nil {
 			p.manager.beforeWrite(target.key())
 		}
@@ -375,11 +400,11 @@ func (p *applyPlan) commit() ([]projectionTarget, error) {
 			err = target.commit(write)
 		}
 		if err != nil {
-			return nil, errors.Join(err, rollbackTargets(committed))
+			return errors.Join(err, rollbackTargets(committed))
 		}
 		committed = append(committed, target)
 	}
-	return committed, nil
+	return nil
 }
 
 // rollbackTargets restores written targets, the last written first.

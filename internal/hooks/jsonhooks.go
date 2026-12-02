@@ -33,13 +33,13 @@ type jsonHooksTarget struct {
 	original      []byte
 	existed       bool
 	mode          os.FileMode
-	// hadHooks reports a "hooks" key in the original; originalEvents its
-	// event keys and their group counts.
-	hadHooks       bool
+	// originalEvents maps the original's event keys to their group counts.
 	originalEvents map[string]int
 	planned        map[string][]plannedGroup
 	result         []byte
-	createdDirs    []string
+	// writtenMode is the mode commit wrote result with.
+	writtenMode os.FileMode
+	createdDirs []string
 }
 
 // plannedGroup is one matcher group as planned: its index in the original
@@ -70,7 +70,6 @@ func openJSONHooksTarget(path string, adapter client.UserHooksAdapter) (projecti
 	if err != nil {
 		return nil, fmt.Errorf("parse hook config %s: %w", path, err)
 	}
-	_, target.hadHooks = root["hooks"]
 	for event, groups := range hooks {
 		target.originalEvents[event] = len(groups)
 		planned := make([]plannedGroup, len(groups))
@@ -178,37 +177,27 @@ func (t *jsonHooksTarget) disable(request projectionRequest) error {
 	return nil
 }
 
-// keeps reports whether event stays a key of the rendered "hooks": an
-// event this plan empties of every group it had is removed, so a disable
-// undoes the key its enable added, and an event the plan only adds to
-// appears once it holds a group.
-func (t *jsonHooksTarget) keeps(event string) bool {
-	count, existed := t.originalEvents[event]
-	if existed {
-		return count == 0 || len(t.planned[event]) > 0
-	}
-	return len(t.planned[event]) > 0
-}
-
 // splices turns the plan into byte edits of base: per event, the removed
-// groups go with one adjoining comma each and new groups are appended
-// after the last one; an emptied event, or a "hooks" object left with no
-// event, is removed whole.
+// groups go with one adjoining separator each and new groups are appended
+// after the last one; an event the plan adds groups to gets its key. A
+// disable keeps every key, even one it leaves holding no group: with
+// ownership by equality alone, an event array the user wrote empty and one
+// an enable created look the same afterwards, so removing it would not be
+// sound.
 func (t *jsonHooksTarget) splices(document jsonDocument) ([]splice, error) {
 	root := document.root.Value.(*jsonc.Object)
 	rootChildren := memberSpans(root)
+	added := t.addedEvents()
 	hooksIndex, hasHooks := document.member(root, "hooks")
 	if !hasHooks {
-		added := map[string]any{}
-		for event := range t.planned {
-			if t.keeps(event) {
-				added[event] = t.view()[event]
-			}
-		}
 		if len(added) == 0 {
 			return nil, nil
 		}
-		item, err := document.memberItem(document.root, rootChildren, "hooks", added)
+		value := map[string]any{}
+		for _, event := range added {
+			value[event] = t.view()[event]
+		}
+		item, err := document.memberItem(document.root, rootChildren, "hooks", value)
 		if err != nil {
 			return nil, err
 		}
@@ -216,25 +205,19 @@ func (t *jsonHooksTarget) splices(document jsonDocument) ([]splice, error) {
 	}
 	hooksValue := root.Members[hooksIndex].Value
 	hooks := hooksValue.Value.(*jsonc.Object)
-	hooksChildren := memberSpans(hooks)
-	removedEvents := map[int]bool{}
 	var splices []splice
 	for index, member := range hooks.Members {
 		event := member.Name.Value.(jsonc.Literal).String()
 		if last, _ := document.member(hooks, event); last != index {
 			continue
 		}
-		if !t.keeps(event) {
-			removedEvents[index] = true
-			continue
-		}
 		array := member.Value
+		children := elementSpans(array.Value.(*jsonc.Array))
 		removed := map[int]bool{}
 		for original := range t.originalEvents[event] {
 			removed[original] = true
 		}
 		var items [][]byte
-		children := elementSpans(array.Value.(*jsonc.Array))
 		for _, group := range t.planned[event] {
 			if group.original >= 0 {
 				delete(removed, group.original)
@@ -248,29 +231,25 @@ func (t *jsonHooksTarget) splices(document jsonDocument) ([]splice, error) {
 		}
 		splices = append(splices, document.editComposite(array, children, removed, items)...)
 	}
-	if len(removedEvents) > 0 && len(removedEvents) == len(hooks.Members) && t.addedEvents() == 0 {
-		return document.editComposite(document.root, rootChildren, map[int]bool{hooksIndex: true}, nil), nil
-	}
+	hooksChildren := memberSpans(hooks)
 	var items [][]byte
-	for _, event := range sortedKeys(t.planned) {
-		if _, existed := t.originalEvents[event]; existed || !t.keeps(event) {
-			continue
-		}
+	for _, event := range added {
 		item, err := document.memberItem(hooksValue, hooksChildren, event, t.view()[event])
 		if err != nil {
 			return nil, err
 		}
 		items = append(items, item)
 	}
-	return append(splices, document.editComposite(hooksValue, hooksChildren, removedEvents, items)...), nil
+	return append(splices, document.editComposite(hooksValue, hooksChildren, nil, items)...), nil
 }
 
-// addedEvents counts the events the plan adds to "hooks".
-func (t *jsonHooksTarget) addedEvents() int {
-	added := 0
-	for event := range t.planned {
-		if _, existed := t.originalEvents[event]; !existed && t.keeps(event) {
-			added++
+// addedEvents lists, in name order, the events the file lacks that the
+// plan adds groups to.
+func (t *jsonHooksTarget) addedEvents() []string {
+	var added []string
+	for _, event := range sortedKeys(t.planned) {
+		if _, existed := t.originalEvents[event]; !existed && len(t.planned[event]) > 0 {
+			added = append(added, event)
 		}
 	}
 	return added
@@ -279,7 +258,8 @@ func (t *jsonHooksTarget) addedEvents() int {
 func (t *jsonHooksTarget) render() (bool, error) {
 	base := t.original
 	if !t.existed {
-		base = []byte("{}\n")
+		// A new file is written pretty, as Claude and Codex write theirs.
+		base = []byte("{\n}\n")
 	}
 	document, err := parseJSONDocument(base)
 	if err != nil {
@@ -319,8 +299,8 @@ func (t *jsonHooksTarget) check(result []byte) error {
 		return err
 	}
 	want := t.view()
-	for event := range want {
-		if !t.keeps(event) {
+	for event, groups := range want {
+		if _, existed := t.originalEvents[event]; !existed && len(groups) == 0 {
 			delete(want, event)
 		}
 	}
@@ -335,13 +315,36 @@ func (t *jsonHooksTarget) check(result []byte) error {
 	return nil
 }
 
+// verify fails unless the requested path still leads to the file the plan
+// read, with the same bytes and, when it existed, the same mode: a
+// retargeted symlink or a permission change since must not be written
+// over.
 func (t *jsonHooksTarget) verify() error {
-	current, exists, _, err := atomicfile.Read(t.resolvedPath)
-	if err != nil {
-		return fmt.Errorf("recheck hook config %s: %w", t.requestedPath, err)
+	if err := t.expect(t.existed, t.original, t.mode); err != nil {
+		return fmt.Errorf("hook config changed during operation: %s: %w", t.requestedPath, err)
 	}
-	if exists != t.existed || !bytes.Equal(current, t.original) {
-		return fmt.Errorf("hook config changed during operation: %s", t.requestedPath)
+	return nil
+}
+
+// expect checks the file the requested path leads to against a state.
+func (t *jsonHooksTarget) expect(exists bool, data []byte, mode os.FileMode) error {
+	resolved, err := atomicfile.Resolve(t.requestedPath)
+	if err != nil {
+		return err
+	}
+	if resolved != t.resolvedPath {
+		return fmt.Errorf("it now leads to %s, not %s", resolved, t.resolvedPath)
+	}
+	current, currentExists, currentMode, err := atomicfile.Read(resolved)
+	switch {
+	case err != nil:
+		return err
+	case currentExists != exists:
+		return errors.New("it was created or removed")
+	case !bytes.Equal(current, data):
+		return errors.New("its content differs")
+	case exists && currentMode != mode:
+		return fmt.Errorf("its mode is %v, not %v", currentMode, mode)
 	}
 	return nil
 }
@@ -360,19 +363,18 @@ func (t *jsonHooksTarget) commit(write writeFunc) error {
 		return fmt.Errorf("write hook config %s: %w", t.requestedPath, err)
 	}
 	t.createdDirs = created
+	t.writtenMode = mode
 	return nil
 }
 
 // rollback restores the original, unless the file changed after the
-// write, which it then leaves alone and reports.
+// write, by retarget, content, or mode, which it then leaves alone and
+// reports.
 func (t *jsonHooksTarget) rollback() error {
-	current, exists, _, err := atomicfile.Read(t.resolvedPath)
-	if err != nil {
-		return err
+	if err := t.expect(true, t.result, t.writtenMode); err != nil {
+		return fmt.Errorf("refuse to overwrite concurrently changed hook config during rollback: %s: %w", t.requestedPath, err)
 	}
-	if !exists || !bytes.Equal(current, t.result) {
-		return fmt.Errorf("refuse to overwrite concurrently changed hook config during rollback: %s", t.requestedPath)
-	}
+	var err error
 	if t.existed {
 		err = atomicfile.Write(t.resolvedPath, t.original, t.mode)
 	} else if err = os.Remove(t.resolvedPath); errors.Is(err, os.ErrNotExist) {
