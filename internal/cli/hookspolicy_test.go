@@ -248,3 +248,79 @@ func TestHooksPolicyHelpIsLocalized(t *testing.T) {
 		}
 	}
 }
+
+// S3-1 CLI regression: symlinking .bundles/policy.yaml to ~/.claude/settings.json
+// must never overwrite the native client config.
+func TestHooksPolicySetRefusesSymlinkToClientConfig(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	f := newHooksCLIFixture(t)
+	claudePath := filepath.Join(f.home, ".claude", "settings.json")
+	writeTestFile(t, claudePath, "{}\n")
+	before, err := os.ReadFile(claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(claudePath, hooks.PolicyPath(f.resources)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := runSplit(t, append(f.base, "hooks", "policy", "set", "--scope", "guard/notify", "--enabled", "false", "--json")...); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("hooks policy set through symlink err = %v, want symlink refusal", err)
+	}
+	if _, _, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--json")...); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("hooks policy show through symlink err = %v, want symlink refusal", err)
+	}
+	after, err := os.ReadFile(claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatalf("Claude settings overwritten via policy.yaml symlink:\n%s", after)
+	}
+}
+
+// S3-4 regression: hooks policy show must validate each binding against its
+// native contract and report the runner's actual fallback values + invalid
+// policy reason when a hand-edited policy.yaml does not fit the pair.
+func TestHooksPolicyShowValidatesBindingsAndReportsFallback(t *testing.T) {
+	f := newHooksCLIFixture(t)
+	writeTestFile(t, hooks.PolicyPath(f.resources), "overrides:\n  guard/notify: {enabled: false, timeout: 4s}\n")
+
+	stdout, stderr, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--scope", "guard/notify", "--json")...)
+	if err != nil || stderr != "" {
+		t.Fatalf("policy show --json: err=%v stderr=%q", err, stderr)
+	}
+	type showJSON struct {
+		Effective []struct {
+			Adapter       string `json:"adapter"`
+			Event         string `json:"event"`
+			Enabled       bool   `json:"enabled"`
+			Timeout       string `json:"timeout"`
+			Fallback      string `json:"fallback"`
+			InvalidPolicy string `json:"invalidPolicy"`
+		} `json:"effective"`
+	}
+	got := decodeJSON[showJSON](t, []byte(stdout))
+	foundCodex := false
+	for _, row := range got.Effective {
+		if row.Adapter == "codex-json" && row.Event == "SessionEnd" {
+			foundCodex = true
+			if !row.Enabled || row.Timeout != "2.7s" || row.Fallback != "run" || !strings.Contains(row.InvalidPolicy, "does not fit inside") {
+				t.Fatalf("Codex SessionEnd effective row = %+v, want fallback enabled=true timeout=2.7s fallback=run with invalidPolicy", row)
+			}
+		}
+	}
+	if !foundCodex {
+		t.Fatalf("missing codex-json SessionEnd row in %+v", got.Effective)
+	}
+
+	human, stderr, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--scope", "guard/notify")...)
+	if err != nil || stderr != "" {
+		t.Fatalf("policy show human: err=%v stderr=%q", err, stderr)
+	}
+	if !strings.Contains(human, "fallback") || !strings.Contains(human, "2.7s") {
+		t.Fatalf("human policy show did not disclose fallback for unfit Codex SessionEnd override:\n%s", human)
+	}
+}

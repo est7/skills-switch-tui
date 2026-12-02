@@ -211,19 +211,24 @@ func newHooksBundleToggleCommand(options *rootOptions, enabled bool) *cobra.Comm
 				})
 				clientNames = append(clientNames, string(clientID))
 			}
-			if !enabled {
-				preview, err := manager.Preview(operations)
-				if err != nil {
-					return err
-				}
-				if !outputJSON && len(preview.Shifts) > 0 {
-					fmt.Fprintln(command.OutOrStdout(), rt.translator.Text(i18n.HooksBundleDisableShifts, len(preview.Shifts)))
-					for _, shift := range preview.Shifts {
-						fmt.Fprintf(command.OutOrStdout(), "  %s\n", humanText(shift.String()))
+			var beforeCommit func(hooks.ApplyResult) error
+			if !enabled && !outputJSON {
+				beforeCommit = func(planned hooks.ApplyResult) error {
+					if len(planned.Shifts) == 0 {
+						return nil
 					}
+					if _, err := fmt.Fprintln(command.OutOrStdout(), rt.translator.Text(i18n.HooksBundleDisableShifts, len(planned.Shifts))); err != nil {
+						return err
+					}
+					for _, shift := range planned.Shifts {
+						if _, err := fmt.Fprintf(command.OutOrStdout(), "  %s\n", humanText(shift.String())); err != nil {
+							return err
+						}
+					}
+					return nil
 				}
 			}
-			result, err := manager.Apply(operations)
+			result, err := manager.ApplyWithNotice(operations, beforeCommit)
 			if err != nil {
 				return err
 			}

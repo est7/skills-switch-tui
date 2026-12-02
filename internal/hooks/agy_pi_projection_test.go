@@ -894,3 +894,215 @@ func TestProjectionAuditParityAgyAndPi(t *testing.T) {
 		t.Fatalf("agy fallback policy = %v, want fallback=run failMode=closed", agyPreFallback.Policy)
 	}
 }
+
+// S3-3 regression: disabling an agy plugin directory must work atomically via
+// whole-directory rename-to-backup even when the directory is 0555 (with 0444
+// files), and rolling back a failed 4-client disable must restore the exact
+// original inodes and permissions without leaving backup directories behind.
+func TestProjectionAgyDisableAtomicBackupAndReadOnlyRollback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permissions and symlinks are Unix-only here")
+	}
+
+	makeReadOnlyPlugin := func(t *testing.T, dir string) {
+		t.Helper()
+		t.Cleanup(func() {
+			_ = os.Chmod(dir, 0o755)
+			for _, name := range agyManagedFileOrder {
+				_ = os.Chmod(filepath.Join(dir, name), 0o644)
+			}
+		})
+		for _, name := range agyManagedFileOrder {
+			if err := os.Chmod(filepath.Join(dir, name), 0o444); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("disable removes 0555 managed agy plugin cleanly", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		f.mustApply("guard", true, client.Agy)
+		agyDir := f.agyPluginDir("guard")
+		makeReadOnlyPlugin(t, agyDir)
+
+		result := f.mustApply("guard", false, client.Agy)
+		if !result.Changed {
+			t.Fatal("disable changed = false, want true")
+		}
+		if _, err := os.Lstat(agyDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("0555 agy plugin dir still exists after disable: %v", err)
+		}
+		entries, err := os.ReadDir(f.agyRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".skills-switch-") {
+				t.Fatalf("leftover backup/staging entry in agy plugins dir: %s", entry.Name())
+			}
+		}
+	})
+
+	t.Run("4-client disable rollback restores exact inodes and 0555 mode", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		allClients := []client.ID{client.Claude, client.Codex, client.Agy, client.Pi}
+		f.mustApply("guard", true, allClients...)
+		agyDir := f.agyPluginDir("guard")
+		makeReadOnlyPlugin(t, agyDir)
+
+		dirInfoBefore, err := os.Stat(agyDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pluginInfoBefore, err := os.Stat(filepath.Join(agyDir, agyPluginManifestFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hooksInfoBefore, err := os.Stat(filepath.Join(agyDir, agyPluginHooksFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		manager := f.manager()
+		manager.beforeCommit = func(key string) error {
+			if key == canonical(f.piRoot) {
+				return errors.New("injected 4th-target disable failure")
+			}
+			return nil
+		}
+		_, err = f.apply(manager, "guard", false, allClients...)
+		if err == nil || !strings.Contains(err.Error(), "injected 4th-target disable failure") {
+			t.Fatalf("Apply(disable) error = %v, want injected failure", err)
+		}
+
+		dirInfoAfter, err := os.Stat(agyDir)
+		if err != nil {
+			t.Fatalf("agy dir missing after rollback: %v", err)
+		}
+		pluginInfoAfter, err := os.Stat(filepath.Join(agyDir, agyPluginManifestFile))
+		if err != nil {
+			t.Fatalf("plugin.json missing after rollback: %v", err)
+		}
+		hooksInfoAfter, err := os.Stat(filepath.Join(agyDir, agyPluginHooksFile))
+		if err != nil {
+			t.Fatalf("hooks.json missing after rollback: %v", err)
+		}
+		if !os.SameFile(dirInfoBefore, dirInfoAfter) || !os.SameFile(pluginInfoBefore, pluginInfoAfter) || !os.SameFile(hooksInfoBefore, hooksInfoAfter) {
+			t.Fatal("agy disable rollback recreated files instead of renaming original backup directory back")
+		}
+		if dirInfoAfter.Mode().Perm() != 0o555 {
+			t.Fatalf("agy dir mode after rollback = %v, want 0555", dirInfoAfter.Mode().Perm())
+		}
+		entries, err := os.ReadDir(f.agyRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".skills-switch-") {
+				t.Fatalf("leftover backup dir after rollback: %s", entry.Name())
+			}
+		}
+	})
+}
+
+// S3-5 regression: hooks audit must emit drift diagnostics whenever a known
+// bundle's agy plugin slot or Pi extension link conflicts with its projection,
+// including when the agy managed marker is removed or a Pi symlink is
+// retargeted outside .bundles/ or broken.
+func TestProjectionAuditReportsDriftForConflictedAgyAndPiSlots(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+
+	t.Run("agy marker removed still reports drift and keeps runner policy", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		f.mustApply("guard", true, client.Agy)
+		if err := os.Remove(filepath.Join(f.agyPluginDir("guard"), managedMarkerFile)); err != nil {
+			t.Fatal(err)
+		}
+		report, err := Audit(Options{
+			UserHome:      f.home,
+			ResourcesRoot: f.resources,
+			Clients:       client.DefaultRegistry(),
+			Only:          []client.ID{client.Agy},
+			RunnerProgram: testProgram,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasDriftDiagnostic(report, client.Agy, "drift", f.agyPluginDir("guard"), "missing .skills-switch-managed.json marker") {
+			t.Fatalf("diagnostics = %+v, want agy missing-marker drift", report.Diagnostics)
+		}
+		pre := find(t, report, byCommand(runner(t, testProgram, client.Agy, "pre-bash")), "agy runner row")
+		if pre.Owner != OwnerManaged || pre.Policy["failMode"] != string(FailClosed) {
+			t.Fatalf("agy runner row after marker removal = %+v, want owner=managed with effective policy", pre)
+		}
+	})
+
+	t.Run("agy slot replaced with regular file reports drift", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		writeFile(t, f.agyPluginDir("guard"), "not a directory\n")
+		report, err := Audit(Options{
+			UserHome:      f.home,
+			ResourcesRoot: f.resources,
+			Clients:       client.DefaultRegistry(),
+			Only:          []client.ID{client.Agy},
+			RunnerProgram: testProgram,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasDriftDiagnostic(report, client.Agy, "drift", f.agyPluginDir("guard"), "exists and is not a directory") {
+			t.Fatalf("diagnostics = %+v, want agy non-dir drift", report.Diagnostics)
+		}
+	})
+
+	t.Run("pi symlink retargeted outside .bundles reports drift with external ownership", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		f.mustApply("guard", true, client.Pi)
+		outside := filepath.Join(f.home, "outside.ts")
+		writeFile(t, outside, "export default () => {}\n")
+		swapSymlink(t, f.piExtensionLink("guard"), outside)
+
+		report, err := Audit(Options{
+			UserHome:      f.home,
+			ResourcesRoot: f.resources,
+			Clients:       client.DefaultRegistry(),
+			Only:          []client.ID{client.Pi},
+			RunnerProgram: testProgram,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasDriftDiagnostic(report, client.Pi, "drift", f.piExtensionLink("guard"), "symlink points to") {
+			t.Fatalf("diagnostics = %+v, want pi retarget drift", report.Diagnostics)
+		}
+		item := find(t, report, byPath(f.piExtensionLink("guard")), "retargeted pi extension")
+		if item.Owner != OwnerExternal {
+			t.Fatalf("retargeted pi item owner = %q, want external", item.Owner)
+		}
+	})
+
+	t.Run("broken pi symlink reports drift even though Pi loader skips it", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		if err := os.Symlink(filepath.Join(f.home, "missing.ts"), f.piExtensionLink("guard")); err != nil {
+			t.Fatal(err)
+		}
+		report, err := Audit(Options{
+			UserHome:      f.home,
+			ResourcesRoot: f.resources,
+			Clients:       client.DefaultRegistry(),
+			Only:          []client.ID{client.Pi},
+			RunnerProgram: testProgram,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasDriftDiagnostic(report, client.Pi, "drift", f.piExtensionLink("guard"), "broken symlink") {
+			t.Fatalf("diagnostics = %+v, want pi broken-symlink drift", report.Diagnostics)
+		}
+	})
+}

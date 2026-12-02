@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -390,4 +391,105 @@ func TestHooksBundleHelpIsLocalized(t *testing.T) {
 			t.Fatalf("%v not localized:\n%s", args, out)
 		}
 	}
+}
+
+type hookWriterFunc func([]byte) (int, error)
+
+func (f hookWriterFunc) Write(p []byte) (int, error) { return f(p) }
+
+// S3-2 regression: hooks bundle disable must plan once, disclose shifts from
+// that exact plan before writing, propagate notice-write failures before
+// committing, and refuse to commit if a concurrent edit adds an unannounced
+// Codex group during notice output.
+func TestHooksBundleDisableDisclosesExactCommittedPlan(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("PATH executable and symlinks are Unix-only here")
+	}
+	appendCodexGroup := func(t *testing.T, codexPath, cmd string) {
+		t.Helper()
+		raw, err := os.ReadFile(codexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		hooksMap := doc["hooks"].(map[string]any)
+		hooksMap["PreToolUse"] = append(hooksMap["PreToolUse"].([]any), map[string]any{
+			"hooks": []any{map[string]any{"type": "command", "command": cmd}},
+		})
+		encoded, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, codexPath, string(encoded)+"\n")
+	}
+
+	t.Run("concurrent codex edit during shift disclosure aborts commit", func(t *testing.T) {
+		f := newHooksCLIFixture(t)
+		if _, _, err := runSplit(t, append(f.base, "hooks", "bundle", "enable", "guard", "--client", "codex")...); err != nil {
+			t.Fatal(err)
+		}
+		codexPath := filepath.Join(f.home, ".codex", "hooks.json")
+		appendCodexGroup(t, codexPath, "/bin/first")
+
+		var stdout, stderr bytes.Buffer
+		mutated := false
+		command := NewRootCommand("test")
+		command.SetOut(hookWriterFunc(func(p []byte) (int, error) {
+			if !mutated && strings.Contains(string(p), "pre_tool_use:2 -> 1") {
+				mutated = true
+				appendCodexGroup(t, codexPath, "/bin/second")
+			}
+			return stdout.Write(p)
+		}))
+		command.SetErr(&stderr)
+		command.SetArgs(append(f.base, "hooks", "bundle", "disable", "guard", "--client", "codex"))
+		err := command.Execute()
+		if !mutated {
+			t.Fatalf("shift notice was never written (stdout=%q err=%v)", stdout.String(), err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "changed during operation") {
+			t.Fatalf("disable after concurrent edit during notice = %v, want concurrent-change refusal", err)
+		}
+		after, readErr := os.ReadFile(codexPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if !strings.Contains(string(after), "guard/pre-bash") || !strings.Contains(string(after), "/bin/second") {
+			t.Fatalf("disable committed unannounced shift or lost concurrent group:\n%s", after)
+		}
+	})
+
+	t.Run("notice write failure aborts before committing", func(t *testing.T) {
+		f := newHooksCLIFixture(t)
+		if _, _, err := runSplit(t, append(f.base, "hooks", "bundle", "enable", "guard", "--client", "codex")...); err != nil {
+			t.Fatal(err)
+		}
+		codexPath := filepath.Join(f.home, ".codex", "hooks.json")
+		appendCodexGroup(t, codexPath, "/bin/first")
+		before, err := os.ReadFile(codexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		command := NewRootCommand("test")
+		command.SetOut(hookWriterFunc(func([]byte) (int, error) {
+			return 0, errors.New("broken stdout pipe")
+		}))
+		command.SetErr(&bytes.Buffer{})
+		command.SetArgs(append(f.base, "hooks", "bundle", "disable", "guard", "--client", "codex"))
+		err = command.Execute()
+		if err == nil || !strings.Contains(err.Error(), "broken stdout pipe") {
+			t.Fatalf("disable with failing stdout = %v, want write error", err)
+		}
+		after, readErr := os.ReadFile(codexPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if !bytes.Equal(after, before) {
+			t.Fatalf("disable wrote codex hooks.json despite failing notice output")
+		}
+	})
 }

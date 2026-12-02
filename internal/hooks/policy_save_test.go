@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -255,4 +256,84 @@ func TestParseTimeout(t *testing.T) {
 			t.Fatalf("ParseTimeout(%q) succeeded, want error", bad)
 		}
 	}
+}
+
+// S3-1 regression: policy.yaml and its hooks/.bundles ancestors must stay
+// confined inside resourcesRoot; symlinking policy.yaml to a native client
+// config must be rejected by LoadPolicy, SavePolicy, and UpdatePolicy without
+// modifying the target file.
+func TestSaveAndUpdatePolicyRejectSymlinkedPolicyOrBundlesDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	t.Run("policy.yaml symlink to Claude settings is rejected", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		writeFile(t, f.claude, "{}\n")
+		claudeBefore := readBytes(t, f.claude)
+		if err := os.Symlink(f.claude, PolicyPath(f.resources)); err != nil {
+			t.Fatal(err)
+		}
+		bundles, err := LoadBundles(f.resources)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadPolicy(f.resources); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("LoadPolicy on symlinked policy.yaml = %v, want symlink refusal", err)
+		}
+		if _, err := SavePolicy(f.resources, Policy{Overrides: map[string]Rules{"guard/notify": {Enabled: boolPtr(false)}}}, bundles); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("SavePolicy on symlinked policy.yaml = %v, want symlink refusal", err)
+		}
+		if _, _, err := UpdatePolicy(f.resources, func(p *Policy) error {
+			p.Overrides = map[string]Rules{"guard/notify": {Enabled: boolPtr(false)}}
+			return nil
+		}); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("UpdatePolicy on symlinked policy.yaml = %v, want symlink refusal", err)
+		}
+		if after := readBytes(t, f.claude); !bytes.Equal(after, claudeBefore) {
+			t.Fatalf("Claude settings were overwritten through policy.yaml symlink:\n%s", after)
+		}
+	})
+
+	t.Run(".bundles symlink outside resourcesRoot is rejected", func(t *testing.T) {
+		root := tempResources(t)
+		resources := filepath.Join(root, "resources")
+		outside := filepath.Join(root, "outside")
+		if err := os.MkdirAll(filepath.Join(resources, "hooks"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, BundlesRoot(resources)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadPolicy(resources); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("LoadPolicy on symlinked .bundles = %v, want symlink refusal", err)
+		}
+		if _, err := SavePolicy(resources, Policy{Rules: Rules{Timeout: &Timeout{Duration: 5 * time.Second}}}, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("SavePolicy on symlinked .bundles = %v, want symlink refusal", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(outside, PolicyFile)); !os.IsNotExist(statErr) {
+			t.Fatalf("SavePolicy wrote outside resourcesRoot through .bundles symlink: %v", statErr)
+		}
+	})
+
+	t.Run("aliased resourcesRoot symlink resolves to the real catalog cleanly", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		aliased := filepath.Join(f.root, "resources-alias")
+		if err := os.Symlink(f.resources, aliased); err != nil {
+			t.Fatal(err)
+		}
+		_, changed, err := UpdatePolicy(aliased, func(p *Policy) error {
+			p.Overrides = map[string]Rules{"guard/notify": {Enabled: boolPtr(false)}}
+			return nil
+		})
+		if err != nil || !changed {
+			t.Fatalf("UpdatePolicy via aliased resourcesRoot = (%t, %v), want (true, nil)", changed, err)
+		}
+		loaded, err := LoadPolicy(f.resources)
+		if err != nil || loaded.Overrides["guard/notify"].Enabled == nil || *loaded.Overrides["guard/notify"].Enabled {
+			t.Fatalf("LoadPolicy from real root after aliased write = %+v, %v", loaded, err)
+		}
+	})
 }

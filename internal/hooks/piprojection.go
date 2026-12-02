@@ -239,6 +239,8 @@ func (t *piExtensionTarget) rollback() error {
 	return errors.Join(problems...)
 }
 
+func (t *piExtensionTarget) cleanup() error { return nil }
+
 func commitPiInstall(root string, slot *piSlot) error {
 	if _, err := os.Lstat(slot.resolvedPath); err == nil {
 		return fmt.Errorf("hook extension changed during operation: %s: already exists", slot.requestedPath)

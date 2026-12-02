@@ -131,9 +131,18 @@ func (t *Timeout) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
-// LoadPolicy reads policy.yaml. A missing file is the default policy.
+// LoadPolicy reads policy.yaml confined inside <resourcesRoot>/hooks/.bundles.
+// A missing file is the default policy; a symlink or non-regular file at the
+// policy path (or a symlinked hooks/.bundles ancestor) is rejected.
 func LoadPolicy(resourcesRoot string) (Policy, error) {
-	data, err := os.ReadFile(PolicyPath(resourcesRoot))
+	_, policyPath, exists, err := resolveConfinedPolicyPath(resourcesRoot)
+	if err != nil {
+		return Policy{}, err
+	}
+	if !exists {
+		return Policy{}, nil
+	}
+	data, err := os.ReadFile(policyPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return Policy{}, nil
 	}
@@ -322,38 +331,138 @@ func ValidatePolicy(policy Policy, bundles []Bundle) error {
 	return errors.Join(problems...)
 }
 
-const newPolicyFileMode = 0o644
+// ResolvedBinding is the runtime effective policy for one (bundle, handler,
+// binding): either the declared effective policy when it passes
+// Effective.Check(pair), or the handler's mechanism-side fallback when the
+// declared policy does not fit the pair (matching Evaluate and Audit).
+type ResolvedBinding struct {
+	Effective Effective
+	Fallback  Fallback
+	Invalid   error
+}
+
+// ResolveForBinding resolves p for handler on binding and checks it against
+// binding.Pair(). When the declared policy does not fit the pair, Invalid
+// names why and Effective holds the fallback values Evaluate applies at
+// runtime.
+func (p Policy) ResolveForBinding(bundle string, handler Handler, binding Binding) ResolvedBinding {
+	pair := binding.Pair()
+	effective := p.Resolve(bundle, binding.Handler, pair)
+	if err := effective.Check(pair); err != nil {
+		verdict := fallbackVerdict(Invocation{Bundle: bundle, Handler: handler, Pair: pair}, "")
+		return ResolvedBinding{
+			Effective: Effective{
+				Enabled:    verdict.Run,
+				Unattended: UnattendedRun,
+				Timeout:    verdict.Timeout,
+				FailMode:   verdict.FailMode,
+			},
+			Fallback: handler.Fallback,
+			Invalid:  err,
+		}
+	}
+	return ResolvedBinding{Effective: effective}
+}
+
+const (
+	newPolicyFileMode = 0o644
+	policyLockName    = ".policy.lock"
+)
+
+// resolveConfinedPolicyPath canonicalizes resourcesRoot, verifies that hooks
+// and .bundles under it are real directories (never symlinks escaping the
+// catalog), and pins <canonicalBundlesDir>/policy.yaml as a non-symlink
+// regular file slot.
+func resolveConfinedPolicyPath(resourcesRoot string) (string, string, bool, error) {
+	canonicalRoot, err := resolveCanonicalPath(resourcesRoot)
+	if err != nil {
+		return "", "", false, fmt.Errorf("resolve resources root %s: %w", resourcesRoot, err)
+	}
+	if info, statErr := os.Stat(canonicalRoot); statErr == nil && !info.IsDir() {
+		return "", "", false, fmt.Errorf("resources root %s exists and is not a directory", canonicalRoot)
+	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return "", "", false, fmt.Errorf("inspect resources root %s: %w", canonicalRoot, statErr)
+	}
+	current := canonicalRoot
+	ancestorsExist := true
+	for _, segment := range []string{"hooks", ".bundles"} {
+		current = filepath.Join(current, segment)
+		if !ancestorsExist {
+			continue
+		}
+		info, lstatErr := os.Lstat(current)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			ancestorsExist = false
+			continue
+		}
+		if lstatErr != nil {
+			return "", "", false, fmt.Errorf("inspect %s: %w", current, lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", "", false, fmt.Errorf("hook bundles path %s must be a real directory, not a symlink", current)
+		}
+		if !info.IsDir() {
+			return "", "", false, fmt.Errorf("hook bundles path %s exists and is not a directory", current)
+		}
+	}
+	policyPath := filepath.Join(current, PolicyFile)
+	if !ancestorsExist {
+		return current, policyPath, false, nil
+	}
+	info, lstatErr := os.Lstat(policyPath)
+	if errors.Is(lstatErr, os.ErrNotExist) {
+		return current, policyPath, false, nil
+	}
+	if lstatErr != nil {
+		return "", "", false, fmt.Errorf("inspect policy file %s: %w", policyPath, lstatErr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", "", false, fmt.Errorf("policy file %s must be a regular file, not a symlink", policyPath)
+	}
+	if !info.Mode().IsRegular() {
+		return "", "", false, fmt.Errorf("policy file %s must be a regular file", policyPath)
+	}
+	return current, policyPath, true, nil
+}
 
 // SavePolicy validates policy against bundles at plan time and atomically
-// writes ONLY <resourcesRoot>/hooks/.bundles/policy.yaml under an exclusive
-// file lock. It returns whether policy.yaml changed on disk.
+// writes ONLY the confined <resourcesRoot>/hooks/.bundles/policy.yaml under
+// an exclusive file lock. It refuses symlinks and never touches client configs.
 func SavePolicy(resourcesRoot string, policy Policy, bundles []Bundle) (bool, error) {
 	normalized := normalizePolicy(policy)
 	if err := ValidatePolicy(normalized, bundles); err != nil {
 		return false, err
 	}
-	path := PolicyPath(resourcesRoot)
+	bundlesDir, _, _, err := resolveConfinedPolicyPath(resourcesRoot)
+	if err != nil {
+		return false, err
+	}
+	lockPath := filepath.Join(bundlesDir, policyLockName)
 	var changed bool
-	err := filelock.WithExclusive(path, func() error {
+	err = filelock.WithExclusive(lockPath, func() error {
 		var writeErr error
-		changed, writeErr = writePolicyLocked(path, normalized)
+		changed, writeErr = writePolicyLocked(resourcesRoot, normalized)
 		return writeErr
 	})
 	return changed, err
 }
 
-// UpdatePolicy atomically reads policy.yaml under an exclusive file lock,
-// applies mutate, validates the resulting policy against all bundles under
-// resourcesRoot, and writes policy.yaml only when its canonical YAML bytes
-// change. It never touches any client hook config.
+// UpdatePolicy atomically reads the confined policy.yaml under an exclusive
+// file lock, applies mutate, validates the resulting policy against all
+// bundles under resourcesRoot, and writes policy.yaml only when its canonical
+// YAML bytes change. It refuses symlinks and never touches client configs.
 func UpdatePolicy(resourcesRoot string, mutate func(*Policy) error) (Policy, bool, error) {
-	path := PolicyPath(resourcesRoot)
+	bundlesDir, _, _, err := resolveConfinedPolicyPath(resourcesRoot)
+	if err != nil {
+		return Policy{}, false, err
+	}
+	lockPath := filepath.Join(bundlesDir, policyLockName)
 	var updated Policy
 	var changed bool
-	err := filelock.WithExclusive(path, func() error {
+	err = filelock.WithExclusive(lockPath, func() error {
 		policy, err := LoadPolicy(resourcesRoot)
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			return fmt.Errorf("%s: %w", PolicyPath(resourcesRoot), err)
 		}
 		if err := mutate(&policy); err != nil {
 			return err
@@ -366,7 +475,7 @@ func UpdatePolicy(resourcesRoot string, mutate func(*Policy) error) (Policy, boo
 		if err := ValidatePolicy(normalized, bundles); err != nil {
 			return err
 		}
-		changed, err = writePolicyLocked(path, normalized)
+		changed, err = writePolicyLocked(resourcesRoot, normalized)
 		if err != nil {
 			return err
 		}
@@ -376,21 +485,33 @@ func UpdatePolicy(resourcesRoot string, mutate func(*Policy) error) (Policy, boo
 	return updated, changed, err
 }
 
-func writePolicyLocked(path string, normalized Policy) (bool, error) {
-	resolved, err := resolveTargetPath(path)
+func writePolicyLocked(resourcesRoot string, normalized Policy) (bool, error) {
+	bundlesDir, policyPath, exists, err := resolveConfinedPolicyPath(resourcesRoot)
 	if err != nil {
-		return false, fmt.Errorf("resolve policy file %s: %w", path, err)
+		return false, err
 	}
-	existing, exists, mode, err := atomicfile.Read(resolved)
-	if err != nil {
-		return false, fmt.Errorf("read policy file %s: %w", path, err)
+	var existing []byte
+	var mode os.FileMode
+	if exists {
+		info, lstatErr := os.Lstat(policyPath)
+		if lstatErr != nil {
+			return false, fmt.Errorf("inspect policy file %s: %w", policyPath, lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return false, fmt.Errorf("policy file %s must be a regular file, not a symlink", policyPath)
+		}
+		mode = info.Mode().Perm()
+		existing, err = os.ReadFile(policyPath)
+		if err != nil {
+			return false, fmt.Errorf("read policy file %s: %w", policyPath, err)
+		}
 	}
 	if !exists && isEmptyPolicy(normalized) {
 		return false, nil
 	}
 	encoded, err := encodePolicy(normalized)
 	if err != nil {
-		return false, fmt.Errorf("encode policy file %s: %w", path, err)
+		return false, fmt.Errorf("encode policy file %s: %w", policyPath, err)
 	}
 	if exists && bytes.Equal(existing, encoded) {
 		return false, nil
@@ -398,13 +519,22 @@ func writePolicyLocked(path string, normalized Policy) (bool, error) {
 	if !exists || mode == 0 {
 		mode = newPolicyFileMode
 	}
-	created, err := atomicfile.EnsureParentDirectory(filepath.Dir(resolved))
+	created, err := atomicfile.EnsureParentDirectory(bundlesDir)
 	if err != nil {
-		return false, fmt.Errorf("prepare policy directory for %s: %w", path, err)
+		return false, fmt.Errorf("prepare policy directory for %s: %w", policyPath, err)
 	}
-	if err := atomicfile.Write(resolved, encoded, mode); err != nil {
+	// Re-verify confinement right before writing so a concurrent symlink swap
+	// cannot redirect the write outside the catalog.
+	if _, verifiedPath, _, verifyErr := resolveConfinedPolicyPath(resourcesRoot); verifyErr != nil {
 		atomicfile.RemoveDirectories(created)
-		return false, fmt.Errorf("write policy file %s: %w", path, err)
+		return false, verifyErr
+	} else if verifiedPath != policyPath {
+		atomicfile.RemoveDirectories(created)
+		return false, fmt.Errorf("policy path changed during operation: %s != %s", verifiedPath, policyPath)
+	}
+	if err := atomicfile.Write(policyPath, encoded, mode); err != nil {
+		atomicfile.RemoveDirectories(created)
+		return false, fmt.Errorf("write policy file %s: %w", policyPath, err)
 	}
 	return true, nil
 }

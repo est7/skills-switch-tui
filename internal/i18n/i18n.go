@@ -361,6 +361,7 @@ const (
 	HooksPolicyReposHeader         Key = "hooks_policy_repos_header"
 	HooksPolicyTimeoutHeader       Key = "hooks_policy_timeout_header"
 	HooksPolicyFailModeHeader      Key = "hooks_policy_fail_mode_header"
+	HooksPolicyFallbackNotice      Key = "hooks_policy_fallback_notice"
 )
 
 type Translator struct {
@@ -714,6 +715,7 @@ var messages = map[Language]map[Key]string{
 		HooksPolicyReposHeader:         "REPOS",
 		HooksPolicyTimeoutHeader:       "TIMEOUT",
 		HooksPolicyFailModeHeader:      "FAIL MODE",
+		HooksPolicyFallbackNotice:      "Warning: %s on %s %s: %s; runner applies fallback %s",
 	},
 	Chinese: {
 		Ready:                          "就绪",
@@ -1061,6 +1063,7 @@ var messages = map[Language]map[Key]string{
 		HooksPolicyReposHeader:         "仓库范围",
 		HooksPolicyTimeoutHeader:       "超时",
 		HooksPolicyFailModeHeader:      "失败策略",
+		HooksPolicyFallbackNotice:      "警告：%s 在 %s %s 上不满足原生约束：%s；运行时将应用 fallback %s",
 	},
 }
 

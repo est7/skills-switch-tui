@@ -492,6 +492,8 @@ func (t *jsonHooksTarget) rollback() error {
 	return err
 }
 
+func (t *jsonHooksTarget) cleanup() error { return nil }
+
 // shifts lists the Codex groups a removal moved to a lower index. Claude
 // keys nothing by index.
 func (t *jsonHooksTarget) shifts() []IndexShift {

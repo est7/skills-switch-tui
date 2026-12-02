@@ -64,15 +64,17 @@ type hooksPolicyRulesView struct {
 }
 
 type hooksPolicyEffectiveView struct {
-	Bundle     string                  `json:"bundle"`
-	Handler    string                  `json:"handler"`
-	Adapter    client.UserHooksAdapter `json:"adapter"`
-	Event      string                  `json:"event"`
-	Enabled    bool                    `json:"enabled"`
-	Unattended hooks.UnattendedMode    `json:"unattended"`
-	Repos      hooksPolicyRepoView     `json:"repos"`
-	Timeout    string                  `json:"timeout"`
-	FailMode   hooks.FailMode          `json:"failMode"`
+	Bundle        string                  `json:"bundle"`
+	Handler       string                  `json:"handler"`
+	Adapter       client.UserHooksAdapter `json:"adapter"`
+	Event         string                  `json:"event"`
+	Enabled       bool                    `json:"enabled"`
+	Unattended    hooks.UnattendedMode    `json:"unattended"`
+	Repos         hooksPolicyRepoView     `json:"repos"`
+	Timeout       string                  `json:"timeout"`
+	FailMode      hooks.FailMode          `json:"failMode"`
+	Fallback      hooks.Fallback          `json:"fallback,omitempty"`
+	InvalidPolicy string                  `json:"invalidPolicy,omitempty"`
 }
 
 type hooksPolicyShowOutput struct {
@@ -98,14 +100,14 @@ func runHooksPolicyShow(command *cobra.Command, options *rootOptions, scope stri
 		return err
 	}
 	policyPath := hooks.PolicyPath(rt.layout.Root)
-	_, statErr := os.Stat(policyPath)
-	exists := statErr == nil
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return statErr
-	}
 	policy, err := hooks.LoadPolicy(rt.layout.Root)
 	if err != nil {
 		return fmt.Errorf("%s: %w", policyPath, err)
+	}
+	_, statErr := os.Lstat(policyPath)
+	exists := statErr == nil
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
 	}
 	output := hooksPolicyShowOutput{
 		Path:   policyPath,
@@ -151,22 +153,27 @@ func runHooksPolicyShow(command *cobra.Command, options *rootOptions, scope stri
 				if handlerID != "" && binding.Handler != handlerID {
 					continue
 				}
-				pair := binding.Pair()
-				effective := policy.Resolve(matched.ID, binding.Handler, pair)
-				output.Effective = append(output.Effective, hooksPolicyEffectiveView{
+				handler, _ := matched.Handler(binding.Handler)
+				resolved := policy.ResolveForBinding(matched.ID, handler, binding)
+				row := hooksPolicyEffectiveView{
 					Bundle:     matched.ID,
 					Handler:    binding.Handler,
 					Adapter:    binding.Adapter,
 					Event:      binding.Event,
-					Enabled:    effective.Enabled,
-					Unattended: effective.Unattended,
+					Enabled:    resolved.Effective.Enabled,
+					Unattended: resolved.Effective.Unattended,
 					Repos: hooksPolicyRepoView{
-						Include: append([]string(nil), effective.Repos.Include...),
-						Exclude: append([]string(nil), effective.Repos.Exclude...),
+						Include: append([]string(nil), resolved.Effective.Repos.Include...),
+						Exclude: append([]string(nil), resolved.Effective.Repos.Exclude...),
 					},
-					Timeout:  effective.Timeout.String(),
-					FailMode: effective.FailMode,
-				})
+					Timeout:  resolved.Effective.Timeout.String(),
+					FailMode: resolved.Effective.FailMode,
+				}
+				if resolved.Invalid != nil {
+					row.Fallback = resolved.Fallback
+					row.InvalidPolicy = resolved.Invalid.Error()
+				}
+				output.Effective = append(output.Effective, row)
 			}
 		}
 	}
@@ -225,7 +232,21 @@ func renderHooksPolicyShow(command *cobra.Command, output hooksPolicyShowOutput,
 			string(row.FailMode),
 		)
 	}
-	return writer.Flush()
+	if err := writer.Flush(); err != nil {
+		return err
+	}
+	for _, row := range output.Effective {
+		if row.InvalidPolicy != "" {
+			fmt.Fprintln(out, translator.Text(i18n.HooksPolicyFallbackNotice,
+				humanText(row.Bundle+"/"+row.Handler),
+				humanText(string(row.Adapter)),
+				humanText(row.Event),
+				humanText(row.InvalidPolicy),
+				humanText(string(row.Fallback)),
+			))
+		}
+	}
+	return nil
 }
 
 func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {

@@ -2,11 +2,13 @@ package hooks
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -78,6 +80,7 @@ type agySlot struct {
 	action          agySlotAction
 	planned         *agyPluginFiles
 	writtenSnapshot agyDirSnapshot
+	backupPath      string
 }
 
 // agyPluginTarget is Antigravity's user-global plugins directory
@@ -257,7 +260,7 @@ func (t *agyPluginTarget) commit(write writeFunc) error {
 		case agySlotInstall:
 			slotErr = commitAgyInstall(t.resolvedRoot, slot, write)
 		case agySlotRemove:
-			slotErr = commitAgyRemove(slot)
+			slotErr = commitAgyRemove(t.resolvedRoot, slot)
 		}
 		if slotErr != nil {
 			return errors.Join(slotErr, rollbackLocal())
@@ -280,6 +283,21 @@ func (t *agyPluginTarget) rollback() error {
 	}
 	syncDir(t.resolvedRoot)
 	atomicfile.RemoveDirectories(t.createdDirs)
+	return errors.Join(problems...)
+}
+
+func (t *agyPluginTarget) cleanup() error {
+	var problems []error
+	for _, slot := range t.committedSlots {
+		if slot.action == agySlotRemove && slot.backupPath != "" {
+			if err := removeTreeWritable(slot.backupPath); err != nil {
+				problems = append(problems, fmt.Errorf("clean up removed hook plugin backup %s: %w", slot.backupPath, err))
+			} else {
+				slot.backupPath = ""
+			}
+		}
+	}
+	syncDir(t.resolvedRoot)
 	return errors.Join(problems...)
 }
 
@@ -320,25 +338,15 @@ func commitAgyInstall(root string, slot *agySlot, write writeFunc) error {
 	return nil
 }
 
-func commitAgyRemove(slot *agySlot) error {
-	removed := make([]string, 0, len(agyManagedFileOrder))
-	restore := func() {
-		for _, name := range removed {
-			file := slot.snapshot.files[name]
-			_ = atomicfile.Write(filepath.Join(slot.resolvedPath, name), file.data, file.mode)
-		}
+func commitAgyRemove(root string, slot *agySlot) error {
+	backupPath, err := allocateUnusedSibling(root, ".skills-switch-disable-"+slot.bundleID+"-")
+	if err != nil {
+		return fmt.Errorf("allocate backup slot for hook plugin %s: %w", slot.requestedPath, err)
 	}
-	for _, name := range agyManagedFileOrder {
-		if err := os.Remove(filepath.Join(slot.resolvedPath, name)); err != nil {
-			restore()
-			return fmt.Errorf("remove %s from hook plugin %s: %w", name, slot.requestedPath, err)
-		}
-		removed = append(removed, name)
+	if err := os.Rename(slot.resolvedPath, backupPath); err != nil {
+		return fmt.Errorf("move hook plugin %s to backup: %w", slot.requestedPath, err)
 	}
-	if err := os.Remove(slot.resolvedPath); err != nil {
-		restore()
-		return fmt.Errorf("remove hook plugin directory %s: %w", slot.requestedPath, err)
-	}
+	slot.backupPath = backupPath
 	return nil
 }
 
@@ -352,13 +360,15 @@ func rollbackAgySlot(root string, slot *agySlot) error {
 		if !ok || !agyDirSnapshotsEqual(current, slot.writtenSnapshot) {
 			return fmt.Errorf("refuse to overwrite concurrently changed hook plugin during rollback: %s: its contents or mode changed", slot.requestedPath)
 		}
-		for _, name := range agyManagedFileOrder {
-			if err := os.Remove(filepath.Join(slot.resolvedPath, name)); err != nil {
-				return fmt.Errorf("rollback hook plugin %s: remove %s: %w", slot.requestedPath, name, err)
-			}
-		}
-		if err := os.Remove(slot.resolvedPath); err != nil {
+		trashPath, err := allocateUnusedSibling(root, ".skills-switch-rollback-"+slot.bundleID+"-")
+		if err != nil {
 			return fmt.Errorf("rollback hook plugin %s: %w", slot.requestedPath, err)
+		}
+		if err := os.Rename(slot.resolvedPath, trashPath); err != nil {
+			return fmt.Errorf("rollback hook plugin %s: %w", slot.requestedPath, err)
+		}
+		if err := removeTreeWritable(trashPath); err != nil {
+			return fmt.Errorf("rollback hook plugin %s: cleanup: %w", slot.requestedPath, err)
 		}
 		return nil
 	case agySlotRemove:
@@ -367,40 +377,52 @@ func rollbackAgySlot(root string, slot *agySlot) error {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("refuse to overwrite concurrently changed hook plugin during rollback: %s: %w", slot.requestedPath, err)
 		}
-		stageDir, err := os.MkdirTemp(root, ".skills-switch-restore-*")
-		if err != nil {
-			return fmt.Errorf("rollback hook plugin %s: %w", slot.requestedPath, err)
+		if slot.backupPath == "" {
+			return fmt.Errorf("rollback hook plugin %s: backup directory is missing", slot.requestedPath)
 		}
-		cleanupStage := true
-		defer func() {
-			if cleanupStage {
-				_ = os.RemoveAll(stageDir)
-			}
-		}()
-		dirMode := slot.snapshot.dirMode
-		if dirMode == 0 {
-			dirMode = agyPluginDirMode
+		if err := os.Rename(slot.backupPath, slot.resolvedPath); err != nil {
+			return fmt.Errorf("rollback hook plugin %s: restore backup: %w", slot.requestedPath, err)
 		}
-		if err := os.Chmod(stageDir, dirMode); err != nil {
-			return fmt.Errorf("rollback hook plugin %s: chmod: %w", slot.requestedPath, err)
-		}
-		for _, name := range agyManagedFileOrder {
-			file := slot.snapshot.files[name]
-			mode := file.mode
-			if mode == 0 {
-				mode = agyPluginFileMode
-			}
-			if err := atomicfile.Write(filepath.Join(stageDir, name), file.data, mode); err != nil {
-				return fmt.Errorf("rollback hook plugin %s: restore %s: %w", slot.requestedPath, name, err)
-			}
-		}
-		if err := os.Rename(stageDir, slot.resolvedPath); err != nil {
-			return fmt.Errorf("rollback hook plugin %s: rename: %w", slot.requestedPath, err)
-		}
-		cleanupStage = false
+		slot.backupPath = ""
 		return nil
 	}
 	return nil
+}
+
+// allocateUnusedSibling returns a random non-existent path inside dir so
+// os.Rename onto it succeeds atomically on both POSIX and Windows.
+func allocateUnusedSibling(dir, prefix string) (string, error) {
+	for range 32 {
+		var token [8]byte
+		if _, err := rand.Read(token[:]); err != nil {
+			return "", err
+		}
+		candidate := filepath.Join(dir, prefix+hex.EncodeToString(token[:]))
+		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+	return "", errors.New("allocate temporary directory path")
+}
+
+// removeTreeWritable makes read-only directories and files inside root
+// writable before removing root, so 0555/0444 plugin backups clean up cleanly.
+func removeTreeWritable(root string) error {
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			_ = os.Chmod(path, 0o700)
+			return nil
+		}
+		if entry.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		} else if entry.Type()&fs.ModeSymlink == 0 {
+			_ = os.Chmod(path, 0o600)
+		}
+		return nil
+	})
+	return os.RemoveAll(root)
 }
 
 var agyManagedFileOrder = []string{agyPluginManifestFile, agyPluginHooksFile, managedMarkerFile}
