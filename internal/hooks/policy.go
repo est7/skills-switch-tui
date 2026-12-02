@@ -8,9 +8,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
+	"github.com/est7/skills-switch-tui/internal/filelock"
 	"gopkg.in/yaml.v3"
 )
 
@@ -52,27 +55,59 @@ const (
 // Policy is a parsed policy.yaml.
 type Policy struct {
 	Rules     `yaml:",inline"`
-	Overrides map[string]Rules `yaml:"overrides"`
+	Overrides map[string]Rules `yaml:"overrides,omitempty"`
 }
 
 // Rules is one layer of policy; an unset field inherits.
 type Rules struct {
-	Enabled    *bool          `yaml:"enabled"`
-	Unattended UnattendedMode `yaml:"unattended"`
-	Repos      *RepoScope     `yaml:"repos"`
-	Timeout    *Timeout       `yaml:"timeout"`
-	FailMode   FailMode       `yaml:"failMode"`
+	Enabled    *bool          `yaml:"enabled,omitempty"`
+	Unattended UnattendedMode `yaml:"unattended,omitempty"`
+	Repos      *RepoScope     `yaml:"repos,omitempty"`
+	Timeout    *Timeout       `yaml:"timeout,omitempty"`
+	FailMode   FailMode       `yaml:"failMode,omitempty"`
 }
 
 // RepoScope limits a handler to the repositories whose payload cwd matches.
 type RepoScope struct {
-	Include []string `yaml:"include"`
-	Exclude []string `yaml:"exclude"`
+	Include []string `yaml:"include,omitempty"`
+	Exclude []string `yaml:"exclude,omitempty"`
 }
 
 // Timeout is a policy timeout: a Go duration string or integer seconds.
 type Timeout struct {
 	time.Duration
+}
+
+// MarshalYAML encodes t as a Go duration string such as "20s", matching what
+// UnmarshalYAML reads.
+func (t Timeout) MarshalYAML() (any, error) {
+	return t.String(), nil
+}
+
+// ParseTimeout parses a CLI or YAML policy timeout string: a positive Go
+// duration such as "20s" or positive integer seconds such as "30".
+func ParseTimeout(raw string) (Timeout, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return Timeout{}, errors.New("timeout must be a positive duration such as 30s or integer seconds")
+	}
+	if seconds, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if seconds <= 0 {
+			return Timeout{}, fmt.Errorf("timeout must be positive, not %ds", seconds)
+		}
+		if seconds > math.MaxInt64/int64(time.Second) {
+			return Timeout{}, fmt.Errorf("timeout %d s is out of range", seconds)
+		}
+		return Timeout{Duration: time.Duration(seconds) * time.Second}, nil
+	}
+	duration, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return Timeout{}, fmt.Errorf("timeout %q must be a duration such as 30s or integer seconds", raw)
+	}
+	if duration <= 0 {
+		return Timeout{}, fmt.Errorf("timeout must be positive, not %s", duration)
+	}
+	return Timeout{Duration: duration}, nil
 }
 
 // UnmarshalYAML accepts `30s`, `1m30s`, or `30`.
@@ -170,6 +205,12 @@ func checkRepoPattern(pattern string) error {
 	return nil
 }
 
+// ParsePolicyScope parses an override scope key: `<bundle>` or
+// `<bundle>/<handler>`.
+func ParsePolicyScope(scope string) (string, string, error) {
+	return parseOverrideKey(scope)
+}
+
 func parseOverrideKey(key string) (string, string, error) {
 	bundle, handler, hasHandler := strings.Cut(key, "/")
 	if !idPattern.MatchString(bundle) || (hasHandler && !idPattern.MatchString(handler)) {
@@ -245,20 +286,22 @@ func (e Effective) Check(pair Pair) error {
 	return errors.Join(problems...)
 }
 
-// ValidatePolicy is the plan-time check: every override names a handler of
-// bundles, and the effective policy fits every pair each handler binds.
+// ValidatePolicy is the plan-time check: policy syntax is valid, every
+// override names a handler of bundles, and the effective policy fits every
+// pair each handler binds.
 func ValidatePolicy(policy Policy, bundles []Bundle) error {
 	byID := make(map[string]Bundle, len(bundles))
 	for _, bundle := range bundles {
 		byID[bundle.ID] = bundle
 	}
-	var problems []error
+	problems := []error{policy.check("")}
 	for _, key := range sortedKeys(policy.Overrides) {
 		bundleID, handlerID, err := parseOverrideKey(key)
 		if err != nil {
 			problems = append(problems, err)
 			continue
 		}
+		problems = append(problems, policy.Overrides[key].check("overrides."+key+"."))
 		bundle, ok := byID[bundleID]
 		if !ok {
 			problems = append(problems, fmt.Errorf("overrides.%s: no hook bundle %q", key, bundleID))
@@ -277,6 +320,169 @@ func ValidatePolicy(policy Policy, bundles []Bundle) error {
 		}
 	}
 	return errors.Join(problems...)
+}
+
+const newPolicyFileMode = 0o644
+
+// SavePolicy validates policy against bundles at plan time and atomically
+// writes ONLY <resourcesRoot>/hooks/.bundles/policy.yaml under an exclusive
+// file lock. It returns whether policy.yaml changed on disk.
+func SavePolicy(resourcesRoot string, policy Policy, bundles []Bundle) (bool, error) {
+	normalized := normalizePolicy(policy)
+	if err := ValidatePolicy(normalized, bundles); err != nil {
+		return false, err
+	}
+	path := PolicyPath(resourcesRoot)
+	var changed bool
+	err := filelock.WithExclusive(path, func() error {
+		var writeErr error
+		changed, writeErr = writePolicyLocked(path, normalized)
+		return writeErr
+	})
+	return changed, err
+}
+
+// UpdatePolicy atomically reads policy.yaml under an exclusive file lock,
+// applies mutate, validates the resulting policy against all bundles under
+// resourcesRoot, and writes policy.yaml only when its canonical YAML bytes
+// change. It never touches any client hook config.
+func UpdatePolicy(resourcesRoot string, mutate func(*Policy) error) (Policy, bool, error) {
+	path := PolicyPath(resourcesRoot)
+	var updated Policy
+	var changed bool
+	err := filelock.WithExclusive(path, func() error {
+		policy, err := LoadPolicy(resourcesRoot)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		if err := mutate(&policy); err != nil {
+			return err
+		}
+		normalized := normalizePolicy(policy)
+		bundles, err := LoadBundles(resourcesRoot)
+		if err != nil {
+			return err
+		}
+		if err := ValidatePolicy(normalized, bundles); err != nil {
+			return err
+		}
+		changed, err = writePolicyLocked(path, normalized)
+		if err != nil {
+			return err
+		}
+		updated = normalized
+		return nil
+	})
+	return updated, changed, err
+}
+
+func writePolicyLocked(path string, normalized Policy) (bool, error) {
+	resolved, err := resolveTargetPath(path)
+	if err != nil {
+		return false, fmt.Errorf("resolve policy file %s: %w", path, err)
+	}
+	existing, exists, mode, err := atomicfile.Read(resolved)
+	if err != nil {
+		return false, fmt.Errorf("read policy file %s: %w", path, err)
+	}
+	if !exists && isEmptyPolicy(normalized) {
+		return false, nil
+	}
+	encoded, err := encodePolicy(normalized)
+	if err != nil {
+		return false, fmt.Errorf("encode policy file %s: %w", path, err)
+	}
+	if exists && bytes.Equal(existing, encoded) {
+		return false, nil
+	}
+	if !exists || mode == 0 {
+		mode = newPolicyFileMode
+	}
+	created, err := atomicfile.EnsureParentDirectory(filepath.Dir(resolved))
+	if err != nil {
+		return false, fmt.Errorf("prepare policy directory for %s: %w", path, err)
+	}
+	if err := atomicfile.Write(resolved, encoded, mode); err != nil {
+		atomicfile.RemoveDirectories(created)
+		return false, fmt.Errorf("write policy file %s: %w", path, err)
+	}
+	return true, nil
+}
+
+func normalizePolicy(policy Policy) Policy {
+	normalized := Policy{
+		Rules: normalizeRules(policy.Rules, true),
+	}
+	if len(policy.Overrides) > 0 {
+		overrides := make(map[string]Rules, len(policy.Overrides))
+		for key, rules := range policy.Overrides {
+			clean := normalizeRules(rules, false)
+			if !isEmptyRules(clean) {
+				overrides[key] = clean
+			}
+		}
+		if len(overrides) > 0 {
+			normalized.Overrides = overrides
+		}
+	}
+	return normalized
+}
+
+func normalizeRules(rules Rules, topLevel bool) Rules {
+	clean := Rules{
+		Unattended: rules.Unattended,
+		FailMode:   rules.FailMode,
+	}
+	if rules.Enabled != nil {
+		v := *rules.Enabled
+		clean.Enabled = &v
+	}
+	if rules.Timeout != nil {
+		t := *rules.Timeout
+		clean.Timeout = &t
+	}
+	if rules.Repos != nil {
+		var scope RepoScope
+		if len(rules.Repos.Include) > 0 {
+			scope.Include = append([]string(nil), rules.Repos.Include...)
+		}
+		if len(rules.Repos.Exclude) > 0 {
+			scope.Exclude = append([]string(nil), rules.Repos.Exclude...)
+		}
+		if !topLevel || scope.scoped() {
+			clean.Repos = &scope
+		}
+	}
+	return clean
+}
+
+func isEmptyRules(rules Rules) bool {
+	return rules.Enabled == nil &&
+		rules.Unattended == "" &&
+		rules.Repos == nil &&
+		rules.Timeout == nil &&
+		rules.FailMode == ""
+}
+
+func isEmptyPolicy(policy Policy) bool {
+	return isEmptyRules(policy.Rules) && len(policy.Overrides) == 0
+}
+
+func encodePolicy(policy Policy) ([]byte, error) {
+	if isEmptyPolicy(policy) {
+		return []byte("{}\n"), nil
+	}
+	var buffer bytes.Buffer
+	encoder := yaml.NewEncoder(&buffer)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(policy); err != nil {
+		_ = encoder.Close()
+		return nil, err
+	}
+	if err := encoder.Close(); err != nil {
+		return nil, err
+	}
+	return buffer.Bytes(), nil
 }
 
 func (s RepoScope) scoped() bool {
