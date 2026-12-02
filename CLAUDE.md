@@ -6,6 +6,7 @@
 
 - mutually exclusive project or user-global Agent Skill projections;
 - project-local MCP server entries, commands, and hooks;
+- user-global managed hook bundles, runtime policy (`policy.yaml`), and hook audit;
 - user-global agents, output styles, and system prompt projections;
 - Git-submodule-backed Skill source repositories.
 
@@ -23,7 +24,7 @@ Related paths:
 
 CLI subcommands are the first-class interface. Every mutating capability lands in this order:
 
-1. Core package operation (`internal/catalog`, `internal/mcp`, `internal/projection`, `internal/source`, `internal/userresource`, `internal/systemprompt`) — the single source of truth for the mutation and its invariants.
+1. Core package operation (`internal/catalog`, `internal/mcp`, `internal/projection`, `internal/source`, `internal/userresource`, `internal/hooks`, `internal/systemprompt`) — the single source of truth for the mutation and its invariants.
 2. A first-class CLI subcommand exposing it (human + `--json`), grouped under its resource noun (`skills`, `mcp`, `source`, `commands`, `hooks`, `agents`, `output-styles`, `prompt`).
 3. Any UI (the TUI) drives the same core operation — it never reimplements mutation logic.
 
@@ -31,7 +32,7 @@ Build the CLI path first, then wrap it in UI. A capability that exists only in t
 
 ## Product Invariants
 
-- Skills support mutually exclusive project and user-global scopes. MCP servers, commands, and hooks are project-local; agents, output styles, and system prompts are user-global.
+- Skills support mutually exclusive project and user-global scopes. Hooks support project-local file projections (`hooks list|enable|disable`) and user-global managed hook bundles (`hooks bundle`, `hooks policy`, `hooks run`, `hooks audit`). MCP servers and commands are project-local; agents, output styles, and system prompts are user-global.
 - `~/.agents/resources` is the resource SSOT. Do not add a per-project manifest.
 - Mutations append or remove only managed entries. Preserve unrelated files, symlinks, MCP entries, comments, and ordering.
 - Apply multi-client changes atomically: preflight every client before changing any client.
@@ -55,7 +56,7 @@ Build the CLI path first, then wrap it in UI. A capability that exists only in t
 - `internal/linkprojection`: file-projection planning adapter over link transactions.
 - `internal/mcp`: MCP catalog and surgical client-config mutations.
 - `internal/userresource`: descriptor-driven command, hook, agent, and output-style discovery and projection.
-- `internal/hooks`: read-only audit of every native hook a client can run (user, project, plugin, legacy projection), dispatched by registry `userHooksAdapter`; managed hook bundles, `policy.yaml`, the `hooks run` runner, and `BundleManager`, which tail-appends bundle projections into user-global Claude and Codex hook config with plan/verify/write/rollback.
+- `internal/hooks`: read-only audit of every native hook a client can run (user, project, plugin, legacy projection), dispatched by registry `userHooksAdapter`; managed hook bundles, `policy.yaml` (`SavePolicy`/`UpdatePolicy`), the `hooks run` runner, and `BundleManager`, which projects bundles across Claude and Codex tail-append JSON, Antigravity generated plugin directories, and Pi extension symlinks with atomic plan/verify/write/rollback.
 - `internal/atomicfile`: symlink-resolving read, atomic write, and parent-directory primitives shared by config transactions.
 - `internal/systemprompt`: user-global prompt discovery, concat builds, and projection.
 - `internal/source`: vendor Git mechanics plus cross-catalog project/global projection lifecycle.
@@ -83,7 +84,7 @@ Run against the real catalog without mutating it:
   tui
 ```
 
-The TUI uses `Space` for the selected client; `a` for every compatible client; `s` for project/global Skill scope; `u`/`U` to update one/all vendor sources; `b` to build the selected concat prompt; `n` for the context-appropriate "new" dialog (add repo / create local Skill / paste MCP JSON, built on `charm.land/huh/v2`); `d` to delete with confirmation; and `L` to switch between English and Chinese.
+The TUI uses `Space` for the selected client; `a` for every compatible client; `s` for project/global Skill and Hooks scope; `u`/`U` to update one/all vendor sources; `b` to build the selected concat prompt; `n` for the context-appropriate "new" dialog (add repo / create local Skill / paste MCP JSON, built on `charm.land/huh/v2`); `d` to delete with confirmation; `e` for error and notice details; and `L` to switch between English and Chinese.
 
 Validate the bundled Skill and marketplace after changing either:
 
