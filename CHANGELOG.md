@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Features
 
 - **hooks:** Add read-only `hooks audit` across Claude Code, Codex, Antigravity, and Pi, exiting 6 on an incomplete report
-- **hooks:** Add user-global managed hook bundles with `policy.yaml` runtime policy, the stable-command `hooks run` runner, and a `piCallbacks` opt-in that puts Pi callbacks under that policy
+- **hooks:** Add user-global managed hook bundles with `policy.yaml` runtime policy, the stable-command `hooks run` runner, and `piCallbacks` declarations for the Pi callbacks that invoke it
 - **hooks:** Project bundles into Claude and Codex tail-append JSON, Antigravity plugin directories, and Pi extension symlinks, preflighting every selected client before writing any
 - **cli:** Add `hooks bundle list|enable|disable` and `hooks policy show|set|unset` with English and Chinese output
 - **client:** Add the built-in `pi` client and registry-driven user hook adapters
