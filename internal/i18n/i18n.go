@@ -329,6 +329,7 @@ const (
 	HooksBundleAlreadyEnabled      Key = "hooks_bundle_already_enabled"
 	HooksBundleAlreadyDisabled     Key = "hooks_bundle_already_disabled"
 	HooksBundleDisableShifts       Key = "hooks_bundle_disable_shifts"
+	HooksBundleWarning             Key = "hooks_bundle_warning"
 	HooksPolicyShort               Key = "hooks_policy_short"
 	HooksPolicyShowShort           Key = "hooks_policy_show_short"
 	HooksPolicySetShort            Key = "hooks_policy_set_short"
@@ -683,6 +684,7 @@ var messages = map[Language]map[Key]string{
 		HooksBundleAlreadyEnabled:      "%s is already enabled for %s",
 		HooksBundleAlreadyDisabled:     "%s is already disabled for %s",
 		HooksBundleDisableShifts:       "Removing this bundle shifts %d Codex hook group index(es); Codex approvals at the shifted indices will need re-review:",
+		HooksBundleWarning:             "Warning: %s",
 		HooksPolicyShort:               "Show or edit runtime hook policy (policy.yaml) without rewriting client configs",
 		HooksPolicyShowShort:           "Show hook policy rules and effective settings",
 		HooksPolicySetShort:            "Set runtime hook policy fields in policy.yaml",
@@ -1031,6 +1033,7 @@ var messages = map[Language]map[Key]string{
 		HooksBundleAlreadyEnabled:      "%[1]s 已在 %[2]s 启用（无变更）",
 		HooksBundleAlreadyDisabled:     "%[1]s 已在 %[2]s 停用（无变更）",
 		HooksBundleDisableShifts:       "移除该 bundle 将移动 %d 个 Codex Hook 分组索引，移动后的 Codex 信任审批需要重新确认：",
+		HooksBundleWarning:             "警告：%s",
 		HooksPolicyShort:               "查看或编辑运行时 Hook 策略（policy.yaml），不改写客户端配置",
 		HooksPolicyShowShort:           "查看 Hook 策略规则与生效配置",
 		HooksPolicySetShort:            "在 policy.yaml 中设置运行时 Hook 策略字段",

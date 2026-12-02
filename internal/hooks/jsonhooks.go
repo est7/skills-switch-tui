@@ -492,7 +492,7 @@ func (t *jsonHooksTarget) rollback() error {
 	return err
 }
 
-func (t *jsonHooksTarget) cleanup() error { return nil }
+func (t *jsonHooksTarget) cleanup(func(string) error) []string { return nil }
 
 // shifts lists the Codex groups a removal moved to a lower index. Claude
 // keys nothing by index.

@@ -60,11 +60,14 @@ func (s IndexShift) String() string {
 }
 
 // ApplyResult is what Apply did: each operation, whether any target
-// changed, and the Codex group indices the writes shifted.
+// changed, the Codex group indices the writes shifted, and any non-fatal
+// post-commit cleanup warnings (such as an undeletable backup directory
+// retained after all native targets committed).
 type ApplyResult struct {
 	Changed    bool              `json:"changed"`
 	Operations []OperationResult `json:"operations"`
 	Shifts     []IndexShift      `json:"shifts"`
+	Warnings   []string          `json:"warnings,omitempty"`
 }
 
 // Conflict is one row, or one missing row, that keeps a bundle from being
@@ -127,8 +130,9 @@ type projectionTarget interface {
 	commit(write writeFunc) error
 	rollback() error
 	// cleanup releases any retained backup state after every target in the
-	// transaction committed cleanly.
-	cleanup() error
+	// transaction committed cleanly, returning warnings for any retained
+	// backup that could not be removed.
+	cleanup(remove func(string) error) []string
 	// shifts lists the Codex group indices the planned change moves.
 	shifts() []IndexShift
 }
@@ -153,6 +157,7 @@ type BundleManager struct {
 	beforeWrite   func(string)
 	beforeCommit  func(string) error
 	writeFile     writeFunc
+	removeBackup  func(string) error
 }
 
 // NewBundleManager returns a manager that writes program, the absolute
@@ -242,9 +247,11 @@ func (m BundleManager) ApplyWithNotice(operations []BundleOperation, beforeCommi
 			return ApplyResult{}, err
 		}
 	}
-	if err := plan.commit(); err != nil {
+	warnings, err := plan.commit()
+	if err != nil {
 		return ApplyResult{}, err
 	}
+	result.Warnings = warnings
 	return result, nil
 }
 
@@ -452,10 +459,11 @@ func (p *applyPlan) verifyAll() error {
 // commit rechecks every changed target, then writes them in order,
 // rechecking each again right before its write, and rolls back the
 // written ones on the first failure. Once every target has committed, it
-// cleans up any retained post-commit backup state.
-func (p *applyPlan) commit() error {
+// cleans up any retained backup state and returns non-fatal cleanup warnings
+// rather than turning a committed transaction into a failure.
+func (p *applyPlan) commit() ([]string, error) {
 	if err := p.verifyAll(); err != nil {
-		return err
+		return nil, err
 	}
 	write := p.manager.writeFile
 	if write == nil {
@@ -474,11 +482,11 @@ func (p *applyPlan) commit() error {
 			err = target.commit(write)
 		}
 		if err != nil {
-			return errors.Join(err, rollbackTargets(committed))
+			return nil, errors.Join(err, rollbackTargets(committed))
 		}
 		committed = append(committed, target)
 	}
-	return cleanupTargets(committed)
+	return cleanupTargets(committed, p.manager.removeBackup), nil
 }
 
 // rollbackTargets restores written targets, the last written first.
@@ -490,10 +498,10 @@ func rollbackTargets(targets []projectionTarget) error {
 	return errors.Join(problems...)
 }
 
-func cleanupTargets(targets []projectionTarget) error {
-	var problems []error
+func cleanupTargets(targets []projectionTarget, remove func(string) error) []string {
+	var warnings []string
 	for _, target := range targets {
-		problems = append(problems, target.cleanup())
+		warnings = append(warnings, target.cleanup(remove)...)
 	}
-	return errors.Join(problems...)
+	return warnings
 }

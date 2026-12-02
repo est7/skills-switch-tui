@@ -96,6 +96,7 @@ func readAgy(a *audit, definition client.Definition) {
 	user := Item{Client: r.id, Scope: ScopeUser, Owner: OwnerExternal, State: StateEnabled, Source: ItemSource{Kind: "hooks"}}
 	a.add(r.hookFile(filepath.Join(configDir, "hooks.json"), user)...)
 	a.add(r.pluginsDir(pluginsDir, "")...)
+	r.diagnoseLeftoverBackups(configDir, filepath.Dir(canonical(pluginsDir)))
 	a.add(r.registry(filepath.Join(configDir, "plugins.json"), false, agyRegistryScope{base: a.options.UserHome}, nil, map[string]bool{})...)
 	if a.options.ProjectRoot == "" {
 		return
@@ -160,14 +161,44 @@ func (r *agyReader) pluginsDir(root, confine string) []Item {
 	r.a.source(r.id, "plugins", root, SourceRead, nil)
 	var items []Item
 	for _, entry := range entries {
-		entryPath := filepath.Join(root, entry.Name())
+		name := entry.Name()
+		entryPath := filepath.Join(root, name)
+		if strings.HasPrefix(name, "."+managedPrefix) {
+			if confine == "" && strings.HasPrefix(name, "."+managedPrefix+"disable-") {
+				r.a.diagnose(r.id, "leftover-backup", entryPath, "retained backup from a previous hook bundle disable could not be removed; delete this directory manually")
+			}
+			continue
+		}
 		items = append(items, r.plugin(entryPath, confine)...)
-		if confine == "" && strings.HasPrefix(entry.Name(), managedPrefix) && !r.judgedSlots[entryPath] {
+		if confine == "" && strings.HasPrefix(name, managedPrefix) && !r.judgedSlots[entryPath] {
 			r.judgedSlots[entryPath] = true
-			r.a.auditAgyConflictSlot(r.id, entryPath, strings.TrimPrefix(entry.Name(), managedPrefix))
+			r.a.auditAgyConflictSlot(r.id, entryPath, strings.TrimPrefix(name, managedPrefix))
 		}
 	}
 	return items
+}
+
+func (r *agyReader) diagnoseLeftoverBackups(dirs ...string) {
+	seenDirs := map[string]bool{}
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		clean := canonical(dir)
+		if seenDirs[clean] {
+			continue
+		}
+		seenDirs[clean] = true
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "."+managedPrefix+"disable-") {
+				r.a.diagnose(r.id, "leftover-backup", filepath.Join(dir, entry.Name()), "retained backup from a previous hook bundle disable could not be removed; delete this directory manually")
+			}
+		}
+	}
 }
 
 // plugin reads one plugin directory: its manifest and its root hooks.json.

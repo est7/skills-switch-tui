@@ -239,7 +239,7 @@ func (t *piExtensionTarget) rollback() error {
 	return errors.Join(problems...)
 }
 
-func (t *piExtensionTarget) cleanup() error { return nil }
+func (t *piExtensionTarget) cleanup(func(string) error) []string { return nil }
 
 func commitPiInstall(root string, slot *piSlot) error {
 	if _, err := os.Lstat(slot.resolvedPath); err == nil {

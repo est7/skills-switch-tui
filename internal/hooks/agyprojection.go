@@ -286,19 +286,32 @@ func (t *agyPluginTarget) rollback() error {
 	return errors.Join(problems...)
 }
 
-func (t *agyPluginTarget) cleanup() error {
-	var problems []error
+func (t *agyPluginTarget) cleanup(remove func(string) error) []string {
+	if remove == nil {
+		remove = removeTreeWritable
+	}
+	var warnings []string
+	var syncDirs []string
+	seenDir := map[string]bool{}
 	for _, slot := range t.committedSlots {
 		if slot.action == agySlotRemove && slot.backupPath != "" {
-			if err := removeTreeWritable(slot.backupPath); err != nil {
-				problems = append(problems, fmt.Errorf("clean up removed hook plugin backup %s: %w", slot.backupPath, err))
+			dir := filepath.Dir(slot.backupPath)
+			if err := remove(slot.backupPath); err != nil {
+				warnings = append(warnings, fmt.Sprintf("cleanup retained backup %s: %v", slot.backupPath, err))
 			} else {
 				slot.backupPath = ""
+				if !seenDir[dir] {
+					seenDir[dir] = true
+					syncDirs = append(syncDirs, dir)
+				}
 			}
 		}
 	}
+	for _, dir := range syncDirs {
+		syncDir(dir)
+	}
 	syncDir(t.resolvedRoot)
-	return errors.Join(problems...)
+	return warnings
 }
 
 func commitAgyInstall(root string, slot *agySlot, write writeFunc) error {
@@ -339,7 +352,22 @@ func commitAgyInstall(root string, slot *agySlot, write writeFunc) error {
 }
 
 func commitAgyRemove(root string, slot *agySlot) error {
-	backupPath, err := allocateUnusedSibling(root, ".skills-switch-disable-"+slot.bundleID+"-")
+	prefix := ".skills-switch-disable-" + slot.bundleID + "-"
+	// Prefer quarantining outside <pluginsDir> (in its parent directory, e.g.
+	// ~/.gemini/config/) so neither Antigravity nor plugin scanners ever see
+	// the disabled directory during commit or if cleanup retains it. Fall back
+	// to <pluginsDir> when the parent is read-only or on another filesystem.
+	parentDir := filepath.Dir(root)
+	if parentDir != "" && parentDir != root {
+		if backupPath, err := allocateUnusedSibling(parentDir, prefix); err == nil {
+			if renameErr := os.Rename(slot.resolvedPath, backupPath); renameErr == nil {
+				syncDir(parentDir)
+				slot.backupPath = backupPath
+				return nil
+			}
+		}
+	}
+	backupPath, err := allocateUnusedSibling(root, prefix)
 	if err != nil {
 		return fmt.Errorf("allocate backup slot for hook plugin %s: %w", slot.requestedPath, err)
 	}
@@ -380,9 +408,11 @@ func rollbackAgySlot(root string, slot *agySlot) error {
 		if slot.backupPath == "" {
 			return fmt.Errorf("rollback hook plugin %s: backup directory is missing", slot.requestedPath)
 		}
+		backupParent := filepath.Dir(slot.backupPath)
 		if err := os.Rename(slot.backupPath, slot.resolvedPath); err != nil {
 			return fmt.Errorf("rollback hook plugin %s: restore backup: %w", slot.requestedPath, err)
 		}
+		syncDir(backupParent)
 		slot.backupPath = ""
 		return nil
 	}

@@ -337,3 +337,37 @@ func TestSaveAndUpdatePolicyRejectSymlinkedPolicyOrBundlesDir(t *testing.T) {
 		}
 	})
 }
+
+// S3-1 Round 2 regression: if a symlinked resourcesRoot alias is retargeted
+// from catalog A to catalog B between locking/reading and writing, UpdatePolicy
+// must refuse the stale operation and leave both catalogs byte-identical.
+func TestUpdatePolicyRefusesConcurrentResourcesAliasRetarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	root := tempResources(t)
+	catalogA := filepath.Join(root, "catalog-a")
+	catalogB := filepath.Join(root, "catalog-b")
+	writeFile(t, PolicyPath(catalogA), "unattended: skip\n")
+	writeFile(t, PolicyPath(catalogB), "timeout: 8s\n")
+
+	alias := filepath.Join(root, "resources-alias")
+	if err := os.Symlink(catalogA, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	_, changed, err := UpdatePolicy(alias, func(p *Policy) error {
+		swapSymlink(t, alias, catalogB)
+		p.Enabled = boolPtr(false)
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "changed during operation") {
+		t.Fatalf("UpdatePolicy after alias retarget = (changed=%t, err=%v), want concurrent retarget error", changed, err)
+	}
+	if got := string(readBytes(t, PolicyPath(catalogA))); got != "unattended: skip\n" {
+		t.Fatalf("catalog-a policy changed:\n%s", got)
+	}
+	if got := string(readBytes(t, PolicyPath(catalogB))); got != "timeout: 8s\n" {
+		t.Fatalf("catalog-b policy was overwritten:\n%s", got)
+	}
+}

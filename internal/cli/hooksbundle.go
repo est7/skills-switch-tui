@@ -156,6 +156,7 @@ type hooksBundleEnableOutput struct {
 	Changed    bool                    `json:"changed"`
 	Clients    []string                `json:"clients"`
 	Operations []hooks.OperationResult `json:"operations"`
+	Warnings   []string                `json:"warnings,omitempty"`
 }
 
 type hooksBundleDisableOutput struct {
@@ -165,6 +166,7 @@ type hooksBundleDisableOutput struct {
 	Clients    []string                `json:"clients"`
 	Operations []hooks.OperationResult `json:"operations"`
 	Shifts     []hooks.IndexShift      `json:"shifts"`
+	Warnings   []string                `json:"warnings,omitempty"`
 }
 
 func newHooksBundleToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
@@ -240,6 +242,7 @@ func newHooksBundleToggleCommand(options *rootOptions, enabled bool) *cobra.Comm
 						Changed:    result.Changed,
 						Clients:    clientNames,
 						Operations: result.Operations,
+						Warnings:   result.Warnings,
 					})
 				}
 				shifts := result.Shifts
@@ -253,6 +256,7 @@ func newHooksBundleToggleCommand(options *rootOptions, enabled bool) *cobra.Comm
 					Clients:    clientNames,
 					Operations: result.Operations,
 					Shifts:     shifts,
+					Warnings:   result.Warnings,
 				})
 			}
 			var key i18n.Key
@@ -267,6 +271,9 @@ func newHooksBundleToggleCommand(options *rootOptions, enabled bool) *cobra.Comm
 				key = i18n.HooksBundleAlreadyDisabled
 			}
 			fmt.Fprintln(command.OutOrStdout(), rt.translator.Text(key, bundle.ID, strings.Join(clientNames, ",")))
+			for _, warning := range result.Warnings {
+				fmt.Fprintln(command.ErrOrStderr(), rt.translator.Text(i18n.HooksBundleWarning, humanText(warning)))
+			}
 			return nil
 		},
 	}

@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	goruntime "runtime"
 	"strings"
 	"testing"
 
+	"github.com/est7/skills-switch-tui/internal/client"
 	"github.com/est7/skills-switch-tui/internal/hooks"
 )
 
@@ -492,4 +494,89 @@ func TestHooksBundleDisableDisclosesExactCommittedPlan(t *testing.T) {
 			t.Fatalf("disable wrote codex hooks.json despite failing notice output")
 		}
 	})
+}
+
+// S3-3 Round 2 regression: when all targets have already committed during
+// `hooks bundle disable` and only post-commit backup removal fails (e.g. an
+// immutable file inside the moved agy plugin backup), the command must NOT
+// discard the committed result as a rolled-back failure; it returns changed:true
+// with a warning naming the exact retained quarantine path, and hooks audit
+// must not load the quarantine directory as an active plugin.
+func TestHooksBundleDisableReportsCleanupWarningWhenBackupCannotBeRemoved(t *testing.T) {
+	if goruntime.GOOS != "darwin" {
+		t.Skip("uses macOS user-immutable flag (chflags uchg) without root")
+	}
+	f := newHooksCLIFixture(t)
+	if _, _, err := runSplit(t, append(f.base, "hooks", "bundle", "enable", "guard", "--client", "agy", "--client", "codex")...); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	agyDir := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-guard")
+	hooksPath := filepath.Join(agyDir, "hooks.json")
+	if out, err := exec.Command("chflags", "uchg", hooksPath).CombinedOutput(); err != nil {
+		t.Skipf("chflags uchg unavailable in this environment: %v (%s)", err, out)
+	}
+	t.Cleanup(func() {
+		// Clear uchg anywhere under HOME/.gemini so t.TempDir cleanup succeeds.
+		_ = exec.Command("chflags", "-R", "nouchg", filepath.Join(f.home, ".gemini")).Run()
+	})
+
+	stdout, stderr, err := runSplit(t, append(f.base, "hooks", "bundle", "disable", "guard", "--client", "agy", "--client", "codex", "--json")...)
+	if err != nil || stderr != "" {
+		t.Fatalf("hooks bundle disable --json with immutable backup file: err=%v stderr=%q stdout=%q", err, stderr, stdout)
+	}
+	var got struct {
+		Action   string   `json:"action"`
+		Changed  bool     `json:"changed"`
+		Warnings []string `json:"warnings"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatalf("invalid JSON %q: %v", stdout, err)
+	}
+	if got.Action != "disable" || !got.Changed || len(got.Warnings) == 0 {
+		t.Fatalf("disable output = %+v, want changed=true with cleanup warning", got)
+	}
+	if !strings.Contains(got.Warnings[0], ".skills-switch-disable-guard-") {
+		t.Fatalf("warning %q does not name retained quarantine backup path", got.Warnings[0])
+	}
+	if _, statErr := os.Lstat(agyDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("active agy plugin dir still present: %v", statErr)
+	}
+
+	// hooks audit must not treat the retained quarantine directory as an active plugin
+	// and must report leftover-backup with the exact path for recovery.
+	auditOut, auditErrOut, auditErr := runSplit(t, append(f.base, "hooks", "audit", "--client", "agy", "--json")...)
+	if auditErr != nil || auditErrOut != "" {
+		t.Fatalf("hooks audit --client agy --json: err=%v stderr=%q", auditErr, auditErrOut)
+	}
+	report := decodeJSON[hooks.Report](t, []byte(auditOut))
+	if len(report.Items) != 0 {
+		t.Fatalf("hooks audit loaded quarantined backup as active plugin items: %+v", report.Items)
+	}
+	var sawLeftover bool
+	for _, d := range report.Diagnostics {
+		if d.Client == client.Agy && d.Code == "leftover-backup" && strings.Contains(d.Path, ".skills-switch-disable-guard-") {
+			sawLeftover = true
+		}
+	}
+	if !sawLeftover {
+		t.Fatalf("hooks audit diagnostics = %+v, want leftover-backup naming quarantine path", report.Diagnostics)
+	}
+
+	// Human mode also exits 0, confirms disable on stdout, and prints the warning to stderr.
+	if _, _, err := runSplit(t, append(f.base, "hooks", "bundle", "enable", "guard", "--client", "agy")...); err != nil {
+		t.Fatalf("re-enable: %v", err)
+	}
+	if out, err := exec.Command("chflags", "uchg", hooksPath).CombinedOutput(); err != nil {
+		t.Fatalf("chflags uchg (second run): %v (%s)", err, out)
+	}
+	humanOut, humanErrOut, humanErr := runSplit(t, append(f.base, "hooks", "bundle", "disable", "guard", "--client", "agy")...)
+	if humanErr != nil {
+		t.Fatalf("human hooks bundle disable with immutable backup: err=%v stderr=%q stdout=%q", humanErr, humanErrOut, humanOut)
+	}
+	if !strings.Contains(humanOut, "Disabled guard for agy") {
+		t.Fatalf("human stdout = %q, want disabled confirmation", humanOut)
+	}
+	if !strings.Contains(humanErrOut, "Warning:") || !strings.Contains(humanErrOut, ".skills-switch-disable-guard-") {
+		t.Fatalf("human stderr = %q, want cleanup warning with quarantine path", humanErrOut)
+	}
 }

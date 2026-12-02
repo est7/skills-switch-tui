@@ -135,14 +135,18 @@ func (t *Timeout) UnmarshalYAML(node *yaml.Node) error {
 // A missing file is the default policy; a symlink or non-regular file at the
 // policy path (or a symlinked hooks/.bundles ancestor) is rejected.
 func LoadPolicy(resourcesRoot string) (Policy, error) {
-	_, policyPath, exists, err := resolveConfinedPolicyPath(resourcesRoot)
+	slot, err := resolveConfinedPolicySlot(resourcesRoot)
 	if err != nil {
 		return Policy{}, err
 	}
-	if !exists {
+	return loadPolicyFromSlot(slot)
+}
+
+func loadPolicyFromSlot(slot confinedPolicySlot) (Policy, error) {
+	if !slot.exists {
 		return Policy{}, nil
 	}
-	data, err := os.ReadFile(policyPath)
+	data, err := os.ReadFile(slot.policyPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return Policy{}, nil
 	}
@@ -369,19 +373,30 @@ const (
 	policyLockName    = ".policy.lock"
 )
 
-// resolveConfinedPolicyPath canonicalizes resourcesRoot, verifies that hooks
+// confinedPolicySlot pins one canonical resources root and its confined
+// hooks/.bundles/policy.yaml and lock paths so a symlinked resourcesRoot alias
+// cannot retarget a locked read-modify-write into another catalog.
+type confinedPolicySlot struct {
+	canonicalRoot string
+	bundlesDir    string
+	policyPath    string
+	lockPath      string
+	exists        bool
+}
+
+// resolveConfinedPolicySlot canonicalizes resourcesRoot, verifies that hooks
 // and .bundles under it are real directories (never symlinks escaping the
 // catalog), and pins <canonicalBundlesDir>/policy.yaml as a non-symlink
 // regular file slot.
-func resolveConfinedPolicyPath(resourcesRoot string) (string, string, bool, error) {
+func resolveConfinedPolicySlot(resourcesRoot string) (confinedPolicySlot, error) {
 	canonicalRoot, err := resolveCanonicalPath(resourcesRoot)
 	if err != nil {
-		return "", "", false, fmt.Errorf("resolve resources root %s: %w", resourcesRoot, err)
+		return confinedPolicySlot{}, fmt.Errorf("resolve resources root %s: %w", resourcesRoot, err)
 	}
 	if info, statErr := os.Stat(canonicalRoot); statErr == nil && !info.IsDir() {
-		return "", "", false, fmt.Errorf("resources root %s exists and is not a directory", canonicalRoot)
+		return confinedPolicySlot{}, fmt.Errorf("resources root %s exists and is not a directory", canonicalRoot)
 	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return "", "", false, fmt.Errorf("inspect resources root %s: %w", canonicalRoot, statErr)
+		return confinedPolicySlot{}, fmt.Errorf("inspect resources root %s: %w", canonicalRoot, statErr)
 	}
 	current := canonicalRoot
 	ancestorsExist := true
@@ -396,86 +411,109 @@ func resolveConfinedPolicyPath(resourcesRoot string) (string, string, bool, erro
 			continue
 		}
 		if lstatErr != nil {
-			return "", "", false, fmt.Errorf("inspect %s: %w", current, lstatErr)
+			return confinedPolicySlot{}, fmt.Errorf("inspect %s: %w", current, lstatErr)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", "", false, fmt.Errorf("hook bundles path %s must be a real directory, not a symlink", current)
+			return confinedPolicySlot{}, fmt.Errorf("hook bundles path %s must be a real directory, not a symlink", current)
 		}
 		if !info.IsDir() {
-			return "", "", false, fmt.Errorf("hook bundles path %s exists and is not a directory", current)
+			return confinedPolicySlot{}, fmt.Errorf("hook bundles path %s exists and is not a directory", current)
 		}
 	}
-	policyPath := filepath.Join(current, PolicyFile)
-	if !ancestorsExist {
-		return current, policyPath, false, nil
+	slot := confinedPolicySlot{
+		canonicalRoot: canonicalRoot,
+		bundlesDir:    current,
+		policyPath:    filepath.Join(current, PolicyFile),
+		lockPath:      filepath.Join(current, policyLockName),
 	}
-	info, lstatErr := os.Lstat(policyPath)
+	if !ancestorsExist {
+		return slot, nil
+	}
+	info, lstatErr := os.Lstat(slot.policyPath)
 	if errors.Is(lstatErr, os.ErrNotExist) {
-		return current, policyPath, false, nil
+		return slot, nil
 	}
 	if lstatErr != nil {
-		return "", "", false, fmt.Errorf("inspect policy file %s: %w", policyPath, lstatErr)
+		return confinedPolicySlot{}, fmt.Errorf("inspect policy file %s: %w", slot.policyPath, lstatErr)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return "", "", false, fmt.Errorf("policy file %s must be a regular file, not a symlink", policyPath)
+		return confinedPolicySlot{}, fmt.Errorf("policy file %s must be a regular file, not a symlink", slot.policyPath)
 	}
 	if !info.Mode().IsRegular() {
-		return "", "", false, fmt.Errorf("policy file %s must be a regular file", policyPath)
+		return confinedPolicySlot{}, fmt.Errorf("policy file %s must be a regular file", slot.policyPath)
 	}
-	return current, policyPath, true, nil
+	slot.exists = true
+	return slot, nil
+}
+
+func verifyConfinedPolicySlot(resourcesRoot string, pinned confinedPolicySlot) (confinedPolicySlot, error) {
+	current, err := resolveConfinedPolicySlot(resourcesRoot)
+	if err != nil {
+		return confinedPolicySlot{}, err
+	}
+	if current.canonicalRoot != pinned.canonicalRoot || current.policyPath != pinned.policyPath {
+		return confinedPolicySlot{}, fmt.Errorf("resources root %s changed during operation: it now leads to %s, not %s", resourcesRoot, current.canonicalRoot, pinned.canonicalRoot)
+	}
+	return current, nil
 }
 
 // SavePolicy validates policy against bundles at plan time and atomically
 // writes ONLY the confined <resourcesRoot>/hooks/.bundles/policy.yaml under
-// an exclusive file lock. It refuses symlinks and never touches client configs.
+// an exclusive file lock. It refuses symlinks, aborts if resourcesRoot
+// retargets concurrently, and never touches client configs.
 func SavePolicy(resourcesRoot string, policy Policy, bundles []Bundle) (bool, error) {
 	normalized := normalizePolicy(policy)
 	if err := ValidatePolicy(normalized, bundles); err != nil {
 		return false, err
 	}
-	bundlesDir, _, _, err := resolveConfinedPolicyPath(resourcesRoot)
+	pinned, err := resolveConfinedPolicySlot(resourcesRoot)
 	if err != nil {
 		return false, err
 	}
-	lockPath := filepath.Join(bundlesDir, policyLockName)
 	var changed bool
-	err = filelock.WithExclusive(lockPath, func() error {
+	err = filelock.WithExclusive(pinned.lockPath, func() error {
 		var writeErr error
-		changed, writeErr = writePolicyLocked(resourcesRoot, normalized)
+		changed, writeErr = writePolicyLocked(resourcesRoot, pinned, normalized)
 		return writeErr
 	})
 	return changed, err
 }
 
-// UpdatePolicy atomically reads the confined policy.yaml under an exclusive
-// file lock, applies mutate, validates the resulting policy against all
-// bundles under resourcesRoot, and writes policy.yaml only when its canonical
-// YAML bytes change. It refuses symlinks and never touches client configs.
+// UpdatePolicy pins one canonical resources root and policy slot, locks it
+// exclusively, reads policy and bundles from that exact pinned root, applies
+// mutate, validates the result, and writes policy.yaml only when its canonical
+// YAML bytes change and resourcesRoot still resolves to the pinned catalog.
 func UpdatePolicy(resourcesRoot string, mutate func(*Policy) error) (Policy, bool, error) {
-	bundlesDir, _, _, err := resolveConfinedPolicyPath(resourcesRoot)
+	pinned, err := resolveConfinedPolicySlot(resourcesRoot)
 	if err != nil {
 		return Policy{}, false, err
 	}
-	lockPath := filepath.Join(bundlesDir, policyLockName)
 	var updated Policy
 	var changed bool
-	err = filelock.WithExclusive(lockPath, func() error {
-		policy, err := LoadPolicy(resourcesRoot)
+	err = filelock.WithExclusive(pinned.lockPath, func() error {
+		current, err := verifyConfinedPolicySlot(resourcesRoot, pinned)
 		if err != nil {
-			return fmt.Errorf("%s: %w", PolicyPath(resourcesRoot), err)
+			return err
+		}
+		policy, err := loadPolicyFromSlot(current)
+		if err != nil {
+			return fmt.Errorf("%s: %w", current.policyPath, err)
 		}
 		if err := mutate(&policy); err != nil {
 			return err
 		}
+		if _, err := verifyConfinedPolicySlot(resourcesRoot, pinned); err != nil {
+			return err
+		}
 		normalized := normalizePolicy(policy)
-		bundles, err := LoadBundles(resourcesRoot)
+		bundles, err := LoadBundles(pinned.canonicalRoot)
 		if err != nil {
 			return err
 		}
 		if err := ValidatePolicy(normalized, bundles); err != nil {
 			return err
 		}
-		changed, err = writePolicyLocked(resourcesRoot, normalized)
+		changed, err = writePolicyLocked(resourcesRoot, pinned, normalized)
 		if err != nil {
 			return err
 		}
@@ -485,56 +523,53 @@ func UpdatePolicy(resourcesRoot string, mutate func(*Policy) error) (Policy, boo
 	return updated, changed, err
 }
 
-func writePolicyLocked(resourcesRoot string, normalized Policy) (bool, error) {
-	bundlesDir, policyPath, exists, err := resolveConfinedPolicyPath(resourcesRoot)
+func writePolicyLocked(resourcesRoot string, pinned confinedPolicySlot, normalized Policy) (bool, error) {
+	current, err := verifyConfinedPolicySlot(resourcesRoot, pinned)
 	if err != nil {
 		return false, err
 	}
 	var existing []byte
 	var mode os.FileMode
-	if exists {
-		info, lstatErr := os.Lstat(policyPath)
+	if current.exists {
+		info, lstatErr := os.Lstat(pinned.policyPath)
 		if lstatErr != nil {
-			return false, fmt.Errorf("inspect policy file %s: %w", policyPath, lstatErr)
+			return false, fmt.Errorf("inspect policy file %s: %w", pinned.policyPath, lstatErr)
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return false, fmt.Errorf("policy file %s must be a regular file, not a symlink", policyPath)
+			return false, fmt.Errorf("policy file %s must be a regular file, not a symlink", pinned.policyPath)
 		}
 		mode = info.Mode().Perm()
-		existing, err = os.ReadFile(policyPath)
+		existing, err = os.ReadFile(pinned.policyPath)
 		if err != nil {
-			return false, fmt.Errorf("read policy file %s: %w", policyPath, err)
+			return false, fmt.Errorf("read policy file %s: %w", pinned.policyPath, err)
 		}
 	}
-	if !exists && isEmptyPolicy(normalized) {
+	if !current.exists && isEmptyPolicy(normalized) {
 		return false, nil
 	}
 	encoded, err := encodePolicy(normalized)
 	if err != nil {
-		return false, fmt.Errorf("encode policy file %s: %w", policyPath, err)
+		return false, fmt.Errorf("encode policy file %s: %w", pinned.policyPath, err)
 	}
-	if exists && bytes.Equal(existing, encoded) {
+	if current.exists && bytes.Equal(existing, encoded) {
 		return false, nil
 	}
-	if !exists || mode == 0 {
+	if !current.exists || mode == 0 {
 		mode = newPolicyFileMode
 	}
-	created, err := atomicfile.EnsureParentDirectory(bundlesDir)
+	created, err := atomicfile.EnsureParentDirectory(pinned.bundlesDir)
 	if err != nil {
-		return false, fmt.Errorf("prepare policy directory for %s: %w", policyPath, err)
+		return false, fmt.Errorf("prepare policy directory for %s: %w", pinned.policyPath, err)
 	}
-	// Re-verify confinement right before writing so a concurrent symlink swap
-	// cannot redirect the write outside the catalog.
-	if _, verifiedPath, _, verifyErr := resolveConfinedPolicyPath(resourcesRoot); verifyErr != nil {
+	// Re-verify confinement and alias pinning right before writing so a
+	// concurrent symlink swap cannot redirect the write to another catalog.
+	if _, verifyErr := verifyConfinedPolicySlot(resourcesRoot, pinned); verifyErr != nil {
 		atomicfile.RemoveDirectories(created)
 		return false, verifyErr
-	} else if verifiedPath != policyPath {
-		atomicfile.RemoveDirectories(created)
-		return false, fmt.Errorf("policy path changed during operation: %s != %s", verifiedPath, policyPath)
 	}
-	if err := atomicfile.Write(policyPath, encoded, mode); err != nil {
+	if err := atomicfile.Write(pinned.policyPath, encoded, mode); err != nil {
 		atomicfile.RemoveDirectories(created)
-		return false, fmt.Errorf("write policy file %s: %w", policyPath, err)
+		return false, fmt.Errorf("write policy file %s: %w", pinned.policyPath, err)
 	}
 	return true, nil
 }

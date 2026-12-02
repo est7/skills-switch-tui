@@ -935,13 +935,15 @@ func TestProjectionAgyDisableAtomicBackupAndReadOnlyRollback(t *testing.T) {
 		if _, err := os.Lstat(agyDir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("0555 agy plugin dir still exists after disable: %v", err)
 		}
-		entries, err := os.ReadDir(f.agyRoot)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".skills-switch-") {
-				t.Fatalf("leftover backup/staging entry in agy plugins dir: %s", entry.Name())
+		for _, dir := range []string{f.agyRoot, filepath.Dir(f.agyRoot)} {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ".skills-switch-") {
+					t.Fatalf("leftover backup/staging entry in %s: %s", dir, entry.Name())
+				}
 			}
 		}
 	})
@@ -996,14 +998,100 @@ func TestProjectionAgyDisableAtomicBackupAndReadOnlyRollback(t *testing.T) {
 		if dirInfoAfter.Mode().Perm() != 0o555 {
 			t.Fatalf("agy dir mode after rollback = %v, want 0555", dirInfoAfter.Mode().Perm())
 		}
-		entries, err := os.ReadDir(f.agyRoot)
+		for _, dir := range []string{f.agyRoot, filepath.Dir(f.agyRoot)} {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ".skills-switch-") {
+					t.Fatalf("leftover backup dir in %s after rollback: %s", dir, entry.Name())
+				}
+			}
+		}
+	})
+}
+
+// S3-3 Round 2 regression: post-commit backup removal failures must NOT turn a
+// committed disable transaction into a rolled-back error. Apply preserves the
+// committed result with Warnings naming the exact retained quarantine path,
+// and hooks.Audit never loads quarantined backups as active plugins while
+// surfacing a leftover-backup diagnostic for recovery.
+func TestProjectionAgyPostCommitCleanupWarningAndAuditQuarantine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+
+	t.Run("post-commit cleanup failure preserves committed 4-client disable and emits warning", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		allClients := []client.ID{client.Claude, client.Codex, client.Agy, client.Pi}
+		f.mustApply("guard", true, allClients...)
+
+		var retainedPath string
+		manager := f.manager()
+		manager.removeBackup = func(path string) error {
+			retainedPath = path
+			return os.ErrPermission
+		}
+		result, err := f.apply(manager, "guard", false, allClients...)
+		if err != nil {
+			t.Fatalf("Apply(disable) with cleanup failure returned error: %v", err)
+		}
+		if !result.Changed {
+			t.Fatalf("Apply(disable) changed = false, want true")
+		}
+		if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], retainedPath) {
+			t.Fatalf("Apply(disable) warnings = %v, want 1 warning containing %q", result.Warnings, retainedPath)
+		}
+		if filepath.Dir(retainedPath) != canonical(filepath.Dir(f.agyRoot)) {
+			t.Fatalf("quarantine backup path = %q, want sibling in parent config dir %q", retainedPath, canonical(filepath.Dir(f.agyRoot)))
+		}
+		for _, id := range allClients {
+			if state, stateErr := f.manager().State("guard", id); stateErr != nil || state != BundleDisabled {
+				t.Fatalf("State(%s) after committed disable = %q, %v, want disabled", id, state, stateErr)
+			}
+		}
+
+		report, err := Audit(Options{
+			UserHome:      f.home,
+			ResourcesRoot: f.resources,
+			Clients:       client.DefaultRegistry(),
+			Only:          []client.ID{client.Agy},
+			RunnerProgram: testProgram,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".skills-switch-") {
-				t.Fatalf("leftover backup dir after rollback: %s", entry.Name())
-			}
+		if len(report.Items) != 1 || report.Items[0].Source.Plugin != "me-guard" {
+			t.Fatalf("Audit items = %+v, want only pre-existing native plugin me-guard (no items from quarantined backup)", report.Items)
+		}
+		if !hasDriftDiagnostic(report, client.Agy, "leftover-backup", filepath.Join(filepath.Dir(f.agyRoot), filepath.Base(retainedPath)), "retained backup") {
+			t.Fatalf("Audit diagnostics = %+v, want leftover-backup diagnostic for %s", report.Diagnostics, retainedPath)
+		}
+	})
+
+	t.Run("fallback leftover backup inside plugins dir is skipped as plugin and diagnosed", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		f.mustApply("guard", true, client.Agy)
+		fallbackDir := filepath.Join(f.agyRoot, ".skills-switch-disable-guard-deadbeef")
+		if err := os.Rename(f.agyPluginDir("guard"), fallbackDir); err != nil {
+			t.Fatal(err)
+		}
+		report, err := Audit(Options{
+			UserHome:      f.home,
+			ResourcesRoot: f.resources,
+			Clients:       client.DefaultRegistry(),
+			Only:          []client.ID{client.Agy},
+			RunnerProgram: testProgram,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Items) != 1 || report.Items[0].Source.Plugin != "me-guard" {
+			t.Fatalf("Audit items = %+v, want only pre-existing native plugin me-guard (no items from fallback backup)", report.Items)
+		}
+		if !hasDriftDiagnostic(report, client.Agy, "leftover-backup", fallbackDir, "retained backup") {
+			t.Fatalf("Audit diagnostics = %+v, want leftover-backup diagnostic for %s", report.Diagnostics, fallbackDir)
 		}
 	})
 }
