@@ -50,7 +50,7 @@ type plannedGroup struct {
 }
 
 func openJSONHooksTarget(path string, adapter client.UserHooksAdapter) (projectionTarget, error) {
-	resolved, err := atomicfile.Resolve(path)
+	resolved, err := resolveTargetPath(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve hook config %s: %w", path, err)
 	}
@@ -326,9 +326,114 @@ func (t *jsonHooksTarget) verify() error {
 	return nil
 }
 
+const maxTargetSymlinkHops = 64
+
+// resolveTargetPath resolves path to the canonical file a write must
+// replace, following symlinks in both parent directories and the final
+// component. When the target or trailing parent directories do not exist
+// yet, it canonicalizes the deepest existing ancestor (following any
+// dangling symlink at that boundary too) and carries the missing tail, so
+// retargeting a symlinked parent directory changes the resolved path.
+func resolveTargetPath(path string) (string, error) {
+	resolved, err := resolveCanonicalPath(path)
+	if err != nil {
+		return "", err
+	}
+	return atomicfile.Resolve(resolved)
+}
+
+func resolveCanonicalPath(path string) (string, error) {
+	current, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	seen := make(map[string]bool)
+	for range maxTargetSymlinkHops {
+		current = filepath.Clean(current)
+		if seen[current] {
+			return "", fmt.Errorf("symlink loop at %s", current)
+		}
+		seen[current] = true
+		resolved, next, err := evalDeepestExisting(current)
+		if err != nil {
+			return "", err
+		}
+		if next == "" {
+			return resolved, nil
+		}
+		current = next
+	}
+	return "", fmt.Errorf("symlink chain exceeds %d links: %s", maxTargetSymlinkHops, path)
+}
+
+// evalDeepestExisting evaluates symlinks on the deepest existing prefix of
+// clean and reattaches any missing tail. If the deepest existing prefix is
+// a dangling symlink, it returns the expanded path as next for another hop.
+func evalDeepestExisting(clean string) (string, string, error) {
+	var tail []string
+	for current := clean; ; {
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			if len(tail) > 0 {
+				info, statErr := os.Stat(resolved)
+				if statErr != nil {
+					return "", "", statErr
+				}
+				if !info.IsDir() {
+					return "", "", fmt.Errorf("%s exists and is not a directory", resolved)
+				}
+			}
+			return joinTail(resolved, tail), "", nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", "", err
+		}
+		info, lstatErr := os.Lstat(current)
+		if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			next, readErr := expandDanglingLink(current, tail)
+			if readErr != nil {
+				return "", "", readErr
+			}
+			return "", next, nil
+		}
+		if lstatErr != nil && !errors.Is(lstatErr, os.ErrNotExist) {
+			return "", "", lstatErr
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return clean, "", nil
+		}
+		tail = append(tail, filepath.Base(current))
+		current = parent
+	}
+}
+
+func expandDanglingLink(linkPath string, tail []string) (string, error) {
+	target, err := os.Readlink(linkPath)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(target) {
+		parent, err := filepath.EvalSymlinks(filepath.Dir(linkPath))
+		if err != nil {
+			return "", err
+		}
+		target = filepath.Join(parent, target)
+	}
+	return joinTail(target, tail), nil
+}
+
+func joinTail(base string, reversedTail []string) string {
+	result := base
+	for index := len(reversedTail) - 1; index >= 0; index-- {
+		result = filepath.Join(result, reversedTail[index])
+	}
+	return result
+}
+
 // expect checks the file the requested path leads to against a state.
 func (t *jsonHooksTarget) expect(exists bool, data []byte, mode os.FileMode) error {
-	resolved, err := atomicfile.Resolve(t.requestedPath)
+	resolved, err := resolveTargetPath(t.requestedPath)
 	if err != nil {
 		return err
 	}
