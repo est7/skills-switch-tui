@@ -101,6 +101,7 @@ func readPi(a *audit, definition client.Definition) {
 	extensionsDir, _, _ := a.options.Clients.UserHooks(a.options.UserHome, definition.ID)
 	r := &piReader{a: a, id: definition.ID, agentDir: filepath.Dir(extensionsDir), recorded: map[string]bool{}}
 	r.user = r.readLayer(ScopeUser, r.agentDir, extensionsDir)
+	r.a.auditPiManagedSlots(r.id, r.user.extDir)
 	if a.options.ProjectRoot == "" {
 		a.add(r.items(r.resolve(false))...)
 		return
@@ -438,6 +439,7 @@ func (r *piReader) autoDiscovered(layer *piLayer) []piResource {
 		item := Item{Client: r.id, Scope: layer.scope, Owner: OwnerExternal, State: StateEnabled, Event: EventUnknown, Type: TypeModule, Source: ItemSource{Kind: "extensions", Path: path}}
 		if layer.scope == ScopeUser && managedExtensionLink(path, r.a.options.ResourcesRoot) {
 			item.Owner = OwnerManaged
+			item.Policy = naPolicyFields()
 		}
 		resources = append(resources, piResource{path: path, scope: layer.scope, rank: piRank(layer.scope, false), item: item, enabled: verdict.enabled, cause: r.cause("extensions", verdict, layer)})
 	}

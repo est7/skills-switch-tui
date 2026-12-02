@@ -2,6 +2,8 @@ package hooks
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -124,16 +126,15 @@ func (a *audit) judgeBundle(definition client.Definition, path string, bundle Bu
 			if binding.Event != row.event {
 				continue
 			}
-			pair := binding.Pair()
-			effective := policy.Resolve(bundle.ID, binding.Handler, pair)
-			if err := effective.Check(pair); err != nil {
+			resolved := policy.ResolveForBinding(bundle.ID, handler, binding)
+			if resolved.Invalid != nil {
 				// The runner replaces a policy that does not fit the
 				// pair with the handler's fallback (Evaluate).
-				a.diagnose(definition.ID, "invalid-policy", PolicyPath(a.options.ResourcesRoot), fmt.Sprintf("%s/%s on %s %s: %v; the runner applies fallback %s", bundle.ID, handler.ID, binding.Adapter, binding.Event, err, handler.Fallback))
-				item.Policy = fallbackPolicyFields(handler, pair)
+				a.diagnose(definition.ID, "invalid-policy", PolicyPath(a.options.ResourcesRoot), fmt.Sprintf("%s/%s on %s %s: %v; the runner applies fallback %s", bundle.ID, handler.ID, binding.Adapter, binding.Event, resolved.Invalid, handler.Fallback))
+				item.Policy = resolvedPolicyFields(resolved)
 				continue
 			}
-			item.Policy = policyFields(effective)
+			item.Policy = policyFields(resolved.Effective)
 		}
 	}
 }
@@ -154,12 +155,13 @@ func rowName(row runnerRow) string {
 	return fmt.Sprintf("%s/%s at %s[%d].hooks[%d]", row.invocation.Bundle, row.invocation.Handler, row.event, row.group, row.handler)
 }
 
-// fallbackPolicyFields is the policy fallbackVerdict puts in effect, as
-// the audit shows it, with the fallback named.
-func fallbackPolicyFields(handler Handler, pair Pair) map[string]string {
-	verdict := fallbackVerdict(Invocation{Handler: handler, Pair: pair}, "")
-	fields := policyFields(Effective{Enabled: verdict.Run, Unattended: UnattendedRun, Timeout: verdict.Timeout, FailMode: verdict.FailMode})
-	fields["fallback"] = string(handler.Fallback)
+// resolvedPolicyFields is the effective policy as the audit shows it, with the
+// fallback named when the declared policy did not fit the pair.
+func resolvedPolicyFields(resolved ResolvedBinding) map[string]string {
+	fields := policyFields(resolved.Effective)
+	if resolved.Invalid != nil {
+		fields["fallback"] = string(resolved.Fallback)
+	}
 	return fields
 }
 
@@ -183,4 +185,188 @@ func policyFields(effective Effective) map[string]string {
 		"timeout":    effective.Timeout.String(),
 		"failMode":   string(effective.FailMode),
 	}
+}
+
+// naPolicyFields is the audit policy map for Pi managed extension symlinks,
+// where Pi gets native enable only and policy fields do not apply globally
+// (spec §3.2, §3.4, C22).
+func naPolicyFields() map[string]string {
+	return map[string]string{
+		"enabled":    "n/a",
+		"unattended": "n/a",
+		"repos":      "n/a",
+		"timeout":    "n/a",
+		"failMode":   "n/a",
+	}
+}
+
+// markManagedAgyPlugin checks a managed Antigravity plugin directory against
+// its bundle projection for drift and populates each managed handler item's
+// effective policy (spec §3.4).
+func (a *audit) markManagedAgyPlugin(clientID client.ID, dir, pluginName string, items []Item) {
+	if a.options.ResourcesRoot == "" {
+		return
+	}
+	bundleID := strings.TrimPrefix(pluginName, managedPrefix)
+	catalog := a.managedCatalog(clientID)
+	load := catalog.bundle(bundleID, a.options.ResourcesRoot)
+	if load.err != nil {
+		a.diagnose(clientID, "drift", dir, fmt.Sprintf("managed plugin %s runs hook bundle %s, which cannot be loaded: %v", pluginName, bundleID, load.err))
+		return
+	}
+	state, conflicts, _, err := inspectAgyPluginDir(dir, dir, projectionRequest{
+		bundle:   load.bundle,
+		clientID: clientID,
+		program:  a.options.RunnerProgram,
+	})
+	if err != nil {
+		a.diagnose(clientID, "drift", dir, err.Error())
+	} else if state == BundleConflict {
+		for _, conflict := range conflicts {
+			a.diagnose(clientID, "drift", conflict.Path, conflict.Reason)
+		}
+	}
+	if catalog.policy == nil {
+		return
+	}
+	reportedInvalid := map[string]bool{}
+	for index := range items {
+		item := &items[index]
+		inv, ok := ParseRunnerCommand(item.Command, clientID)
+		if !ok || inv.Bundle != load.bundle.ID {
+			continue
+		}
+		handler, ok := load.bundle.Handler(inv.Handler)
+		if !ok {
+			continue
+		}
+		for _, binding := range load.bundle.HandlerBindings(inv.Handler, client.UserHooksAgyPluginDir) {
+			if binding.Event != item.Event {
+				continue
+			}
+			resolved := catalog.policy.ResolveForBinding(load.bundle.ID, handler, binding)
+			if resolved.Invalid != nil {
+				key := load.bundle.ID + "/" + handler.ID + ":" + binding.Event
+				if !reportedInvalid[key] {
+					reportedInvalid[key] = true
+					a.diagnose(clientID, "invalid-policy", PolicyPath(a.options.ResourcesRoot), fmt.Sprintf("%s/%s on %s %s: %v; the runner applies fallback %s", load.bundle.ID, handler.ID, binding.Adapter, binding.Event, resolved.Invalid, handler.Fallback))
+				}
+				item.Policy = resolvedPolicyFields(resolved)
+				continue
+			}
+			item.Policy = policyFields(resolved.Effective)
+		}
+	}
+}
+
+// knownBundle reports whether id is a valid bundle slug present under
+// <resourcesRoot>/hooks/.bundles/<id>.
+func knownBundle(resourcesRoot, id string) bool {
+	if resourcesRoot == "" || !idPattern.MatchString(id) {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(BundlesRoot(resourcesRoot), id))
+	return err == nil
+}
+
+// hasRunnerItems reports whether any item invokes the stable runner for clientID.
+func hasRunnerItems(items []Item, clientID client.ID) bool {
+	for _, item := range items {
+		if managedCommand(item.Command, clientID) {
+			return true
+		}
+	}
+	return false
+}
+
+// auditAgyConflictSlot checks a non-plugin or manifestless skills-switch-<id>
+// entry under ~/.gemini/config/plugins against a known bundle <id> and reports
+// drift diagnostics (for example, a regular file, broken symlink, or directory
+// missing plugin.json / .skills-switch-managed.json).
+func (a *audit) auditAgyConflictSlot(clientID client.ID, path, bundleID string) {
+	if a.options.ResourcesRoot == "" || !knownBundle(a.options.ResourcesRoot, bundleID) {
+		return
+	}
+	catalog := a.managedCatalog(clientID)
+	load := catalog.bundle(bundleID, a.options.ResourcesRoot)
+	if load.err != nil {
+		a.diagnose(clientID, "drift", path, fmt.Sprintf("managed plugin slot %s matches hook bundle %s, which cannot be loaded: %v", filepath.Base(path), bundleID, load.err))
+		return
+	}
+	state, conflicts, _, err := inspectAgyPluginDir(path, path, projectionRequest{
+		bundle:   load.bundle,
+		clientID: clientID,
+		program:  a.options.RunnerProgram,
+	})
+	if err != nil {
+		a.diagnose(clientID, "drift", path, err.Error())
+	} else if state == BundleConflict {
+		for _, conflict := range conflicts {
+			a.diagnose(clientID, "drift", conflict.Path, conflict.Reason)
+		}
+	}
+}
+
+// auditPiManagedSlots scans ~/.pi/agent/extensions for skills-switch-*.ts
+// candidate slots (including broken symlinks that Pi's loader skips, regular
+// files, and links retargeted outside .bundles/) and emits drift diagnostics
+// for every slot that conflicts with its bundle projection.
+func (a *audit) auditPiManagedSlots(clientID client.ID, userExtDir string) {
+	if a.options.ResourcesRoot == "" {
+		return
+	}
+	entries, err := os.ReadDir(userExtDir)
+	if err != nil {
+		return
+	}
+	bundlesRoot := canonical(BundlesRoot(a.options.ResourcesRoot))
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, managedPrefix) || filepath.Ext(name) != ".ts" {
+			continue
+		}
+		path := filepath.Join(userExtDir, name)
+		bundleID := strings.TrimSuffix(strings.TrimPrefix(name, managedPrefix), ".ts")
+		if !managedExtensionLink(path, a.options.ResourcesRoot) &&
+			!knownBundle(a.options.ResourcesRoot, bundleID) &&
+			!isBrokenLinkIntoBundles(path, bundlesRoot) {
+			continue
+		}
+		catalog := a.managedCatalog(clientID)
+		load := catalog.bundle(bundleID, a.options.ResourcesRoot)
+		if load.err != nil {
+			a.diagnose(clientID, "drift", path, fmt.Sprintf("managed extension %s runs hook bundle %s, which cannot be loaded: %v", name, bundleID, load.err))
+			continue
+		}
+		state, conflicts, _, err := inspectPiExtensionSlot(path, path, projectionRequest{
+			bundle:   load.bundle,
+			clientID: clientID,
+			program:  a.options.RunnerProgram,
+		})
+		if err != nil {
+			a.diagnose(clientID, "drift", path, err.Error())
+		} else if state == BundleConflict {
+			for _, conflict := range conflicts {
+				a.diagnose(clientID, "drift", conflict.Path, conflict.Reason)
+			}
+		}
+	}
+}
+
+func isBrokenLinkIntoBundles(path, bundlesRoot string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	if _, evalErr := filepath.EvalSymlinks(path); evalErr == nil {
+		return false
+	}
+	rawTarget, err := os.Readlink(path)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(rawTarget) {
+		rawTarget = filepath.Join(filepath.Dir(path), rawTarget)
+	}
+	return within(canonical(rawTarget), bundlesRoot)
 }

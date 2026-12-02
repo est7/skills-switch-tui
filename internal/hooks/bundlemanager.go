@@ -23,6 +23,9 @@ const (
 	// BundleConflict: rows run the bundle but are not exactly its
 	// projection; neither enable nor disable touches them.
 	BundleConflict BundleState = "conflict"
+	// BundleIncompatible: the bundle declares no fragment for the client's
+	// hook adapter, and nothing on disk projects it there.
+	BundleIncompatible BundleState = "incompatible"
 )
 
 // BundleOperation enables or disables one bundle on one client.
@@ -57,11 +60,14 @@ func (s IndexShift) String() string {
 }
 
 // ApplyResult is what Apply did: each operation, whether any target
-// changed, and the Codex group indices the writes shifted.
+// changed, the Codex group indices the writes shifted, and any non-fatal
+// post-commit cleanup warnings (such as an undeletable backup directory
+// retained after all native targets committed).
 type ApplyResult struct {
 	Changed    bool              `json:"changed"`
 	Operations []OperationResult `json:"operations"`
 	Shifts     []IndexShift      `json:"shifts"`
+	Warnings   []string          `json:"warnings,omitempty"`
 }
 
 // Conflict is one row, or one missing row, that keeps a bundle from being
@@ -123,17 +129,22 @@ type projectionTarget interface {
 	verify() error
 	commit(write writeFunc) error
 	rollback() error
+	// cleanup releases any retained backup state after every target in the
+	// transaction committed cleanly, returning warnings for any retained
+	// backup that could not be removed.
+	cleanup(remove func(string) error) []string
 	// shifts lists the Codex group indices the planned change moves.
 	shifts() []IndexShift
 }
 
 type writeFunc func(string, []byte, os.FileMode) error
 
-// targetOpeners opens each adapter's target at the registry path. An
-// adapter without an opener cannot be projected yet.
+// targetOpeners opens each adapter's target at the registry path.
 var targetOpeners = map[client.UserHooksAdapter]func(path string, adapter client.UserHooksAdapter) (projectionTarget, error){
-	client.UserHooksClaudeJSON: openJSONHooksTarget,
-	client.UserHooksCodexJSON:  openJSONHooksTarget,
+	client.UserHooksClaudeJSON:   openJSONHooksTarget,
+	client.UserHooksCodexJSON:    openJSONHooksTarget,
+	client.UserHooksAgyPluginDir: openAgyPluginTarget,
+	client.UserHooksPiExtension:  openPiExtensionTarget,
 }
 
 // BundleManager enables and disables hook bundles in clients' user-global
@@ -144,7 +155,9 @@ type BundleManager struct {
 	clients       client.Registry
 	program       string
 	beforeWrite   func(string)
+	beforeCommit  func(string) error
 	writeFile     writeFunc
+	removeBackup  func(string) error
 }
 
 // NewBundleManager returns a manager that writes program, the absolute
@@ -170,6 +183,41 @@ func (m BundleManager) State(bundleID string, clientID client.ID) (BundleState, 
 	return state, err
 }
 
+// InspectStates reports each bundle's projection state across clientIDs,
+// opening each client target once. When program is non-empty it must pass
+// CheckRunnerProgram and is used to detect runner binary path drift; when
+// program is empty, any valid runner program is accepted for read-only
+// inspection (as Audit does when skills-switch is not on PATH).
+func InspectStates(userHome, resourcesRoot string, clients client.Registry, program string, bundles []Bundle, clientIDs []client.ID) (map[string]map[client.ID]BundleState, error) {
+	if program != "" {
+		if err := CheckRunnerProgram(program); err != nil {
+			return nil, err
+		}
+	}
+	manager := BundleManager{userHome: userHome, resourcesRoot: resourcesRoot, clients: clients, program: program}
+	targets := make(map[client.ID]projectionTarget, len(clientIDs))
+	for _, clientID := range clientIDs {
+		target, err := manager.open(clientID)
+		if err != nil {
+			return nil, err
+		}
+		targets[clientID] = target
+	}
+	states := make(map[string]map[client.ID]BundleState, len(bundles))
+	for _, bundle := range bundles {
+		perClient := make(map[client.ID]BundleState, len(clientIDs))
+		for _, clientID := range clientIDs {
+			state, _, err := targets[clientID].inspect(projectionRequest{bundle: bundle, clientID: clientID, program: program})
+			if err != nil {
+				return nil, err
+			}
+			perClient[clientID] = state
+		}
+		states[bundle.ID] = perClient
+	}
+	return states, nil
+}
+
 // Apply plans every operation against every target before it writes
 // anything: an enabled bundle is enabled again as a no-op, a disabled one
 // disabled again likewise, and any conflict refuses the whole Apply with a
@@ -177,13 +225,33 @@ func (m BundleManager) State(bundleID string, clientID client.ID) (BundleState, 
 // and on any failure restores every target it already wrote, unless that
 // target changed again meanwhile.
 func (m BundleManager) Apply(operations []BundleOperation) (ApplyResult, error) {
+	return m.ApplyWithNotice(operations, nil)
+}
+
+// ApplyWithNotice plans operations once, verifies every changed target,
+// invokes beforeCommit with the exact planned result (including Codex index
+// shifts), and then commits that same plan. Returning an error from
+// beforeCommit aborts before any target is written, and commit re-verifies
+// every target so a concurrent edit during beforeCommit is refused rather
+// than silently committing unannounced shifts.
+func (m BundleManager) ApplyWithNotice(operations []BundleOperation, beforeCommit func(ApplyResult) error) (ApplyResult, error) {
 	plan, result, err := m.plan(operations)
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	if err := plan.commit(); err != nil {
+	if err := plan.verifyAll(); err != nil {
 		return ApplyResult{}, err
 	}
+	if beforeCommit != nil {
+		if err := beforeCommit(result); err != nil {
+			return ApplyResult{}, err
+		}
+	}
+	warnings, err := plan.commit()
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	result.Warnings = warnings
 	return result, nil
 }
 
@@ -299,6 +367,8 @@ func (p *applyPlan) stage(operation BundleOperation) (bool, []Conflict, error) {
 	switch {
 	case state == BundleConflict:
 		return false, conflicts, nil
+	case state == BundleIncompatible:
+		return false, nil, fmt.Errorf("hook bundle %s is incompatible with client %s (no %s fragment)", bundle.ID, operation.Client, target.adapter())
 	case operation.Enabled && state == BundleDisabled:
 		if err := p.checkPolicy(bundle, target.adapter()); err != nil {
 			return false, nil, err
@@ -377,14 +447,23 @@ func (p *applyPlan) render() error {
 	return nil
 }
 
-// commit rechecks every changed target, then writes them in order,
-// rechecking each again right before its write, and rolls back the
-// written ones on the first failure.
-func (p *applyPlan) commit() error {
+func (p *applyPlan) verifyAll() error {
 	for _, target := range p.changed {
 		if err := target.verify(); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// commit rechecks every changed target, then writes them in order,
+// rechecking each again right before its write, and rolls back the
+// written ones on the first failure. Once every target has committed, it
+// cleans up any retained backup state and returns non-fatal cleanup warnings
+// rather than turning a committed transaction into a failure.
+func (p *applyPlan) commit() ([]string, error) {
+	if err := p.verifyAll(); err != nil {
+		return nil, err
 	}
 	write := p.manager.writeFile
 	if write == nil {
@@ -396,15 +475,18 @@ func (p *applyPlan) commit() error {
 			p.manager.beforeWrite(target.key())
 		}
 		err := target.verify()
+		if err == nil && p.manager.beforeCommit != nil {
+			err = p.manager.beforeCommit(target.key())
+		}
 		if err == nil {
 			err = target.commit(write)
 		}
 		if err != nil {
-			return errors.Join(err, rollbackTargets(committed))
+			return nil, errors.Join(err, rollbackTargets(committed))
 		}
 		committed = append(committed, target)
 	}
-	return nil
+	return cleanupTargets(committed, p.manager.removeBackup), nil
 }
 
 // rollbackTargets restores written targets, the last written first.
@@ -414,4 +496,12 @@ func rollbackTargets(targets []projectionTarget) error {
 		problems = append(problems, targets[index].rollback())
 	}
 	return errors.Join(problems...)
+}
+
+func cleanupTargets(targets []projectionTarget, remove func(string) error) []string {
+	var warnings []string
+	for _, target := range targets {
+		warnings = append(warnings, target.cleanup(remove)...)
+	}
+	return warnings
 }

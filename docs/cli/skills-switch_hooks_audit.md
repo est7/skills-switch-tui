@@ -24,5 +24,5 @@ skills-switch hooks audit [flags]
 
 ### SEE ALSO
 
-* [skills-switch hooks](skills-switch_hooks.md)	 - Manage project hook files and audit client hooks
+* [skills-switch hooks](skills-switch_hooks.md)	 - Manage project hook files, hook bundles, policy, and audit
 

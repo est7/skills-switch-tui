@@ -126,6 +126,11 @@ func (b Bundle) Handler(id string) (Handler, bool) {
 	return Handler{}, false
 }
 
+// Supports reports whether b declares a native fragment for adapter.
+func (b Bundle) Supports(adapter client.UserHooksAdapter) bool {
+	return b.Fragments[adapter] != ""
+}
+
 // HandlerBindings returns the bindings of handler on adapter.
 func (b Bundle) HandlerBindings(handler string, adapter client.UserHooksAdapter) []Binding {
 	var bindings []Binding

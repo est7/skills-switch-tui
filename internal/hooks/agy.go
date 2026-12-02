@@ -79,6 +79,7 @@ type agyReader struct {
 	config      agyConfig
 	configKnown bool
 	seen        map[string]bool
+	judgedSlots map[string]bool
 }
 
 // readAgy audits Antigravity: the user hooks.json, every plugin under the
@@ -89,12 +90,13 @@ type agyReader struct {
 func readAgy(a *audit, definition client.Definition) {
 	pluginsDir, _, _ := a.options.Clients.UserHooks(a.options.UserHome, definition.ID)
 	configDir := filepath.Dir(pluginsDir)
-	r := &agyReader{a: a, id: definition.ID, configPath: filepath.Join(configDir, "config.json"), seen: map[string]bool{}}
+	r := &agyReader{a: a, id: definition.ID, configPath: filepath.Join(configDir, "config.json"), seen: map[string]bool{}, judgedSlots: map[string]bool{}}
 	r.configKnown = a.readJSON(r.id, "config", r.configPath, false, &r.config) != SourceError
 
 	user := Item{Client: r.id, Scope: ScopeUser, Owner: OwnerExternal, State: StateEnabled, Source: ItemSource{Kind: "hooks"}}
 	a.add(r.hookFile(filepath.Join(configDir, "hooks.json"), user)...)
 	a.add(r.pluginsDir(pluginsDir, "")...)
+	r.diagnoseLeftoverBackups(configDir, filepath.Dir(canonical(pluginsDir)))
 	a.add(r.registry(filepath.Join(configDir, "plugins.json"), false, agyRegistryScope{base: a.options.UserHome}, nil, map[string]bool{})...)
 	if a.options.ProjectRoot == "" {
 		return
@@ -159,9 +161,44 @@ func (r *agyReader) pluginsDir(root, confine string) []Item {
 	r.a.source(r.id, "plugins", root, SourceRead, nil)
 	var items []Item
 	for _, entry := range entries {
-		items = append(items, r.plugin(filepath.Join(root, entry.Name()), confine)...)
+		name := entry.Name()
+		entryPath := filepath.Join(root, name)
+		if strings.HasPrefix(name, "."+managedPrefix) {
+			if confine == "" && strings.HasPrefix(name, "."+managedPrefix+"disable-") {
+				r.a.diagnose(r.id, "leftover-backup", entryPath, "retained backup from a previous hook bundle disable could not be removed; delete this directory manually")
+			}
+			continue
+		}
+		items = append(items, r.plugin(entryPath, confine)...)
+		if confine == "" && strings.HasPrefix(name, managedPrefix) && !r.judgedSlots[entryPath] {
+			r.judgedSlots[entryPath] = true
+			r.a.auditAgyConflictSlot(r.id, entryPath, strings.TrimPrefix(name, managedPrefix))
+		}
 	}
 	return items
+}
+
+func (r *agyReader) diagnoseLeftoverBackups(dirs ...string) {
+	seenDirs := map[string]bool{}
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		clean := canonical(dir)
+		if seenDirs[clean] {
+			continue
+		}
+		seenDirs[clean] = true
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "."+managedPrefix+"disable-") {
+				r.a.diagnose(r.id, "leftover-backup", filepath.Join(dir, entry.Name()), "retained backup from a previous hook bundle disable could not be removed; delete this directory manually")
+			}
+		}
+	}
 }
 
 // plugin reads one plugin directory: its manifest and its root hooks.json.
@@ -202,10 +239,23 @@ func (r *agyReader) plugin(dir, confine string) []Item {
 		State:  StateEnabled,
 		Source: ItemSource{Kind: "plugin-hooks", Plugin: name, Version: jsonString(manifest.Version)},
 	}
-	if managedPluginDir(dir) {
+	isManagedPlugin := managedPluginDir(dir)
+	if isManagedPlugin {
 		base.Owner = OwnerManaged
 	}
 	items := r.hookFile(filepath.Join(dir, "hooks.json"), base)
+	if confine == "" && r.a.options.ResourcesRoot != "" {
+		if isManagedPlugin {
+			r.judgedSlots[dir] = true
+			r.a.markManagedAgyPlugin(r.id, dir, name, items)
+		} else if strings.HasPrefix(name, managedPrefix) {
+			bundleID := strings.TrimPrefix(name, managedPrefix)
+			if knownBundle(r.a.options.ResourcesRoot, bundleID) || hasRunnerItems(items, r.id) {
+				r.judgedSlots[dir] = true
+				r.a.markManagedAgyPlugin(r.id, dir, name, items)
+			}
+		}
+	}
 	if entry, ok := r.config.Plugins[name]; ok && entry.Enabled != nil {
 		if !*entry.Enabled {
 			for index := range items {

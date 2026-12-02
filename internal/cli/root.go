@@ -711,6 +711,14 @@ func localizeResourceCommands(command *cobra.Command, translator i18n.Translator
 					flag.Usage = translator.Text(i18n.HooksRunClientFlag)
 				}
 				continue
+			case "bundle":
+				child.Short = translator.Text(i18n.HooksBundleShort)
+				localizeHooksBundleCommands(child, translator)
+				continue
+			case "policy":
+				child.Short = translator.Text(i18n.HooksPolicyShort)
+				localizeHooksPolicyCommands(child, translator)
+				continue
 			}
 		} else {
 			switch command.Name() + "/" + child.Name() {
