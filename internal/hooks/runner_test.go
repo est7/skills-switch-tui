@@ -598,3 +598,93 @@ func TestRunnerUnattendedMarkers(t *testing.T) {
 		}
 	}
 }
+
+// TestRunnerUnreadablePayloadNeverSkipsOnItsMissingFields proves a payload
+// cut at the size limit is an infrastructure failure: a cwd or event the
+// truncated prefix lacks is unknown, not missing, so neither a repo-scope
+// fallback skip nor an unknown multi-event call slips past failMode closed.
+func TestRunnerUnreadablePayloadNeverSkipsOnItsMissingFields(t *testing.T) {
+	huge := strings.Repeat("x", maxPayloadBytes)
+	for _, tt := range []struct {
+		name    string
+		client  client.ID
+		adapter client.UserHooksAdapter
+		events  []string
+		policy  string
+		payload string
+		check   func(t *testing.T, outcome Outcome)
+	}{
+		{
+			name: "repo-scoped fallback skip with cwd past the limit", client: client.Claude, adapter: client.UserHooksClaudeJSON, events: []string{"PreToolUse"},
+			policy:  "repos: {include: [REPO]}\nfailMode: closed\n",
+			payload: `{"tool_input":{"content":"` + huge + `"},"cwd":"REPO","hook_event_name":"PreToolUse"}`,
+			check: func(t *testing.T, o Outcome) {
+				p := runnerPair{client: client.Claude, event: "PreToolUse"}
+				if m := p.denialMessage(t, o); !strings.Contains(m, "payload exceeds") {
+					t.Fatalf("message %q", m)
+				}
+			},
+		},
+		{
+			name: "agy PreToolUse and PreInvocation with the event past the limit", client: client.Agy, adapter: client.UserHooksAgyPluginDir, events: []string{"PreInvocation", "PreToolUse"},
+			policy:  "failMode: closed\n",
+			payload: `{"toolCall":{"args":"` + huge + `"},"hookEventName":"PreToolUse","cwd":"REPO"}`,
+			check: func(t *testing.T, o Outcome) {
+				p := runnerPair{client: client.Agy, event: "PreToolUse"}
+				if m := p.denialMessage(t, o); !strings.Contains(m, "agy PreToolUse: payload exceeds") {
+					t.Fatalf("message %q", m)
+				}
+			},
+		},
+		{
+			name: "Claude PreToolUse and PermissionRequest with the event past the limit", client: client.Claude, adapter: client.UserHooksClaudeJSON, events: []string{"PermissionRequest", "PreToolUse"},
+			policy:  "failMode: closed\n",
+			payload: `{"tool_input":{"content":"` + huge + `"},"hook_event_name":"PreToolUse"}`,
+			check: func(t *testing.T, o Outcome) {
+				p := runnerPair{client: client.Claude, event: "PermissionRequest"}
+				if m := p.denialMessage(t, o); !strings.Contains(m, "payload exceeds") {
+					t.Fatalf("message %q", m)
+				}
+			},
+		},
+		{
+			name: "a payload-independent skip still abstains", client: client.Claude, adapter: client.UserHooksClaudeJSON, events: []string{"PreToolUse"},
+			policy:  "enabled: false\nfailMode: closed\n",
+			payload: `{"tool_input":{"content":"` + huge + `"}}`,
+			check: func(t *testing.T, o Outcome) {
+				if len(o.Stdout) != 0 || len(o.Stderr) != 0 || o.Code != 0 {
+					t.Fatalf("skip = stdout %q stderr %q exit %d", o.Stdout, o.Stderr, o.Code)
+				}
+			},
+		},
+		{
+			name: "fail-open abstains", client: client.Claude, adapter: client.UserHooksClaudeJSON, events: []string{"PreToolUse"},
+			policy:  "repos: {include: [REPO]}\n",
+			payload: `{"tool_input":{"content":"` + huge + `"},"cwd":"REPO"}`,
+			check: func(t *testing.T, o Outcome) {
+				if len(o.Stdout) != 0 || o.Code != 0 || !strings.Contains(string(o.Stderr), "payload exceeds") {
+					t.Fatalf("fail-open = stdout %q stderr %q exit %d", o.Stdout, o.Stderr, o.Code)
+				}
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newRunnerFixture(t)
+			dir := writeBundle(t, f.resources, bundleSpec{
+				id:       "gate",
+				handlers: []Handler{{ID: "check", Argv: []string{"./child.sh", "echo"}, Fallback: FallbackSkip}},
+				events:   map[client.UserHooksAdapter][]string{tt.adapter: tt.events},
+			})
+			if tt.client == client.Agy {
+				// agy PreToolUse has no abstention, so its handler runs on fallback.
+				rewrite(t, filepath.Join(dir, BundleFile), "fallback: skip", "fallback: run")
+			}
+			if err := os.WriteFile(filepath.Join(dir, "child.sh"), []byte(childScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, PolicyPath(f.resources), strings.ReplaceAll(tt.policy, "REPO", f.repo))
+			// The same payload under the limit is in scope and would run.
+			tt.check(t, f.run(t, runnerPair{client: tt.client}, "gate/check", []byte(strings.ReplaceAll(tt.payload, "REPO", f.repo))))
+		})
+	}
+}

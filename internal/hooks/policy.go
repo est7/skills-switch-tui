@@ -25,7 +25,7 @@ import (
 //	repos:                   # absolute path globs matched against the
 //	  include: [/src/*]      # payload cwd and its ancestors; exclude wins
 //	  exclude: [/src/vendor]
-//	timeout: 30s             # duration or integer seconds
+//	timeout: 20s             # duration or integer seconds
 //	failMode: open           # open | closed
 //	overrides:
 //	  guard/pre-bash: {failMode: closed}
@@ -345,7 +345,8 @@ type Verdict struct {
 	// empty for a plain run.
 	Reason string
 	// Degraded marks a verdict the handler's fallback decided because the
-	// policy could not be evaluated; the runner reports it on stderr.
+	// policy or the payload cwd could not be used; when the verdict skips,
+	// the runner reports the reason on stderr.
 	Degraded bool
 }
 
@@ -359,11 +360,16 @@ type Invocation struct {
 	Cwd string
 	// Unattended reports an unattended run.
 	Unattended bool
+	// PayloadUnreadable reports a payload that could not be read whole, so
+	// its cwd is unknown rather than missing.
+	PayloadUnreadable bool
 }
 
 // Evaluate decides one call. An unreadable or invalid policy, and a
 // repo-scoped policy with no usable cwd, apply the handler's declared
-// fallback.
+// fallback. With an unreadable payload only the skips that do not depend
+// on it apply; repo scope cannot be judged, so the call runs on to the
+// runner, which answers the read failure under failMode.
 func Evaluate(policy Policy, policyErr error, call Invocation) Verdict {
 	if policyErr != nil {
 		return fallbackVerdict(call, "policy.yaml cannot be used: "+policyErr.Error())
@@ -378,6 +384,7 @@ func Evaluate(policy Policy, policyErr error, call Invocation) Verdict {
 		verdict.Run, verdict.Reason = false, "disabled"
 	case call.Unattended && effective.Unattended == UnattendedSkip:
 		verdict.Run, verdict.Reason = false, "unattended"
+	case call.PayloadUnreadable:
 	case effective.Repos.scoped() && call.Cwd == "":
 		verdict.Run = call.Handler.Fallback == FallbackRun
 		verdict.Reason = "no usable cwd for the repo scope; fallback " + string(call.Handler.Fallback)

@@ -69,19 +69,25 @@ func Run(ctx context.Context, options RunOptions) (Outcome, error) {
 		return Outcome{}, fmt.Errorf("hook bundle %s has no handler %q", bundleID, handlerID)
 	}
 	input, readErr := readPayload(options.Stdin)
-	payload := scanPayload(input)
-	binding, err := selectBinding(bundle, handler, options.Client, adapter, payload.event)
+	var payload payloadFacts
+	if readErr == nil {
+		// A payload that could not be read whole carries no cwd or event:
+		// a truncated prefix must not pass for one that lacks them.
+		payload = scanPayload(input)
+	}
+	binding, err := selectBinding(bundle, handler, options.Client, adapter, payload.event, readErr != nil)
 	if err != nil {
 		return Outcome{}, err
 	}
 	pair := binding.Pair()
 	policy, policyErr := LoadPolicy(options.ResourcesRoot)
 	verdict := Evaluate(policy, policyErr, Invocation{
-		Bundle:     bundleID,
-		Handler:    handler,
-		Pair:       pair,
-		Cwd:        payload.cwd,
-		Unattended: Unattended(options.Environ),
+		Bundle:            bundleID,
+		Handler:           handler,
+		Pair:              pair,
+		Cwd:               payload.cwd,
+		Unattended:        Unattended(options.Environ),
+		PayloadUnreadable: readErr != nil,
 	})
 	if !verdict.Run {
 		outcome := pair.Abstention()
@@ -197,14 +203,19 @@ func onlyString(values []json.RawMessage) (string, bool) {
 
 // selectBinding finds the pair this call answers for: the handler's only
 // binding on the client's adapter, or, when it has several, the one the
-// payload's event names.
-func selectBinding(bundle Bundle, handler Handler, clientID client.ID, adapter client.UserHooksAdapter, event string) (Binding, error) {
+// payload's event names. When the payload could not be read, the event is
+// unknown, so it takes the strictest binding: one with no abstention, then
+// one the host enforces, so a failure still answers with a denial where
+// any of the handler's events would.
+func selectBinding(bundle Bundle, handler Handler, clientID client.ID, adapter client.UserHooksAdapter, event string, unreadable bool) (Binding, error) {
 	bindings := bundle.HandlerBindings(handler.ID, adapter)
-	switch len(bindings) {
-	case 0:
+	switch {
+	case len(bindings) == 0:
 		return Binding{}, fmt.Errorf("hook handler %s/%s declares no %s event for client %s", bundle.ID, handler.ID, adapter, clientID)
-	case 1:
+	case len(bindings) == 1:
 		return bindings[0], nil
+	case unreadable:
+		return strictestBinding(bindings), nil
 	}
 	for _, binding := range bindings {
 		if binding.Event == event {
@@ -212,6 +223,28 @@ func selectBinding(bundle Bundle, handler Handler, clientID client.ID, adapter c
 		}
 	}
 	return Binding{}, fmt.Errorf("hook handler %s/%s runs on several %s events; the payload names %q, which is none of them", bundle.ID, handler.ID, adapter, event)
+}
+
+// strictestBinding returns the first binding, in sorted order, of the
+// strictest kind: no native abstention, else enforcing, else any.
+func strictestBinding(bindings []Binding) Binding {
+	rank := func(binding Binding) int {
+		pair := binding.Pair()
+		switch {
+		case !pair.Abstains():
+			return 0
+		case pair.Enforcing():
+			return 1
+		}
+		return 2
+	}
+	strictest := bindings[0]
+	for _, binding := range bindings[1:] {
+		if rank(binding) < rank(strictest) {
+			strictest = binding
+		}
+	}
+	return strictest
 }
 
 // failure answers an infrastructure failure: failMode closed gives the

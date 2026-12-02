@@ -299,3 +299,94 @@ func TestLoadBundleRejectsACodexWindowsCommand(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestLoadBundleConfinesEverySymlink(t *testing.T) {
+	handler := Handler{ID: "check", Argv: []string{"./check.sh"}, Fallback: FallbackRun}
+	agy := map[client.UserHooksAdapter][]string{client.UserHooksAgyPluginDir: {"Stop"}}
+	for _, name := range []string{"hooks.json", "plugin.json"} {
+		t.Run("agy "+name, func(t *testing.T) {
+			resources := tempResources(t)
+			dir := writeBundle(t, resources, bundleSpec{id: "gate", handlers: []Handler{handler}, events: agy})
+			path := filepath.Join(dir, "agy", name)
+			outside := filepath.Join(tempResources(t), name)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, outside, string(data))
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, path); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadBundle(resources, "gate"); err == nil || !strings.Contains(err.Error(), name+`: path "`+name+`" leaves the bundle directory`) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
+	t.Run("bundle directory", func(t *testing.T) {
+		resources := tempResources(t)
+		outside := writeBundle(t, tempResources(t), bundleSpec{id: "gate", handlers: []Handler{handler}, events: agy})
+		if err := os.MkdirAll(BundlesRoot(resources), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(BundlesRoot(resources), "gate")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadBundle(resources, "gate"); err == nil || !strings.Contains(err.Error(), "leaves the bundle directory") {
+			t.Fatalf("LoadBundle err = %v", err)
+		}
+		if _, err := LoadBundles(resources); err == nil || !strings.Contains(err.Error(), "leaves the bundle directory") {
+			t.Fatalf("LoadBundles err = %v", err)
+		}
+	})
+	t.Run("a file is not a bundle", func(t *testing.T) {
+		resources := tempResources(t)
+		writeFile(t, filepath.Join(BundlesRoot(resources), "notes"), "x")
+		if _, err := LoadBundles(resources); err == nil || !strings.Contains(err.Error(), "must be a directory") {
+			t.Fatalf("LoadBundles err = %v", err)
+		}
+	})
+}
+
+func TestLoadBundleRejectsMalformedClaudeAndCodexFragments(t *testing.T) {
+	handler := Handler{ID: "check", Argv: []string{"./check.sh"}, Fallback: FallbackRun}
+	for _, tt := range []struct {
+		name    string
+		adapter client.UserHooksAdapter
+		file    string
+		old     string
+		new     string
+		want    string
+	}{
+		{name: "trailing JSON", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", old: "\n}", new: "\n}{}", want: "unexpected data after the JSON value"},
+		{name: "null matcher group", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", old: `"PreToolUse": [`, new: `"PreToolUse": [null, `, want: "PreToolUse[0]: a matcher group must be an object"},
+		{name: "group without hooks", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", old: `"PreToolUse": [`, new: `"PreToolUse": [{"matcher": "Bash"}, `, want: "PreToolUse[0]: a matcher group needs a hooks list"},
+		{name: "null hooks", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", old: `"PreToolUse": [`, new: `"PreToolUse": [{"hooks": null}, `, want: "PreToolUse[0]: a matcher group needs a hooks list"},
+		{name: "null handler", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", old: `"hooks": [`, new: `"hooks": [null, `, want: "a handler must be an object"},
+		{name: "Claude handler listed twice", adapter: client.UserHooksClaudeJSON, file: "claude/hooks.json", old: `"PreToolUse": [`, new: `"PreToolUse": [{"hooks": [{"type": "command", "command": "./check.sh"}]}, `, want: "claude-json PreToolUse: handler check is listed twice"},
+		{name: "Codex handler listed twice", adapter: client.UserHooksCodexJSON, file: "codex/hooks.json", old: `"PreToolUse": [`, new: `"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./check.sh"}]}, `, want: "codex-json PreToolUse: handler check is listed twice"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resources := tempResources(t)
+			dir := writeBundle(t, resources, bundleSpec{id: "gate", handlers: []Handler{handler}, events: map[client.UserHooksAdapter][]string{tt.adapter: {"PreToolUse"}}})
+			rewrite(t, filepath.Join(dir, filepath.FromSlash(tt.file)), tt.old, tt.new)
+			if _, err := LoadBundle(resources, "gate"); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("err = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestCanonicalKeepsTheAliasOfARemovedDirectory(t *testing.T) {
+	parent := t.TempDir() // on macOS /var/folders/..., which resolves under /private
+	gone := filepath.Join(parent, "worktree", "sub")
+	resolvedParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := canonical(gone), filepath.Join(resolvedParent, "worktree", "sub"); got != want {
+		t.Fatalf("canonical(%s) = %s, want %s", gone, got, want)
+	}
+}

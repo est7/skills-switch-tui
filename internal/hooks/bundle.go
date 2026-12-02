@@ -134,8 +134,9 @@ func (b Bundle) HandlerBindings(handler string, adapter client.UserHooksAdapter)
 }
 
 // LoadBundles loads every bundle under BundlesRoot, in ID order. A missing
-// root is an empty catalog; any invalid bundle fails the whole load, as
-// the projection must never act on a partial catalog.
+// root is an empty catalog. Dot entries and policy.yaml are not bundles;
+// any other entry must be a valid bundle, and one that is not fails the
+// whole load, as the projection must never act on a partial catalog.
 func LoadBundles(resourcesRoot string) ([]Bundle, error) {
 	entries, err := os.ReadDir(BundlesRoot(resourcesRoot))
 	if errors.Is(err, os.ErrNotExist) {
@@ -147,7 +148,7 @@ func LoadBundles(resourcesRoot string) ([]Bundle, error) {
 	var bundles []Bundle
 	var problems []error
 	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+		if strings.HasPrefix(entry.Name(), ".") || entry.Name() == PolicyFile {
 			continue
 		}
 		bundle, err := LoadBundle(resourcesRoot, entry.Name())
@@ -168,7 +169,10 @@ func LoadBundle(resourcesRoot, id string) (Bundle, error) {
 	if !idPattern.MatchString(id) {
 		return Bundle{}, fmt.Errorf("hook bundle id %q must match %s", id, idPattern)
 	}
-	dir, err := filepath.EvalSymlinks(filepath.Join(BundlesRoot(resourcesRoot), id))
+	dir, err := confined(canonical(BundlesRoot(resourcesRoot)), id)
+	if err == nil {
+		err = requireKind(dir, true)
+	}
 	if err != nil {
 		return Bundle{}, fmt.Errorf("hook bundle %s: %w", id, err)
 	}
@@ -245,6 +249,12 @@ func loadBundle(id, dir string) (Bundle, error) {
 			if !ok {
 				return Bundle{}, fmt.Errorf("fragments.%s %s: command %q is no declared handler's argv", adapter, command.event, command.command)
 			}
+			key := bindingKey{handlerID, adapter, command.event}
+			if _, dup := bindings[key]; dup && adapter != client.UserHooksAgyPluginDir {
+				// Claude and Codex get one managed group per handler and
+				// event; a second row would be a conflict once projected.
+				return Bundle{}, fmt.Errorf("fragments.%s %s: handler %s is listed twice", adapter, command.event, handlerID)
+			}
 			addBinding(bindings, Binding{Handler: handlerID, Adapter: adapter, Event: command.event, NativeTimeout: command.timeout})
 		}
 		bundle.Fragments[adapter] = path
@@ -306,9 +316,9 @@ type bindingKey struct {
 	event   string
 }
 
-// addBinding records one fragment occurrence. A handler listed twice for
-// one event keeps the tighter native timeout, since either entry may be the
-// one the client runs.
+// addBinding records one fragment occurrence. An agy handler listed twice
+// for one event keeps the tighter native timeout, since either entry may be
+// the one the client runs.
 func addBinding(bindings map[bindingKey]Binding, binding Binding) {
 	key := bindingKey{binding.Handler, binding.Adapter, binding.Event}
 	if existing, ok := bindings[key]; ok && existing.NativeTimeout != 0 && (binding.NativeTimeout == 0 || existing.NativeTimeout < binding.NativeTimeout) {
@@ -355,8 +365,8 @@ func sortedBindings(bindings map[bindingKey]Binding) []Binding {
 	return sorted
 }
 
-// confined resolves a fragment path declared relative to dir and proves it
-// stays inside dir after symlinks resolve.
+// confined resolves a path declared relative to dir and proves it stays
+// inside dir after symlinks resolve. dir must be canonical.
 func confined(dir, rel string) (string, error) {
 	if rel == "" || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("path %q must be relative to the bundle directory", rel)
@@ -369,6 +379,21 @@ func confined(dir, rel string) (string, error) {
 		return "", fmt.Errorf("path %q leaves the bundle directory", rel)
 	}
 	return resolved, nil
+}
+
+// requireKind checks path is a directory, or a regular file when dir is
+// false.
+func requireKind(path string, dir bool) error {
+	info, err := os.Stat(path)
+	switch {
+	case err != nil:
+		return err
+	case dir && !info.IsDir():
+		return errors.New("must be a directory")
+	case !dir && !info.Mode().IsRegular():
+		return errors.New("must be a regular file")
+	}
+	return nil
 }
 
 // fragmentCommand is one command a fragment declares on an event.
@@ -406,14 +431,9 @@ func readClaudeFragment(path string) ([]fragmentCommand, error) {
 		return nil, err
 	}
 	var file struct {
-		Hooks map[string][]struct {
-			Matcher *string                      `json:"matcher"`
-			Hooks   []map[string]json.RawMessage `json:"hooks"`
-		} `json:"hooks"`
+		Hooks map[string][]json.RawMessage `json:"hooks"`
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&file); err != nil {
+	if err := decodeStrictJSON(data, &file); err != nil {
 		return nil, err
 	}
 	var commands []fragmentCommand
@@ -421,9 +441,25 @@ func readClaudeFragment(path string) ([]fragmentCommand, error) {
 		if _, known := claudeEvents[event]; !known {
 			return nil, fmt.Errorf("unknown Claude Code event %q", event)
 		}
-		for groupIndex, group := range file.Hooks[event] {
+		for groupIndex, rawGroup := range file.Hooks[event] {
+			var group struct {
+				Matcher *string                      `json:"matcher"`
+				Hooks   []map[string]json.RawMessage `json:"hooks"`
+			}
+			if isJSONNull(rawGroup) {
+				return nil, fmt.Errorf("%s[%d]: a matcher group must be an object", event, groupIndex)
+			}
+			if err := decodeStrictJSON(rawGroup, &group); err != nil {
+				return nil, fmt.Errorf("%s[%d]: %w", event, groupIndex, err)
+			}
+			if group.Hooks == nil {
+				return nil, fmt.Errorf("%s[%d]: a matcher group needs a hooks list", event, groupIndex)
+			}
 			for handlerIndex, fields := range group.Hooks {
 				where := fmt.Sprintf("%s[%d].hooks[%d]", event, groupIndex, handlerIndex)
+				if fields == nil {
+					return nil, fmt.Errorf("%s: a handler must be an object", where)
+				}
 				var kind, command string
 				if err := errors.Join(requiredField(fields, "type", &kind), requiredField(fields, "command", &command)); err != nil {
 					return nil, fmt.Errorf("%s: %w", where, err)
@@ -439,6 +475,20 @@ func readClaudeFragment(path string) ([]fragmentCommand, error) {
 		}
 	}
 	return commands, nil
+}
+
+// decodeStrictJSON decodes exactly one JSON value with no unknown fields
+// and nothing after it.
+func decodeStrictJSON(data []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected data after the JSON value")
+	}
+	return nil
 }
 
 // readCodexFragment reads a Codex hooks.json with Codex's own decoder. The
@@ -482,15 +532,11 @@ func readCodexFragment(path string) ([]fragmentCommand, error) {
 // hooks.json of named hooks, the layout agy loads from a plugin root. agy
 // keeps each handler's timeout, so it bounds the runner.
 func readAgyFragment(dir string) ([]fragmentCommand, error) {
-	info, err := os.Stat(dir)
-	if err != nil {
+	if err := requireKind(dir, true); err != nil {
 		return nil, err
 	}
-	if !info.IsDir() {
-		return nil, errors.New("must be a plugin directory")
-	}
 	var manifest map[string]json.RawMessage
-	data, err := os.ReadFile(filepath.Join(dir, "plugin.json"))
+	data, err := readConfinedFile(dir, "plugin.json")
 	if err == nil {
 		err = json.Unmarshal(data, &manifest)
 	}
@@ -500,9 +546,9 @@ func readAgyFragment(dir string) ([]fragmentCommand, error) {
 	if err != nil {
 		return nil, fmt.Errorf("plugin.json: %w", err)
 	}
-	data, err = os.ReadFile(filepath.Join(dir, "hooks.json"))
+	data, err = readConfinedFile(dir, "hooks.json")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("hooks.json: %w", err)
 	}
 	file, unknown, err := decodeAgyHookFile(data)
 	if err != nil {
@@ -530,6 +576,19 @@ func readAgyFragment(dir string) ([]fragmentCommand, error) {
 		}
 	}
 	return commands, nil
+}
+
+// readConfinedFile reads the regular file name inside dir, which a symlink
+// may not lead out of.
+func readConfinedFile(dir, name string) ([]byte, error) {
+	path, err := confined(dir, name)
+	if err == nil {
+		err = requireKind(path, false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
 }
 
 // readPiFragment checks the Pi entry: a regular TypeScript file. Pi loads
