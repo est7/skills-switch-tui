@@ -41,9 +41,7 @@ type invarianceSnapshot struct {
 	codexConfigBytes []byte
 	codexConfigMode  os.FileMode
 	agyDigest        string
-	agyEntries       map[string][]string
 	piDigest         string
-	piLinks          map[string]string
 	homeDigest       string
 	codexHashes      map[string]string
 	codexAudit       map[string]codexAuditBaseline
@@ -231,6 +229,42 @@ piCallbacks:
 }`)
 	writeFile(t, filepath.Join(extraDir, "pi", "index.ts"), "export default function extraExtension() { return { name: 'extra' } }\n")
 
+	// Enforcing-only four-client bundle so bundle-level failMode: closed can be
+	// tested cleanly without conflicting with non-enforcing sibling handlers.
+	enforcerDir := filepath.Join(BundlesRoot(f.resources), "enforcer")
+	writeFile(t, filepath.Join(enforcerDir, BundleFile), `id: enforcer
+description: policy invariance enforcing-only bundle
+handlers:
+  - id: gate
+    argv: ["./handler.sh", "enforcer/gate"]
+    fallback: run
+fragments:
+  claude-json: claude.json
+  codex-json: codex.json
+  agy-plugin-dir: agy
+  pi-extension: pi/index.ts
+piCallbacks:
+  - handler: gate
+    event: tool_call
+    enforcing: true
+`)
+	if err := os.WriteFile(filepath.Join(enforcerDir, "handler.sh"), []byte(invarianceHandlerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(enforcerDir, "claude.json"), `{"hooks": {
+  "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./handler.sh enforcer/gate"}]}]
+}}`)
+	writeFile(t, filepath.Join(enforcerDir, "codex.json"), `{"hooks": {
+  "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./handler.sh enforcer/gate"}]}]
+}}`)
+	writeFile(t, filepath.Join(enforcerDir, "agy", "plugin.json"), `{"name": "skills-switch-enforcer", "version": "1.0.0"}`)
+	writeFile(t, filepath.Join(enforcerDir, "agy", "hooks.json"), `{
+  "enforcer": {
+    "PreInvocation": [{"type": "command", "command": "./handler.sh enforcer/gate", "timeout": 20}]
+  }
+}`)
+	writeFile(t, filepath.Join(enforcerDir, "pi", "index.ts"), "export default function enforcerExtension() { return { name: 'enforcer' } }\n")
+
 	return f
 }
 
@@ -296,10 +330,15 @@ func (f policyInvarianceFixture) captureSnapshot(bundles ...string) invarianceSn
 		}
 		return info.Mode()
 	}
-	agyEntries := make(map[string][]string, len(bundles))
-	piLinks := make(map[string]string, len(bundles))
+	// Verify initial agy managed dirs (real dirs with exact 3 files) and Pi
+	// extension symlinks once here; repeated per-edit checks rely on treeDigest,
+	// which hashes every entry name, mode, file content, and raw symlink target.
 	for _, id := range bundles {
 		dir := filepath.Join(f.agyRoot, managedPrefix+id)
+		info, err := os.Lstat(dir)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			f.t.Fatalf("agy plugin dir %s = (%v, %v), want real directory", dir, info, err)
+		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			f.t.Fatalf("ReadDir(%s): %v", dir, err)
@@ -309,14 +348,18 @@ func (f policyInvarianceFixture) captureSnapshot(bundles ...string) invarianceSn
 			names = append(names, entry.Name())
 		}
 		sort.Strings(names)
-		agyEntries[id] = names
+		if want := []string{managedMarkerFile, agyPluginHooksFile, agyPluginManifestFile}; !reflect.DeepEqual(names, want) {
+			f.t.Fatalf("agy dir %s entries = %v, want %v", id, names, want)
+		}
 
 		linkPath := filepath.Join(f.piRoot, managedPrefix+id+".ts")
-		rawTarget, err := os.Readlink(linkPath)
-		if err != nil {
+		linkInfo, err := os.Lstat(linkPath)
+		if err != nil || linkInfo.Mode()&os.ModeSymlink == 0 {
+			f.t.Fatalf("Pi extension %s = (%v, %v), want symlink", linkPath, linkInfo, err)
+		}
+		if _, err := os.Readlink(linkPath); err != nil {
 			f.t.Fatalf("Readlink(%s): %v", linkPath, err)
 		}
-		piLinks[id] = rawTarget
 	}
 	_, codexAudit := f.auditCodex()
 	return invarianceSnapshot{
@@ -327,16 +370,14 @@ func (f policyInvarianceFixture) captureSnapshot(bundles ...string) invarianceSn
 		codexConfigBytes: readBytes(f.t, f.codexConfig),
 		codexConfigMode:  statMode(f.codexConfig),
 		agyDigest:        treeDigest(f.t, f.agyRoot),
-		agyEntries:       agyEntries,
 		piDigest:         treeDigest(f.t, f.piRoot),
-		piLinks:          piLinks,
 		homeDigest:       treeDigest(f.t, f.home),
 		codexHashes:      codexHashes(f.t, f.codex),
 		codexAudit:       codexAudit,
 	}
 }
 
-func (f policyInvarianceFixture) assertUnchanged(step string, want invarianceSnapshot, bundles ...string) Report {
+func (f policyInvarianceFixture) assertUnchanged(step string, want invarianceSnapshot) Report {
 	f.t.Helper()
 	checkFile := func(label, path string, wantBytes []byte, wantMode os.FileMode) {
 		info, err := os.Lstat(path)
@@ -357,29 +398,6 @@ func (f policyInvarianceFixture) assertUnchanged(step string, want invarianceSna
 
 	if got := treeDigest(f.t, f.agyRoot); got != want.agyDigest {
 		f.t.Fatalf("[%s] agy plugins tree changed:\n--- before ---\n%s\n--- after ---\n%s", step, want.agyDigest, got)
-	}
-	for _, id := range bundles {
-		dir := filepath.Join(f.agyRoot, managedPrefix+id)
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			f.t.Fatalf("[%s] ReadDir(%s): %v", step, dir, err)
-		}
-		names := make([]string, 0, len(entries))
-		for _, entry := range entries {
-			names = append(names, entry.Name())
-		}
-		sort.Strings(names)
-		if !reflect.DeepEqual(names, want.agyEntries[id]) {
-			f.t.Fatalf("[%s] agy dir %s entries = %v, want %v", step, id, names, want.agyEntries[id])
-		}
-		linkPath := filepath.Join(f.piRoot, managedPrefix+id+".ts")
-		rawTarget, err := os.Readlink(linkPath)
-		if err != nil {
-			f.t.Fatalf("[%s] Readlink(%s): %v", step, linkPath, err)
-		}
-		if rawTarget != want.piLinks[id] {
-			f.t.Fatalf("[%s] Pi link %s target = %q, want %q", step, id, rawTarget, want.piLinks[id])
-		}
 	}
 	if got := treeDigest(f.t, f.piRoot); got != want.piDigest {
 		f.t.Fatalf("[%s] Pi extensions tree changed:\n--- before ---\n%s\n--- after ---\n%s", step, want.piDigest, got)
@@ -457,19 +475,19 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ops []BundleOperation
-	for _, bundleID := range []string{"guard", "extra"} {
+	for _, bundleID := range []string{"guard", "extra", "enforcer"} {
 		for _, clientID := range allClients {
 			ops = append(ops, BundleOperation{Bundle: bundleID, Client: clientID, Enabled: true})
 		}
 	}
 	result, err := manager.Apply(ops)
 	if err != nil || !result.Changed {
-		t.Fatalf("initial Apply(enable guard+extra) = (%+v, %v), want changed", result, err)
+		t.Fatalf("initial Apply(enable guard+extra+enforcer) = (%+v, %v), want changed", result, err)
 	}
 
 	// Approve every unmanaged and newly projected managed Codex hook in config.toml.
 	f.writeApprovedCodexConfig()
-	baseline := f.captureSnapshot("guard", "extra")
+	baseline := f.captureSnapshot("guard", "extra", "enforcer")
 
 	// Sanity-check that baseline covers unmanaged + managed hooks on regular 600s events and 3s SessionEnd, all TrustTrusted.
 	managedCount := 0
@@ -488,7 +506,7 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 			unmanagedCount++
 		}
 	}
-	if managedCount != 4 || unmanagedCount != 5 || !sawSessionEndManaged {
+	if managedCount != 5 || unmanagedCount != 5 || !sawSessionEndManaged {
 		t.Fatalf("unexpected baseline Codex audit breakdown: managed=%d unmanaged=%d sessionEndManaged=%t", managedCount, unmanagedCount, sawSessionEndManaged)
 	}
 
@@ -519,7 +537,7 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 		if _, _, err := UpdatePolicy(f.resources, mutate); err != nil {
 			t.Fatalf("[%s] UpdatePolicy error = %v", step, err)
 		}
-		return f.assertUnchanged(step, baseline, "guard", "extra")
+		return f.assertUnchanged(step, baseline)
 	}
 	save := func(step string, policy Policy) Report {
 		t.Helper()
@@ -530,7 +548,7 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 		if _, err := SavePolicy(f.resources, policy, bundles); err != nil {
 			t.Fatalf("[%s] SavePolicy error = %v", step, err)
 		}
-		return f.assertUnchanged(step, baseline, "guard", "extra")
+		return f.assertUnchanged(step, baseline)
 	}
 
 	// Verify baseline default runtime: every client runs its handler.
@@ -540,7 +558,8 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 	assertRan("baseline", client.Agy, "guard/pre-bash", "PreInvocation", f.workApp)
 	assertRan("baseline", client.Pi, "guard/pre-bash", "tool_call", f.workApp)
 	assertRan("baseline", client.Codex, "extra/ping", "PostToolUse", f.workApp)
-	f.assertUnchanged("after baseline runs", baseline, "guard", "extra")
+	assertRan("baseline", client.Codex, "enforcer/gate", "PreToolUse", f.workApp)
+	f.assertUnchanged("after baseline runs", baseline)
 
 	// Axis 1: enabled (true -> false -> bundle override true -> handler override false -> true / unset).
 	report := update("enabled: top-level false", func(p *Policy) error {
@@ -591,7 +610,7 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 	assertRan("enabled: restored true", client.Codex, "guard/notify", "SessionEnd", f.workApp)
 	assertRan("enabled: restored true", client.Codex, "extra/ping", "PostToolUse", f.workApp)
 
-	// Axis 2: unattended (run -> skip -> handler override run -> run).
+	// Axis 2: unattended (top-level skip -> bundle override skip -> handler override run -> run).
 	report = update("unattended: top-level skip", func(p *Policy) error {
 		p.Enabled = nil
 		p.Unattended = UnattendedSkip
@@ -606,19 +625,33 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 	assertSkipped("unattended: skip with ME_UNATTENDED=1", client.Pi, "guard/pre-bash", "tool_call", f.workApp, "ME_UNATTENDED=1")
 	assertRan("unattended: interactive still runs", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp)
 
-	update("unattended: handler override guard/pre-bash run", func(p *Policy) error {
-		if p.Overrides == nil {
-			p.Overrides = map[string]Rules{}
+	report = update("unattended: bundle override guard skip", func(p *Policy) error {
+		p.Unattended = ""
+		p.Overrides = map[string]Rules{
+			"guard": {Unattended: UnattendedSkip},
 		}
+		return nil
+	})
+	if got := managedCodexItem(t, report, "PreToolUse", "guard", "pre-bash").Policy["unattended"]; got != "skip" {
+		t.Fatalf("audit policy guard bundle unattended = %q, want skip", got)
+	}
+	if got := managedCodexItem(t, report, "PostToolUse", "extra", "ping").Policy["unattended"]; got != "run" {
+		t.Fatalf("audit policy extra unattended = %q, want run", got)
+	}
+	assertSkipped("unattended: bundle override skips guard", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_UNATTENDED=1")
+	assertSkipped("unattended: bundle override skips guard agy", client.Agy, "guard/pre-bash", "PreInvocation", f.workApp, "AGY_UNATTENDED=1")
+	assertRan("unattended: bundle override leaves extra running", client.Codex, "extra/ping", "PostToolUse", f.workApp, "ME_UNATTENDED=1")
+
+	update("unattended: handler override guard/pre-bash run", func(p *Policy) error {
 		p.Overrides["guard/pre-bash"] = Rules{Unattended: UnattendedRun}
 		return nil
 	})
-	assertRan("unattended: override runs under ME_UNATTENDED=1", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_UNATTENDED=1")
-	assertSkipped("unattended: non-overridden skips under ME_UNATTENDED=1", client.Codex, "guard/audit-log", "PostToolUse", f.workApp, "ME_UNATTENDED=1")
+	assertRan("unattended: handler override runs under ME_UNATTENDED=1", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_UNATTENDED=1")
+	assertSkipped("unattended: bundle override still skips guard/audit-log under ME_UNATTENDED=1", client.Codex, "guard/audit-log", "PostToolUse", f.workApp, "ME_UNATTENDED=1")
 
 	update("unattended: restore top-level run", func(p *Policy) error {
 		p.Unattended = UnattendedRun
-		delete(p.Overrides, "guard/pre-bash")
+		p.Overrides = nil
 		return nil
 	})
 	assertRan("unattended: restored run", client.Codex, "guard/audit-log", "PostToolUse", f.workApp, "ME_UNATTENDED=1")
@@ -675,8 +708,28 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 	}
 	assertRan("repos: cleared runs outside", client.Codex, "guard/audit-log", "PostToolUse", f.outsideRepo)
 
-	// Axis 4: timeout (15s on 600s/20s handlers -> 2s top-level across 3s SessionEnd -> 150ms runtime kill -> unset).
-	report = update("timeout: 15s on guard/pre-bash and guard/audit-log", func(p *Policy) error {
+	// Axis 4: timeout (bundle overrides -> handler override -> 2s top-level across 3s SessionEnd -> 150ms runtime kill -> unset).
+	report = update("timeout: bundle overrides guard=2s and extra=15s", func(p *Policy) error {
+		p.Overrides = map[string]Rules{
+			"guard": {Timeout: &Timeout{Duration: 2 * time.Second}},
+			"extra": {Timeout: &Timeout{Duration: 15 * time.Second}},
+		}
+		return nil
+	})
+	if got := managedCodexItem(t, report, "PreToolUse", "guard", "pre-bash").Policy["timeout"]; got != "2s" {
+		t.Fatalf("audit policy guard bundle PreToolUse timeout = %q, want 2s", got)
+	}
+	if got := managedCodexItem(t, report, "SessionEnd", "guard", "notify").Policy["timeout"]; got != "2s" {
+		t.Fatalf("audit policy guard bundle SessionEnd timeout = %q, want 2s", got)
+	}
+	if got := managedCodexItem(t, report, "PostToolUse", "extra", "ping").Policy["timeout"]; got != "15s" {
+		t.Fatalf("audit policy extra bundle timeout = %q, want 15s", got)
+	}
+	if got := managedCodexItem(t, report, "PreToolUse", "enforcer", "gate").Policy["timeout"]; got != "9m59s" {
+		t.Fatalf("audit policy enforcer default timeout = %q, want 9m59s", got)
+	}
+
+	report = update("timeout: handler override 15s on guard/pre-bash and guard/audit-log", func(p *Policy) error {
 		p.Overrides = map[string]Rules{
 			"guard/pre-bash":  {Timeout: &Timeout{Duration: 15 * time.Second}},
 			"guard/audit-log": {Timeout: &Timeout{Duration: 15 * time.Second}},
@@ -702,26 +755,29 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 		t.Fatalf("audit policy SessionEnd timeout = %q, want 2s", got)
 	}
 
-	update("timeout: 150ms handler override triggers runtime timeout", func(p *Policy) error {
+	update("timeout: 150ms bundle override on enforcer and handler override on guard/pre-bash trigger runtime timeout", func(p *Policy) error {
 		p.Overrides = map[string]Rules{
+			"enforcer":       {Timeout: &Timeout{Duration: 150 * time.Millisecond}},
 			"guard/pre-bash": {Timeout: &Timeout{Duration: 150 * time.Millisecond}},
 		}
 		return nil
 	})
 	for _, tc := range []struct {
 		clientID client.ID
+		target   string
 		event    string
 		wantOut  string
 	}{
-		{client.Claude, "PreToolUse", ""},
-		{client.Codex, "PreToolUse", ""},
-		{client.Agy, "PreInvocation", "{}\n"},
-		{client.Pi, "tool_call", ""},
+		{client.Claude, "guard/pre-bash", "PreToolUse", ""},
+		{client.Codex, "guard/pre-bash", "PreToolUse", ""},
+		{client.Agy, "guard/pre-bash", "PreInvocation", "{}\n"},
+		{client.Pi, "guard/pre-bash", "tool_call", ""},
+		{client.Codex, "enforcer/gate", "PreToolUse", ""},
 	} {
-		outcome := f.runHook(tc.clientID, "guard/pre-bash", tc.event, f.workApp, "POLICY_INVARIANCE_MODE=sleep")
+		outcome := f.runHook(tc.clientID, tc.target, tc.event, f.workApp, "POLICY_INVARIANCE_MODE=sleep")
 		if outcome.Code != 0 || string(outcome.Stdout) != tc.wantOut || !strings.Contains(string(outcome.Stderr), "timed out after 150ms") {
-			t.Fatalf("[timeout 150ms %s] = code %d stdout %q stderr %q, want abstention + timeout notice",
-				tc.clientID, outcome.Code, outcome.Stdout, outcome.Stderr)
+			t.Fatalf("[timeout 150ms %s %s] = code %d stdout %q stderr %q, want abstention + timeout notice",
+				tc.clientID, tc.target, outcome.Code, outcome.Stdout, outcome.Stderr)
 		}
 	}
 
@@ -737,7 +793,54 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 		t.Fatalf("audit policy default SessionEnd timeout = %q, want 2.7s", got)
 	}
 
-	// Axis 5: failMode (open -> closed on enforcing handler override -> open -> unset).
+	// Axis 5: failMode (bundle override closed/open on enforcer + handler override closed/open on guard/pre-bash -> unset).
+	report = update("failMode: bundle override closed on enforcing bundle enforcer", func(p *Policy) error {
+		p.Overrides = map[string]Rules{
+			"enforcer": {FailMode: FailClosed},
+		}
+		return nil
+	})
+	if got := managedCodexItem(t, report, "PreToolUse", "enforcer", "gate").Policy["failMode"]; got != "closed" {
+		t.Fatalf("audit policy enforcer bundle failMode = %q, want closed", got)
+	}
+	if got := managedCodexItem(t, report, "PreToolUse", "guard", "pre-bash").Policy["failMode"]; got != "open" {
+		t.Fatalf("audit policy guard/pre-bash failMode = %q, want open", got)
+	}
+	for _, tc := range []struct {
+		clientID client.ID
+		event    string
+	}{
+		{client.Claude, "PreToolUse"},
+		{client.Codex, "PreToolUse"},
+		{client.Pi, "tool_call"},
+	} {
+		outcome := f.runHook(tc.clientID, "enforcer/gate", tc.event, f.workApp, "POLICY_INVARIANCE_MODE=crash")
+		if outcome.Code != 2 || len(outcome.Stdout) != 0 || !strings.Contains(string(outcome.Stderr), "failMode closed denies") {
+			t.Fatalf("[failMode bundle closed %s] = code %d stdout %q stderr %q, want exit 2 denial",
+				tc.clientID, outcome.Code, outcome.Stdout, outcome.Stderr)
+		}
+	}
+	agyEnforcerDeny := f.runHook(client.Agy, "enforcer/gate", "PreInvocation", f.workApp, "POLICY_INVARIANCE_MODE=crash")
+	if agyEnforcerDeny.Code != 0 || !strings.Contains(string(agyEnforcerDeny.Stdout), `"terminationBehavior":"terminate"`) {
+		t.Fatalf("[failMode bundle closed agy PreInvocation] = code %d stdout %q stderr %q, want terminate JSON denial",
+			agyEnforcerDeny.Code, agyEnforcerDeny.Stdout, agyEnforcerDeny.Stderr)
+	}
+	guardStillOpen := f.runHook(client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "POLICY_INVARIANCE_MODE=crash")
+	if guardStillOpen.Code != 0 || !strings.Contains(string(guardStillOpen.Stderr), "failMode open continues") {
+		t.Fatalf("[failMode bundle closed isolation] guard/pre-bash = code %d stderr %q, want failMode open",
+			guardStillOpen.Code, guardStillOpen.Stderr)
+	}
+
+	save("failMode: bundle override back to open via SavePolicy", Policy{
+		Overrides: map[string]Rules{
+			"enforcer": {FailMode: FailOpen},
+		},
+	})
+	enforcerOpen := f.runHook(client.Codex, "enforcer/gate", "PreToolUse", f.workApp, "POLICY_INVARIANCE_MODE=crash")
+	if enforcerOpen.Code != 0 || !strings.Contains(string(enforcerOpen.Stderr), "failMode open continues") {
+		t.Fatalf("[failMode bundle open] = code %d stderr %q, want failMode open", enforcerOpen.Code, enforcerOpen.Stderr)
+	}
+
 	report = update("failMode: explicit open on guard/pre-bash", func(p *Policy) error {
 		p.Overrides = map[string]Rules{
 			"guard/pre-bash": {FailMode: FailOpen},
@@ -808,7 +911,7 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 		*p = Policy{}
 		return nil
 	})
-	f.assertUnchanged("after full matrix + runtime runs", baseline, "guard", "extra")
+	f.assertUnchanged("after full matrix + runtime runs", baseline)
 }
 
 // TestPolicyInvarianceAgyPreToolUseOverridePreservesAllClientFiles confirms

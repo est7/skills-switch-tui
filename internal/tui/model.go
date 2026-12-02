@@ -196,6 +196,7 @@ type Model struct {
 	keys              keyMap
 	showHelp          bool
 	showErrorPanel    bool
+	errorPanelOffset  int
 	discovering       bool
 	discoveries       []projection.UnmanagedSkill
 	updating          bool
@@ -319,6 +320,9 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.clampCursor()
+		if m.showErrorPanel {
+			m.scrollErrorPanel(0)
+		}
 		return m, nil
 	case updateFinishedMsg:
 		m.updating = false
@@ -450,14 +454,29 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateAdoptConfirm(key)
 	}
 	if m.showErrorPanel {
-		if key.String() == "e" || key.String() == "esc" {
+		switch key.String() {
+		case "e", "esc":
 			m.showErrorPanel = false
+			m.errorPanelOffset = 0
+		case "up", "k":
+			m.scrollErrorPanel(-1)
+		case "down", "j":
+			m.scrollErrorPanel(1)
+		case "pgup":
+			m.scrollErrorPanel(-m.errorPanelBodyCapacity())
+		case "pgdown":
+			m.scrollErrorPanel(m.errorPanelBodyCapacity())
+		case "home", "g":
+			m.errorPanelOffset = 0
+		case "end", "G":
+			m.scrollErrorPanel(len(m.errorPanelBodyLines()))
 		}
 		return m, nil
 	}
 	if key.String() == "e" {
 		if m.err != nil || len(m.notices) > 0 {
 			m.showErrorPanel = true
+			m.errorPanelOffset = 0
 		}
 		return m, nil
 	}
@@ -570,6 +589,7 @@ func (m Model) updateDiscover(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "e":
 		if m.err != nil {
 			m.showErrorPanel = true
+			m.errorPanelOffset = 0
 		}
 	}
 	return m, nil
@@ -1437,6 +1457,17 @@ func (m *Model) toggleAllClientsUserResource() {
 	m.status = m.translator.Text(key, resource.ID, compatibleCount)
 }
 
+func (m *Model) scrollErrorPanel(delta int) {
+	total := len(m.errorPanelBodyLines())
+	maxOffset := max(0, total-m.errorPanelBodyCapacity())
+	m.errorPanelOffset = max(0, min(m.errorPanelOffset+delta, maxOffset))
+}
+
+func (m Model) bundleSupportsClient(bundle hooks.Bundle, clientID client.ID) bool {
+	def, ok := m.catalog.Clients.Definition(clientID)
+	return ok && bundle.Supports(def.UserHooksAdapter)
+}
+
 func (m *Model) toggleHookBundleSelection() {
 	if m.hookBundlesErr != nil {
 		m.err = m.hookBundlesErr
@@ -1456,6 +1487,11 @@ func (m *Model) toggleHookBundleSelection() {
 	bundle := bundles[m.cursor]
 	clientID := clients[m.clientIndex]
 	state, err := m.hookBundleState(bundle.ID, clientID)
+	if !m.bundleSupportsClient(bundle, clientID) && (err != nil || state == hooks.BundleIncompatible) {
+		m.err = errors.New(m.translator.Text(i18n.ResourceIncompatible, bundle.ID, clientID))
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
 	if err != nil {
 		m.err = err
 		m.status = m.translator.Text(i18n.InspectProjectFailed)
@@ -1509,38 +1545,36 @@ func (m *Model) toggleAllClientsHookBundle() {
 	}
 	bundle := bundles[m.cursor]
 	clients := m.clientsForTab()
-	states := make(map[client.ID]hooks.BundleState, len(clients))
-	compatibleCount := 0
+	compatible := make([]client.ID, 0, len(clients))
 	enable := false
 	for _, clientID := range clients {
+		if !m.bundleSupportsClient(bundle, clientID) {
+			continue
+		}
 		state, err := m.hookBundleState(bundle.ID, clientID)
 		if err != nil {
 			m.err = err
 			m.status = m.translator.Text(i18n.InspectProjectFailed)
 			return
 		}
-		states[clientID] = state
 		if state == hooks.BundleIncompatible {
 			continue
 		}
-		compatibleCount++
+		compatible = append(compatible, clientID)
 		if state != hooks.BundleEnabled {
 			enable = true
 		}
 	}
-	if compatibleCount == 0 {
+	if len(compatible) == 0 {
 		m.status = m.translator.Text(i18n.NoCompatibleClients, bundle.ID)
 		return
 	}
-	operations := make([]hooks.BundleOperation, 0, compatibleCount)
-	for _, clientID := range clients {
-		state := states[clientID]
-		if state == hooks.BundleIncompatible {
-			continue
-		}
-		if (enable && state != hooks.BundleEnabled) || (!enable && state == hooks.BundleEnabled) {
-			operations = append(operations, hooks.BundleOperation{Bundle: bundle.ID, Client: clientID, Enabled: enable})
-		}
+	// Submit every compatible client (including cached-enabled ones) so
+	// BundleManager.Apply preflights every target fresh from disk and refuses
+	// the transaction if any peer drifted into conflict since cache build.
+	operations := make([]hooks.BundleOperation, 0, len(compatible))
+	for _, clientID := range compatible {
+		operations = append(operations, hooks.BundleOperation{Bundle: bundle.ID, Client: clientID, Enabled: enable})
 	}
 	manager, err := m.newHookBundleManager()
 	if err != nil {
@@ -1560,7 +1594,7 @@ func (m *Model) toggleAllClientsHookBundle() {
 	if enable {
 		key = i18n.EnabledHookBundleAllClients
 	}
-	m.applyHookBundleResultNotices(m.translator.Text(key, bundle.ID, compatibleCount), result)
+	m.applyHookBundleResultNotices(m.translator.Text(key, bundle.ID, len(compatible)), result)
 }
 
 func (m *Model) applyHookBundleResultNotices(baseStatus string, result hooks.ApplyResult) {
@@ -1854,19 +1888,29 @@ func (m Model) filteredHookBundles() []hooks.Bundle {
 }
 
 func (m Model) hookBundleMatchesFilter(bundle hooks.Bundle) bool {
+	hasEnabled := false
+	hasIssue := false
 	for _, clientID := range m.clientsForTab() {
 		state, err := m.hookBundleState(bundle.ID, clientID)
 		if err != nil {
-			return m.filter == filterIssues
+			hasIssue = true
+			continue
 		}
-		if m.filter == filterEnabled && state == hooks.BundleEnabled {
-			return true
-		}
-		if m.filter == filterIssues && state == hooks.BundleConflict {
-			return true
+		switch state {
+		case hooks.BundleEnabled:
+			hasEnabled = true
+		case hooks.BundleConflict:
+			hasIssue = true
 		}
 	}
-	return false
+	switch m.filter {
+	case filterEnabled:
+		return hasEnabled
+	case filterIssues:
+		return hasIssue
+	default:
+		return true
+	}
 }
 
 func (m Model) mcpNames() []string {

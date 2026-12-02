@@ -557,3 +557,226 @@ func TestHooksBundleTabInspectsWithoutPathAndFailsClosedOnMutate(t *testing.T) {
 		t.Fatal("Codex hooks.json changed despite missing runner program")
 	}
 }
+
+// TestHooksBundleTabAllClientsRefusesStaleCachedEnabledCodexDrift is the S4-1
+// regression test: when Codex was cached as enabled at TUI load time and then
+// drifted into conflict on disk, pressing `a` must still submit Codex to
+// BundleManager.Apply so the conflict aborts the whole transaction and writes
+// nothing to Claude, agy, or Pi.
+func TestHooksBundleTabAllClientsRefusesStaleCachedEnabledCodexDrift(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	f := newHooksTUIFixture(t)
+	manager, err := hooks.NewBundleManager(f.userHome, f.resources, client.DefaultRegistry(), f.program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Apply([]hooks.BundleOperation{{Bundle: "guard", Client: client.Codex, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open TUI while Codex is cleanly enabled (cached as BundleEnabled).
+	model := switchToHooksTab(f.newModel(t, f.program))
+	model = sendKey(model, tea.KeyPressMsg{Code: 's', Text: "s"})
+	model = sendKey(model, tea.KeyPressMsg{Code: 'j', Text: "j"}) // guard
+
+	// Drift Codex's projected PreToolUse entry on disk after the TUI built its cache.
+	rawCodex, err := os.ReadFile(f.codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(rawCodex, &root); err != nil {
+		t.Fatal(err)
+	}
+	hooksMap := root["hooks"].(map[string]any)
+	preTool := hooksMap["PreToolUse"].([]any)
+	managedGroup := preTool[1].(map[string]any)
+	managedHandler := managedGroup["hooks"].([]any)[0].(map[string]any)
+	managedHandler["statusMessage"] = "Drifted after TUI opened"
+	drifted, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTUITestFile(t, f.codexPath, string(drifted)+"\n", 0o644)
+
+	claudeBefore, err := os.ReadFile(f.claudePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Press `a`: must fail with *hooks.ConflictError and leave Claude/agy/Pi untouched.
+	model = sendKey(model, tea.KeyPressMsg{Code: 'a', Text: "a"})
+	var conflictErr *hooks.ConflictError
+	if !errors.As(model.err, &conflictErr) {
+		t.Fatalf("all-client toggle after Codex disk drift err = %v (status=%q), want *hooks.ConflictError", model.err, model.status)
+	}
+	if got, err := os.ReadFile(f.claudePath); err != nil || !bytes.Equal(got, claudeBefore) {
+		t.Fatal("Claude settings changed despite drifted Codex conflict")
+	}
+	if _, err := os.Lstat(filepath.Join(f.agyRoot, "skills-switch-guard")); !os.IsNotExist(err) {
+		t.Fatalf("agy plugin created despite drifted Codex conflict: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.piRoot, "skills-switch-guard.ts")); !os.IsNotExist(err) {
+		t.Fatalf("Pi extension link created despite drifted Codex conflict: %v", err)
+	}
+	if state, err := model.hookBundleState("guard", client.Codex); err != nil || state != hooks.BundleConflict {
+		t.Fatalf("refreshed Codex cache state = (%q, %v), want conflict", state, err)
+	}
+}
+
+// TestHooksBundleTabAllClientsIgnoresMalformedUnsupportedClientConfig is the
+// S4-2 regression test: an unreadable native config on a client the bundle has
+// no fragment for must not prevent `a` from enabling the bundle on its
+// compatible clients (matching `hooks bundle enable` CLI).
+func TestHooksBundleTabAllClientsIgnoresMalformedUnsupportedClientConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	f := newHooksTUIFixture(t)
+	writeTUITestFile(t, f.codexPath, "{ malformed\n", 0o644)
+
+	model := switchToHooksTab(f.newModel(t, f.program))
+	model = sendKey(model, tea.KeyPressMsg{Code: 's', Text: "s"})
+	// Cursor 0 is "claude-only", which declares only claude-json (no codex-json).
+	model = sendKey(model, tea.KeyPressMsg{Code: 'a', Text: "a"})
+	if model.err != nil {
+		t.Fatalf("all-client toggle of claude-only with malformed Codex config failed: %v", model.err)
+	}
+	manager, err := hooks.NewBundleManager(f.userHome, f.resources, client.DefaultRegistry(), f.program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := manager.State("claude-only", client.Claude)
+	if err != nil || state != hooks.BundleEnabled {
+		t.Fatalf("BundleManager.State(claude-only, claude) = (%q, %v), want enabled", state, err)
+	}
+}
+
+// TestHooksBundleTabEnabledFilterSurvivesEarlierClientReadError is the S4-3
+// regression test: an inspection error on an earlier client column (Codex) must
+// not hide a bundle that is enabled on a later client column (Claude) under
+// filterEnabled, while still surfacing it under filterIssues.
+func TestHooksBundleTabEnabledFilterSurvivesEarlierClientReadError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	f := newHooksTUIFixture(t)
+	manager, err := hooks.NewBundleManager(f.userHome, f.resources, client.DefaultRegistry(), f.program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Apply([]hooks.BundleOperation{{Bundle: "claude-only", Client: client.Claude, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	writeTUITestFile(t, f.codexPath, "{ malformed\n", 0o644)
+
+	model := switchToHooksTab(f.newModel(t, f.program))
+	model = sendKey(model, tea.KeyPressMsg{Code: 's', Text: "s"})
+
+	// Cycle filter to filterEnabled.
+	model = sendKey(model, tea.KeyPressMsg{Code: 'f', Text: "f"})
+	if model.filter != filterEnabled {
+		t.Fatalf("filter = %v, want filterEnabled", model.filter)
+	}
+	if view := ansi.Strip(model.View().Content); !strings.Contains(view, "claude-only") {
+		t.Fatalf("filterEnabled hid enabled Claude bundle due to malformed Codex column:\n%s", view)
+	}
+
+	// Cycle filter to filterIssues: malformed Codex column should also surface the row.
+	model = sendKey(model, tea.KeyPressMsg{Code: 'f', Text: "f"})
+	if model.filter != filterIssues {
+		t.Fatalf("filter = %v, want filterIssues", model.filter)
+	}
+	if view := ansi.Strip(model.View().Content); !strings.Contains(view, "claude-only") {
+		t.Fatalf("filterIssues missed malformed Codex column:\n%s", view)
+	}
+}
+
+// TestHooksBundleTabNoticesPanelShowsAllElevenCodexShiftsWithoutDroppingFirst
+// is the S4-5 regression test: disabling a Codex bundle that shifts 11 later
+// groups must never silently drop shift `1 -> 0` in the `e` detail panel, both
+// on a tall terminal (all 11 visible at once) and a short terminal (scrollable).
+func TestHooksBundleTabNoticesPanelShowsAllElevenCodexShiftsWithoutDroppingFirst(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	f := newHooksTUIFixture(t)
+	// Start Codex hooks.json empty so enabling guard places its PreToolUse group at index 0.
+	writeTUITestFile(t, f.codexPath, "{}\n", 0o644)
+	manager, err := hooks.NewBundleManager(f.userHome, f.resources, client.DefaultRegistry(), f.program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Apply([]hooks.BundleOperation{{Bundle: "guard", Client: client.Codex, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append 11 unmanaged PreToolUse groups after index 0 (indices 1..11).
+	rawCodex, err := os.ReadFile(f.codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(rawCodex, &root); err != nil {
+		t.Fatal(err)
+	}
+	hooksMap := root["hooks"].(map[string]any)
+	preTool := hooksMap["PreToolUse"].([]any)
+	for index := 1; index <= 11; index++ {
+		preTool = append(preTool, map[string]any{
+			"matcher": "Bash",
+			"hooks": []any{
+				map[string]any{"type": "command", "command": "/usr/local/bin/unmanaged-" + string(rune('a'+index-1))},
+			},
+		})
+	}
+	hooksMap["PreToolUse"] = preTool
+	encoded, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTUITestFile(t, f.codexPath, string(encoded)+"\n", 0o644)
+
+	model := switchToHooksTab(f.newModel(t, f.program))
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 120, Height: 80})
+	model = updated.(Model)
+	model = sendKey(model, tea.KeyPressMsg{Code: 's', Text: "s"})
+	model = sendKey(model, tea.KeyPressMsg{Code: 'j', Text: "j"}) // guard on codex
+	model = sendKey(model, tea.KeyPressMsg{Code: tea.KeySpace})
+	if model.err != nil {
+		t.Fatalf("disable guard failed: %v", model.err)
+	}
+	if len(model.notices) != 11 {
+		t.Fatalf("len(notices) = %d, want 11 (%v)", len(model.notices), model.notices)
+	}
+
+	// Tall 80-row terminal: every shift from 1 -> 0 through 11 -> 10 renders without dropping 1 -> 0.
+	model = sendKey(model, tea.KeyPressMsg{Code: 'e', Text: "e"})
+	if !model.showErrorPanel {
+		t.Fatal("e did not open notices panel")
+	}
+	tallCompact := modalCompactText(model.View().Content)
+	for _, want := range []string{"pre_tool_use:1->0", "pre_tool_use:2->1", "pre_tool_use:11->10"} {
+		if !strings.Contains(tallCompact, want) {
+			t.Fatalf("80-row notices panel dropped %q:\n%s", want, ansi.Strip(model.View().Content))
+		}
+	}
+
+	// Short 24-row terminal: first shift 1 -> 0 is visible at offset 0 with a
+	// scroll hint, and scrolling down reaches the last shift 11 -> 10.
+	updated, _ = model.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	model = updated.(Model)
+	topCompact := modalCompactText(model.View().Content)
+	if !strings.Contains(topCompact, "pre_tool_use:1->0") {
+		t.Fatalf("short notices panel missing first shift 1 -> 0 at top:\n%s", ansi.Strip(model.View().Content))
+	}
+	for range 60 {
+		model = sendKey(model, tea.KeyPressMsg{Code: 'j', Text: "j"})
+	}
+	bottomCompact := modalCompactText(model.View().Content)
+	if !strings.Contains(bottomCompact, "pre_tool_use:11->10") {
+		t.Fatalf("short notices panel did not scroll to last shift 11 -> 10:\n%s", ansi.Strip(model.View().Content))
+	}
+}

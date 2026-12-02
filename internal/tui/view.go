@@ -826,24 +826,65 @@ func (m Model) renderAdoptConfirmCard() string {
 	return m.modalCard(strings.Join(lines, "\n"))
 }
 
-func (m Model) renderErrorPanel() string {
-	var title string
+func (m Model) errorPanelItems() []string {
 	var items []string
 	if m.err != nil {
+		errItems := joinedErrorItems(m.err)
+		if len(errItems) > 10 {
+			errItems = errItems[len(errItems)-10:]
+		}
+		items = append(items, errItems...)
+	}
+	// Notices (such as Codex index-shift approvals and cleanup warnings) are
+	// never head-truncated; the panel pages/scrolls them so every shift stays visible.
+	items = append(items, m.notices...)
+	return items
+}
+
+func (m Model) errorPanelTextWidth() int {
+	// modalCard applies RoundedBorder (2 cols) and horizontal Padding(0, 2) (4 cols)
+	// inside modalInnerWidth(), so lines wider than modalInnerWidth()-6 double-wrap.
+	return max(12, m.modalInnerWidth()-6)
+}
+
+func (m Model) errorPanelBodyLines() []string {
+	width := m.errorPanelTextWidth()
+	items := m.errorPanelItems()
+	lines := make([]string, 0, len(items))
+	for index, item := range items {
+		item = strings.ReplaceAll(item, "\n", "; ")
+		wrapped := ansi.Wrap(fmt.Sprintf("%d. %s", index+1, item), width, "")
+		lines = append(lines, strings.Split(wrapped, "\n")...)
+	}
+	return lines
+}
+
+func (m Model) errorPanelBodyCapacity() int {
+	// Reserve header + footer + canvas vertical padding/joins (4) + modal
+	// border (2) + title/blank (2) + blank/hint (2) + optional scroll hint (1).
+	overhead := 4 + lipgloss.Height(m.renderHeader()) + lipgloss.Height(m.renderFooter()) + 7
+	return max(3, m.height-overhead)
+}
+
+func (m Model) renderErrorPanel() string {
+	var title string
+	if m.err != nil {
 		title = m.styles.error.Render(m.translator.Text(i18n.ErrorPanelTitle))
-		items = append(items, joinedErrorItems(m.err)...)
 	} else {
 		title = m.styles.accent.Render(m.translator.Text(i18n.NoticePanelTitle))
 	}
-	items = append(items, m.notices...)
-	if len(items) > 10 {
-		items = items[len(items)-10:]
-	}
-	width := max(12, m.modalInnerWidth())
+	body := m.errorPanelBodyLines()
+	width := m.errorPanelTextWidth()
 	lines := []string{title, ""}
-	for index, item := range items {
-		item = strings.ReplaceAll(item, "\n", "; ")
-		lines = append(lines, ansi.Wrap(fmt.Sprintf("%d. %s", index+1, item), width, ""))
+	capacity := m.errorPanelBodyCapacity()
+	if len(body) > capacity {
+		maxOffset := len(body) - capacity
+		start := max(0, min(m.errorPanelOffset, maxOffset))
+		end := start + capacity
+		lines = append(lines, body[start:end]...)
+		lines = append(lines, m.renderScrollHint(start, end, len(body), width))
+	} else {
+		lines = append(lines, body...)
 	}
 	lines = append(lines, "", m.styles.subtle.Render(m.translator.Text(i18n.ErrorPanelHint)))
 	return m.modalCard(strings.Join(lines, "\n"))

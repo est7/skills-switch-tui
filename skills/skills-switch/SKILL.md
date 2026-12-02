@@ -312,7 +312,7 @@ It refuses to overwrite an existing Skill and rejects invalid names. After scaff
 
 ## Manage User-global System Prompts
 
-System prompt operations are user-global. Skills have an explicit project/global scope; MCP servers, commands, and hooks are project-scoped:
+System prompt operations are user-global. Skills have an explicit project/global scope; MCP servers, commands, and legacy project hook files are project-scoped (user-global managed hook bundles are managed separately under `hooks bundle` and `hooks policy`):
 
 ```bash
 skills-switch prompt list --json
@@ -340,7 +340,7 @@ skills-switch agents enable <client>-only/<path> --client <client>
 skills-switch output-styles enable claude-only/<path> --client claude
 ```
 
-Commands and hooks are project-scoped. Agents and output styles are user-global; agents are model-specific and output styles currently have only a Claude adapter. All preserve unmanaged files. Do not create or remove target symlinks manually.
+Commands and legacy project hook files are project-scoped. Agents and output styles are user-global; agents are model-specific and output styles currently have only a Claude adapter. All preserve unmanaged files. Do not create or remove target symlinks manually.
 
 ## Manage User-global Hook Bundles and Policy
 
@@ -374,6 +374,7 @@ Follow these hook invariants:
 - Antigravity `PreToolUse` requires an explicit decision (`allow` grants permission) and has no proven native abstention, so plan-time validation rejects skip (`enabled: false`, `unattended: skip`, `repos`) and `failMode: open` for handlers bound to `agy PreToolUse`. Keep an explicit handler override (`--enabled true --unattended run --clear-repos --fail-mode closed`) when applying top-level skip or fail-open rules alongside an `agy PreToolUse` bundle.
 - Pi bundles receive native symlink enable or disable only; `policy.yaml` applies only to Pi callbacks declared in `piCallbacks` that call `skills-switch hooks run`.
 - `hooks run --client <id> <bundle>/<handler>` is the runner entry point invoked by native host hooks; do not invoke it as a management command.
+- In the interactive TUI, the `Hooks` tab defaults to legacy project hooks; press `s` to switch to user-global hook bundles across all user-hook clients (`Space` toggles the selected client, `a` toggles every compatible client, and policy edits remain in `hooks policy` or `policy.yaml`).
 
 ## Audit Client Hooks
 
