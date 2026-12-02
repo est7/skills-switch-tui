@@ -705,6 +705,12 @@ func localizeResourceCommands(command *cobra.Command, translator i18n.Translator
 					flag.Usage = translator.Text(i18n.HooksAuditClientFlag)
 				}
 				continue
+			case "run":
+				child.Short = translator.Text(i18n.HooksRunShort)
+				if flag := child.Flags().Lookup("client"); flag != nil {
+					flag.Usage = translator.Text(i18n.HooksRunClientFlag)
+				}
+				continue
 			}
 		} else {
 			switch command.Name() + "/" + child.Name() {

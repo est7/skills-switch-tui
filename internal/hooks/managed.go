@@ -1,9 +1,13 @@
 package hooks
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/est7/skills-switch-tui/internal/client"
 )
@@ -33,6 +37,56 @@ func managedCommand(command string, clientID client.ID) bool {
 	}
 	bundle, handler, ok := strings.Cut(fields[4], "/")
 	return ok && bundle != "" && handler != "" && !strings.Contains(handler, "/")
+}
+
+// runnerProgramName is the executable the stable runner command names.
+const runnerProgramName = "skills-switch"
+
+// RunnerProgram resolves the program the stable runner command names: the
+// absolute skills-switch on PATH, kept as PATH spells it. It is not
+// resolved through symlinks, so a Homebrew install keeps naming
+// /opt/homebrew/bin/skills-switch and survives `brew upgrade`, which
+// replaces the versioned Cellar directory the link points into.
+func RunnerProgram() (string, error) {
+	program, err := exec.LookPath(runnerProgramName)
+	if err != nil {
+		return "", fmt.Errorf("find %s on PATH: %w", runnerProgramName, err)
+	}
+	return program, CheckRunnerProgram(program)
+}
+
+// CheckRunnerProgram reports why program cannot be the runner command's
+// program: it must be an absolute path named skills-switch outside a
+// Homebrew Cellar, and must survive single quoting, which a quote or a
+// control character would break.
+func CheckRunnerProgram(program string) error {
+	switch {
+	case !filepath.IsAbs(program):
+		return fmt.Errorf("runner program %q must be an absolute path", program)
+	case filepath.Base(program) != runnerProgramName:
+		return fmt.Errorf("runner program %q must be named %s", program, runnerProgramName)
+	case strings.Contains(filepath.ToSlash(program), "/Cellar/"):
+		return fmt.Errorf("runner program %q is inside a Homebrew Cellar, which `brew upgrade` removes; put its bin link on PATH", program)
+	case strings.ContainsFunc(program, func(r rune) bool { return r == '\'' || unicode.IsControl(r) }):
+		return fmt.Errorf("runner program %q holds a quote or control character", program)
+	}
+	return nil
+}
+
+// RunnerCommand is the native command a projection writes for one handler
+// (spec §3.3): '<program>' hooks run --client <client> <bundle>/<handler>.
+// managedCommand recognizes exactly what it returns.
+func RunnerCommand(program string, clientID client.ID, bundle, handler string) (string, error) {
+	if err := CheckRunnerProgram(program); err != nil {
+		return "", err
+	}
+	if !idPattern.MatchString(bundle) || !idPattern.MatchString(handler) {
+		return "", fmt.Errorf("hook target %q must be <bundle>/<handler>", bundle+"/"+handler)
+	}
+	if strings.ContainsFunc(string(clientID), unicode.IsSpace) || clientID == "" {
+		return "", errors.New("client id must be one word")
+	}
+	return "'" + program + "' hooks run --client " + string(clientID) + " " + bundle + "/" + handler, nil
 }
 
 // splitProgram splits a shell command into its program, single-quoted or

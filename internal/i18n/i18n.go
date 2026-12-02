@@ -301,6 +301,8 @@ const (
 	MCPRemoveShort              Key = "mcp_remove_short"
 	HooksAuditShort             Key = "hooks_audit_short"
 	HooksAuditClientFlag        Key = "hooks_audit_client_flag"
+	HooksRunShort               Key = "hooks_run_short"
+	HooksRunClientFlag          Key = "hooks_run_client_flag"
 	ClientLacksUserHooks        Key = "client_lacks_user_hooks"
 	ProjectNotDirectory         Key = "project_not_directory"
 	HookEventHeader             Key = "hook_event_header"
@@ -608,6 +610,8 @@ var messages = map[Language]map[Key]string{
 		MCPRemoveShort:              "Remove an MCP server from the catalog",
 		HooksAuditShort:             "Audit every hook each client can run, read-only",
 		HooksAuditClientFlag:        "client to audit (repeatable; default every client with a user hook adapter)",
+		HooksRunShort:               "Run a hook bundle handler under policy.yaml (the command native hook config calls)",
+		HooksRunClientFlag:          "client whose native hook calls this command",
 		ClientLacksUserHooks:        "client %s has no user hook adapter",
 		ProjectNotDirectory:         "project %s is not a directory",
 		HookEventHeader:             "EVENT",
@@ -909,6 +913,8 @@ var messages = map[Language]map[Key]string{
 		MCPRemoveShort:              "从目录移除 MCP 服务器",
 		HooksAuditShort:             "只读审计各客户端可运行的全部 Hook",
 		HooksAuditClientFlag:        "要审计的客户端（可重复；默认所有具备用户 Hook 适配器的客户端）",
+		HooksRunShort:               "按 policy.yaml 运行 Hook bundle 的处理程序（原生 Hook 配置调用的命令）",
+		HooksRunClientFlag:          "调用此命令的原生 Hook 所属客户端",
 		ClientLacksUserHooks:        "客户端 %s 没有用户 Hook 适配器",
 		ProjectNotDirectory:         "项目 %s 不是目录",
 		HookEventHeader:             "事件",

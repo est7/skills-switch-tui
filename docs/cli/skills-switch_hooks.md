@@ -23,4 +23,5 @@ Manage project hook files and audit client hooks
 * [skills-switch hooks disable](skills-switch_hooks_disable.md)	 - Disable a project resource for selected clients
 * [skills-switch hooks enable](skills-switch_hooks_enable.md)	 - Enable a project resource for selected clients
 * [skills-switch hooks list](skills-switch_hooks_list.md)	 - List project resources and client state
+* [skills-switch hooks run](skills-switch_hooks_run.md)	 - Run a hook bundle handler under policy.yaml (the command native hook config calls)
 

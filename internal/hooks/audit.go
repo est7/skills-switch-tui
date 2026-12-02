@@ -232,13 +232,27 @@ func (a *audit) legacyProjections(definition client.Definition) {
 	a.add(items...)
 }
 
-// canonical resolves symlinks in path, or returns it cleaned when it cannot
-// be resolved, so macOS /var and /private/var aliases compare equal.
+// canonical resolves symlinks in path so macOS /var and /private/var
+// aliases compare equal. When path does not exist it resolves the deepest
+// ancestor that does and reattaches the rest, so a removed directory keeps
+// the alias its parent resolves to (as internal/projection canonicalPath).
 func canonical(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
+	clean := filepath.Clean(path)
+	var tail []string
+	for current := clean; ; {
+		if resolved, err := filepath.EvalSymlinks(current); err == nil {
+			for index := len(tail) - 1; index >= 0; index-- {
+				resolved = filepath.Join(resolved, tail[index])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return clean
+		}
+		tail = append(tail, filepath.Base(current))
+		current = parent
 	}
-	return filepath.Clean(path)
 }
 
 func within(path, root string) bool {
