@@ -1,6 +1,6 @@
 # skills-switch
 
-`skills-switch` manages mutually exclusive project or user-global Skills, project-local MCP servers, commands, and hooks, plus user-global agents, output styles, and system prompts from a central resource catalog. There is no per-project manifest to drift away from the real client files.
+`skills-switch` manages mutually exclusive project or user-global Skills, project-local MCP servers, commands, and hooks, plus user-global managed hook bundles (with `policy.yaml` and `hooks run`), agents, output styles, and system prompts from a central resource catalog. There is no per-project manifest to drift away from the real client files.
 
 The TUI is built with Bubble Tea v2, Bubbles v2, and Lip Gloss v2. Human-facing CLI and TUI text supports English and Simplified Chinese.
 
@@ -32,8 +32,11 @@ The default resource root is `~/.agents/resources`:
     │   ├── shared/              # available to every command-capable client
     │   └── codex-only/          # available only to Codex
     ├── hooks/
-    │   ├── shared/              # available to every hook-capable client
-    │   └── claude-only/         # available only to Claude
+    │   ├── .bundles/
+    │   │   ├── policy.yaml      # runtime policy for `hooks run` (never rewrites client configs)
+    │   │   └── <id>/            # bundle.yaml + per-adapter native fragments (user-global)
+    │   ├── shared/              # project-local hooks for every project-hook client
+    │   └── claude-only/         # project-local hooks for Claude only
     ├── agents/                  # user-global model-specific agent definitions
     ├── output-styles/           # user-global Claude output styles
     └── system-prompts/
@@ -63,7 +66,7 @@ The built-in client registry owns both project-local and user-global client adap
 | `agy` | `.agents/skills` (managed copy) | `~/.gemini/config/skills` | `.agents/mcp_config.json` | — | `.gemini/config/agents` | — | `.gemini/config/` (`AGENTS.md`) |
 | `pi` | — | — | — | — | — | — | — |
 
-Each built-in also declares where its native user-global hooks live, for the read-only `hooks audit`: `codex` `~/.codex/hooks.json` (`codex-json`), `claude` `~/.claude/settings.json` (`claude-json`), `agy` `~/.gemini/config/plugins` (`agy-plugin-dir`), and `pi` `~/.pi/agent/extensions` (`pi-extension`). So `hooks audit` covers `agy` and `pi` out of the box, while `hooks list|enable|disable` stays a project-local file projection for clients with a project hooks directory (`codex` and `claude` by default). Built-in `pi` declares nothing else; add its Skill, prompt, or project adapters in `resources/registry.yaml` as below.
+Each built-in also declares where its native user-global hooks live, driving both the read-only `hooks audit` and user-global managed hook bundles (`hooks bundle`): `codex` `~/.codex/hooks.json` (`codex-json`), `claude` `~/.claude/settings.json` (`claude-json`), `agy` `~/.gemini/config/plugins` (`agy-plugin-dir`), and `pi` `~/.pi/agent/extensions` (`pi-extension`). Legacy `hooks list|enable|disable` stays a project-local file projection for clients with a project hooks directory (`codex` and `claude` by default). Built-in `pi` declares nothing else; add its Skill, prompt, or project adapters in `resources/registry.yaml` as below.
 
 Antigravity (`agy`) ignores project-scope symlinks whose target resolves outside the workspace root, so enabling a project Skill for `agy` materializes a managed directory copy (carrying an internal `.skills-switch-managed.json` ownership and content-hash marker) under `.agents/skills/<name>`. Because `codex` and `agy` share `.agents/skills`, a managed copy is visible to both clients: enabling `codex` alone keeps a lightweight symlink (`agy` stays disabled), enabling `agy` upgrades a managed symlink to a copy (rejected if a peer sharing `.agents/skills`, such as `codex`, does not support the Skill or already has it configured globally — disable the peer's global projection first or use `--scope global --client agy`), and disabling or promoting `codex` alone on an existing shared copy is refused so `agy` is not silently wiped (include `--client agy`, or disable/promote `agy`, to remove the shared copy). `source update` refreshes clean copies automatically while refusing to overwrite locally edited copies (`conflict`). User-global `agy` Skills under `~/.gemini/config/skills` use symlinks and stay isolated from `~/.agents/skills` — remove any `~/.gemini/config/skills.json` entry bridging `~/.agents/skills` if you want `codex` and `agy` global Skills toggled independently.
 
@@ -149,9 +152,11 @@ skills-switch skills enable <skill-id> --client claude --client codex --scope gl
 skills-switch mcp import '{"mcpServers":{"context7":{"command":"npx","args":["-y","ctx7"]}}}'
 skills-switch mcp enable context7 --client claude
 
-# 6. project commands/hooks and a user-global system prompt
+# 6. project commands/hooks, user-global hook bundles, and a system prompt
 skills-switch commands enable shared/remember.md --client claude --client codex
 skills-switch hooks enable claude-only/audit.sh --client claude
+skills-switch hooks bundle enable guard
+skills-switch hooks policy set --unattended skip --scope guard/notify
 skills-switch prompt enable claude-prompt
 
 # 7. verify the project, or drive the same operations interactively
@@ -308,6 +313,12 @@ skills-switch commands disable shared/remember.md --client claude --client codex
 skills-switch hooks list
 skills-switch hooks enable claude-only/audit.sh --client claude
 skills-switch hooks disable claude-only/audit.sh --client claude
+skills-switch hooks bundle list
+skills-switch hooks bundle enable guard                          # all compatible user-hook clients
+skills-switch hooks bundle disable guard --client codex
+skills-switch hooks policy show
+skills-switch hooks policy set --enabled false --scope guard/notify
+skills-switch hooks policy unset --all --scope guard/notify
 skills-switch hooks audit             # read-only: every hook Claude Code, Codex, agy, and Pi can run
 skills-switch hooks audit --client codex --json
 skills-switch agents enable codex-only/reviewer.toml --client codex
@@ -331,6 +342,16 @@ Commands and hooks use the same scoped catalog convention: `shared/<path>` suppo
 
 `hooks audit` is separate from that projection and only reads. It reports every hook that Claude Code, Codex, Antigravity (`agy`), and Pi can run for the current user and project: user-global and project config, native plugins and packages (each with its version), and legacy `hooks enable` projections. Each row shows its client's native event, matcher, and handler type, an owner (`managed`, `external`, `native-plugin`, or `legacy-projection`), and a state (`enabled`, `disabled`, `gated` by project trust, or `unknown`) with the setting that caused it. Codex rows also carry their `[hooks.state]` trust key and status (`trusted`, `untrusted`, `modified`, `managed`, or `unknown`). The audit never runs a hook, writes a file, takes a lock, or touches the network, and it works on a home where `init` never ran. Project sources are read from `--project` exactly as given (nested directories included) or from the current directory. The human view names each hook's executable without its arguments, environment, or body; `--json` emits the full `{version, complete, sources, items, diagnostics}` report. The exit code is `0` when every source was read, `6` when an expected source could not be read or parsed (the full partial report still goes to stdout with `complete: false`), and `1` on a fatal error such as an unknown `--client` or a missing `--project` directory.
 
+User-global managed hook bundles live under `~/.agents/resources/hooks/.bundles/<id>/`. Each bundle holds a `bundle.yaml` declaring handlers (`id`, real `argv`, and `fallback: run|skip`) alongside native per-adapter fragments (`claude-json`, `codex-json`, `agy-plugin-dir`, `pi-extension`). There is no cross-client hook DSL and no marker keys injected into Claude or Codex JSON. Running `hooks bundle enable <id>` preflights every selected compatible client atomically and rewrites fragment commands into the absolute PATH-resolved, shell-quoted `skills-switch hooks run --client <id> <bundle>/<handler>` invocation:
+
+- Claude (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`) tail-append managed matcher groups into each event array, keeping sibling settings, unmanaged hooks, ordering, and native timeouts intact (omitted for the 600s default, `3`s on Codex `SessionEnd` and `Interrupt`).
+- Antigravity (`~/.gemini/config/plugins/skills-switch-<id>`) writes a managed plugin directory containing `.skills-switch-managed.json`, `plugin.json`, and the rewritten `hooks.json`.
+- Pi (`~/.pi/agent/extensions/skills-switch-<id>.ts`) projects a symlink to the bundle's extension file. Pi bundles support native enable and disable only; `policy.yaml` applies only to Pi callbacks that invoke `skills-switch hooks run` and are declared under `piCallbacks`.
+
+Rows that run a bundle's runner command with altered fields or duplicate entries are reported as `conflict`, and `hooks bundle enable|disable` refuses the entire transaction without touching any client config.
+
+Runtime behavior lives in `~/.agents/resources/hooks/.bundles/policy.yaml`, managed with `hooks policy [show|set|unset]`. Policy rules control `enabled`, `unattended` (`run` or `skip`), `repos` (`--include`, `--exclude`, `--clear-repos`), `timeout`, and `failMode` (`open` or `closed`) at top level, `<bundle>`, or `<bundle>/<handler>`. Every `hooks policy` edit writes only `policy.yaml` and never touches native client configs, so existing Codex `[hooks.state]` approvals and `trusted_hash` values stay valid across policy changes. Removing a bundle whose Codex group sits before another group shifts later group indices; `hooks bundle disable` and the TUI report every shifted `[hooks.state]` key (`<path>:<event>:<from> -> <to>`) because Codex keys approvals by index and `skills-switch` never rewrites `~/.codex/config.toml`. Because Antigravity `PreToolUse` requires an explicit decision (`allow` grants permission) and has no proven native abstention, plan-time validation rejects skip (`enabled: false`, `unattended: skip`, `repos`) and `failMode: open` on handlers bound to `agy PreToolUse`. Legacy project `hooks list|enable|disable` stays unchanged for project-local hook files.
+
 Each `<client>-prompt` directory is one atomic user-global group with its own model-specific source files. Do not share or symlink rules between model directories. A `tree` adapter, such as Claude, projects every Markdown file at its relative path. A `concat` adapter, such as Codex, builds the root entry followed by the remaining Markdown files in lexical path order into `~/.agents/generated/system-prompts/<group>/<entry>` and projects only that generated entry. Generated files carry source markers and must not be edited. `prompt build <group>` refreshes a concat output without changing enablement; `prompt enable` builds before linking. Editing a concat source makes an enabled group `stale` until rebuilt; `doctor` reports that state as an issue. Prompt commands do not require a Git project.
 
 Archived sources are hidden by default and reference-only:
@@ -348,11 +369,12 @@ skills-switch source list --archive
 | `↑` / `↓`, `j` / `k` | Navigate resource rows |
 | `←` / `→`, `h` / `l` | Select a client column |
 | `Space` | Toggle the selected resource or Skill source group for the selected client |
-| `a` | Toggle the selected Skill, source, MCP server, command, or hook for every compatible client atomically |
+| `a` | Toggle the selected Skill, source, MCP server, command, project hook, or global hook bundle for every compatible client atomically |
 | `b` | Build the selected concat system prompt (System Prompts tab only) |
-| `s` | Switch project/global scope (Skills tab only); `G` marks a project row locked by a global Skill |
+| `s` | Switch project/global scope on the Skills and Hooks tabs (`G` marks a project Skill locked by a global Skill; global Hooks shows user-global hook bundles across `codex`, `claude`, `agy`, and `pi`) |
 | `n` | New: on Skills, a menu to add a remote repo source or scaffold a local Skill; on MCP, paste a JSON server definition |
 | `d` | Delete the selected source, local Skill/group, or MCP server (two-step confirmation) |
+| `e` | Open error or notice details (including hook bundle conflicts, Codex index shifts, and cleanup warnings) |
 | `Enter` | Expand or collapse a Skill source |
 | `/` | Search the active resource tab |
 | `f` | Cycle all, enabled, issues, and Skill archive views |

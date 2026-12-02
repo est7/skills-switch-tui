@@ -9,6 +9,7 @@ import (
 
 	"github.com/est7/skills-switch-tui/internal/catalog"
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/hooks"
 	"github.com/est7/skills-switch-tui/internal/i18n"
 	"github.com/est7/skills-switch-tui/internal/mcp"
 	"github.com/est7/skills-switch-tui/internal/projection"
@@ -38,13 +39,19 @@ func runTUI(options *rootOptions) error {
 	for kind, managed := range runtime.userResources {
 		userResources[kind] = tui.UserResourceSet{Catalog: managed.catalog, Manager: managed.manager}
 	}
+	hookBundles, hookBundlesErr := hooks.LoadBundles(runtime.resources.Root)
 	model := tui.NewModel(runtime.catalog, runtime.projectRoot, runtime.projection, &runtime.manager, runtime.translator, tui.Resources{
 		MCPCatalog:    runtime.mcpCatalog,
 		MCPManager:    runtime.mcpManager,
 		Prompts:       runtime.prompts,
 		PromptManager: runtime.promptMgr,
 		UserResources: userResources,
-		UserHome:      runtime.userHome,
+		HookBundles: tui.HookBundleSet{
+			ResourcesRoot: runtime.resources.Root,
+			Bundles:       hookBundles,
+			LoadErr:       hookBundlesErr,
+		},
+		UserHome: runtime.userHome,
 	})
 	return tui.Run(model)
 }

@@ -1,6 +1,6 @@
 ---
 name: skills-switch
-description: Manage mutually exclusive project or user-global Skills, project MCP servers, commands, and hooks, plus user-global agents, output styles, and system prompts through the skills-switch CLI, and audit every hook Claude Code, Codex, Antigravity, and Pi can run. Use when the user asks to manage these resources for a project or user account, or to inspect which hooks are active.
+description: Manage mutually exclusive project or user-global Skills, project MCP servers, commands, and hooks, plus user-global managed hook bundles, hook policy, agents, output styles, and system prompts through the skills-switch CLI, and audit every hook Claude Code, Codex, Antigravity, and Pi can run. Use when the user asks to manage these resources for a project or user account, edit hook policy, or inspect which hooks are active.
 ---
 
 # Skills Switch
@@ -41,6 +41,8 @@ Use `skills-switch` as the only mutation boundary. Let it preserve unmanaged pro
    skills-switch --project "$PROJECT" mcp list --json
    skills-switch --project "$PROJECT" commands list --json
    skills-switch --project "$PROJECT" hooks list --json
+   skills-switch hooks bundle list --json
+   skills-switch hooks policy show --json
    skills-switch agents list --json
    skills-switch output-styles list --json
    skills-switch prompt list --json
@@ -310,7 +312,7 @@ It refuses to overwrite an existing Skill and rejects invalid names. After scaff
 
 ## Manage User-global System Prompts
 
-System prompt operations are user-global. Skills have an explicit project/global scope; MCP servers, commands, and hooks are project-scoped:
+System prompt operations are user-global. Skills have an explicit project/global scope; MCP servers, commands, and legacy project hook files are project-scoped (user-global managed hook bundles are managed separately under `hooks bundle` and `hooks policy`):
 
 ```bash
 skills-switch prompt list --json
@@ -338,7 +340,41 @@ skills-switch agents enable <client>-only/<path> --client <client>
 skills-switch output-styles enable claude-only/<path> --client claude
 ```
 
-Commands and hooks are project-scoped. Agents and output styles are user-global; agents are model-specific and output styles currently have only a Claude adapter. All preserve unmanaged files. Do not create or remove target symlinks manually.
+Commands and legacy project hook files are project-scoped. Agents and output styles are user-global; agents are model-specific and output styles currently have only a Claude adapter. All preserve unmanaged files. Do not create or remove target symlinks manually.
+
+## Manage User-global Hook Bundles and Policy
+
+Legacy `hooks list|enable|disable` manages project-local hook files only. User-global managed hook bundles live under `~/.agents/resources/hooks/.bundles/<id>/` (`bundle.yaml` plus per-adapter native fragments for `claude-json`, `codex-json`, `agy-plugin-dir`, and `pi-extension`) and are installed through one atomic transaction:
+
+```bash
+skills-switch hooks bundle list --json
+skills-switch hooks bundle enable <bundle-id> --json
+skills-switch hooks bundle enable <bundle-id> --client codex --client claude --json
+skills-switch hooks bundle disable <bundle-id> --json
+```
+
+`hooks bundle enable` rewrites each fragment command to the absolute PATH-resolved, shell-quoted `skills-switch hooks run --client <id> <bundle>/<handler>` command. Claude (`~/.claude/settings.json`) and Codex (`~/.codex/hooks.json`) tail-append managed matcher groups with native timeouts preserved (omitted 600s default, `3`s on Codex `SessionEnd` and `Interrupt`); Antigravity writes `~/.gemini/config/plugins/skills-switch-<id>` with `.skills-switch-managed.json`; Pi symlinks `~/.pi/agent/extensions/skills-switch-<id>.ts`. Never hand-edit managed rows inside client configs; modified or duplicate rows become `conflict` and block mutations.
+
+Use `hooks policy` for runtime changes instead of disabling and re-enabling bundles:
+
+```bash
+skills-switch hooks policy show --json
+skills-switch hooks policy show --scope <bundle> --json
+skills-switch hooks policy set --enabled false --scope <bundle>/<handler> --json
+skills-switch hooks policy set --unattended skip --timeout 15s --scope <bundle> --json
+skills-switch hooks policy set --include '/work/*' --exclude '/work/vendor' --json
+skills-switch hooks policy set --fail-mode closed --scope <bundle>/<handler> --json
+skills-switch hooks policy unset --all --scope <bundle>/<handler> --json
+```
+
+Follow these hook invariants:
+
+- `hooks policy set` and `hooks policy unset` edit only `~/.agents/resources/hooks/.bundles/policy.yaml` and never rewrite client config files, so existing Codex `[hooks.state]` approvals and `trusted_hash` values remain valid.
+- When `hooks bundle disable --json` returns non-empty `shifts[]`, report every shifted Codex `[hooks.state]` key (`<path>:<event>:<from> -> <to>`) to the user so they can re-approve the moved hooks in Codex. Never edit `~/.codex/config.toml` directly. Also report any non-empty `warnings[]`.
+- Antigravity `PreToolUse` requires an explicit decision (`allow` grants permission) and has no proven native abstention, so plan-time validation rejects skip (`enabled: false`, `unattended: skip`, `repos`) and `failMode: open` for handlers bound to `agy PreToolUse`. Keep an explicit handler override (`--enabled true --unattended run --clear-repos --fail-mode closed`) when applying top-level skip or fail-open rules alongside an `agy PreToolUse` bundle.
+- Pi bundles receive native symlink enable or disable only; `policy.yaml` applies only to Pi callbacks declared in `piCallbacks` that call `skills-switch hooks run`.
+- `hooks run --client <id> <bundle>/<handler>` is the runner entry point invoked by native host hooks; do not invoke it as a management command.
+- In the interactive TUI, the `Hooks` tab defaults to legacy project hooks; press `s` to switch to user-global hook bundles across all user-hook clients (`Space` toggles the selected client, `a` toggles every compatible client, and policy edits remain in `hooks policy` or `policy.yaml`).
 
 ## Audit Client Hooks
 
@@ -366,6 +402,8 @@ Run the nearest read command after each change:
 - MCP server projection or definition: `skills-switch --project "$PROJECT" mcp list --json`
 - Project command: `skills-switch --project "$PROJECT" commands list --json`
 - Project hook: `skills-switch --project "$PROJECT" hooks list --json`
+- User-global hook bundles: `skills-switch hooks bundle list --json`
+- Hook runtime policy: `skills-switch hooks policy show --json`
 - Hooks a client can run (read-only): `skills-switch --project "$PROJECT" hooks audit --json` (exit `6` means incomplete)
 - User-global agent: `skills-switch agents list --json`
 - User-global output style: `skills-switch output-styles list --json`
