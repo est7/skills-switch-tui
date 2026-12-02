@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.21.0] - 2026-12-02
+
+### Features
+
+- **hooks:** Add read-only `hooks audit` across Claude Code, Codex, Antigravity, and Pi, exiting 6 on an incomplete report
+- **hooks:** Add user-global managed hook bundles with `policy.yaml` runtime policy, the stable-command `hooks run` runner, and `piCallbacks` declarations for the Pi callbacks that invoke it
+- **hooks:** Project bundles into Claude and Codex tail-append JSON, Antigravity plugin directories, and Pi extension symlinks, preflighting every selected client before writing any
+- **cli:** Add `hooks bundle list|enable|disable` and `hooks policy show|set|unset` with English and Chinese output
+- **client:** Add the built-in `pi` client and registry-driven user hook adapters
+- **tui:** Toggle the Hooks tab between project hooks and global managed bundles
+
+### Bug Fixes
+
+- **hooks:** Decode each client's native hook shapes, trust entries, and plugin rules as the client itself does
+- **hooks:** Accept the matchers and counted repetitions Codex loads, and keep a matcher the audit cannot settle unknown instead of dropping its hook
+- **hooks:** Keep native bytes, symlinks, and Codex `[hooks.state]` approvals intact across enable and policy edits, rolling back earlier writes when a later client fails while leaving concurrent edits alone
+- **hooks:** Answer an unreadable payload by the handler's `failMode`, after the policy skips that do not depend on it
+- **hooks:** Warn which later Codex hook groups shift, and so need re-approval, when `hooks bundle disable` removes a group
+- **cli:** Keep secrets and terminal control characters out of the `hooks audit` human view
+- **source:** Discard the retirement commit error explicitly on projection retirement
+
 ## [v0.20.0] - 2026-11-25
 
 ### Features
