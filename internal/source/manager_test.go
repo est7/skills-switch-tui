@@ -220,9 +220,9 @@ func TestAddRejectsUnknownClientScopeBeforeGitMutation(t *testing.T) {
 	err := manager.Add(context.Background(), AddRequest{
 		Name:  "pi-tools",
 		URL:   "https://example.invalid/pi-tools.git",
-		Scope: "pi",
+		Scope: "cursor",
 	})
-	if err == nil || !strings.Contains(err.Error(), `unknown client "pi"`) {
+	if err == nil || !strings.Contains(err.Error(), `unknown client "cursor"`) {
 		t.Fatalf("Add() error = %v, want unknown client rejection", err)
 	}
 	if len(git.calls) != 0 {

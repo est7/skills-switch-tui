@@ -538,7 +538,7 @@ func TestChineseLanguageLocalizesResourceSelectionErrors(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "未知系统提示词组") {
 		t.Fatalf("prompt error = %v, want Chinese unknown-group error", err)
 	}
-	_, err = execute(t, "--lang", "zh", "--resources", resourceRoot, "source", "add", "https://example.invalid/repo.git", "--name", "repo", "--client", "pi")
+	_, err = execute(t, "--lang", "zh", "--resources", resourceRoot, "source", "add", "https://example.invalid/repo.git", "--name", "repo", "--client", "cursor")
 	if err == nil || !strings.Contains(err.Error(), "未知客户端") {
 		t.Fatalf("source error = %v, want Chinese unknown-client error", err)
 	}

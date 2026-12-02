@@ -3,6 +3,8 @@ package client
 import (
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -198,5 +200,93 @@ func TestRegistryValidatesProjectSkillsModeAndCanonicalizesRelativePaths(t *test
 		if d.ID == "custom" && d.ProjectSkillsDir != ".agents/skills" {
 			t.Fatalf("Definitions() did not preserve normalized path: %+v", d)
 		}
+	}
+}
+
+func TestRegistryBuiltinPiDeclaresOnlyUserHooks(t *testing.T) {
+	registry := DefaultRegistry()
+	if got, want := registry.IDs(), []ID{Codex, Claude, Agy, Pi}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("IDs() = %v, want %v", got, want)
+	}
+	for _, capability := range []Capability{
+		CapabilitySkills, CapabilityProjectSkills, CapabilityGlobalSkills, CapabilitySystemPrompts,
+		CapabilityCommands, CapabilityHooks, CapabilityAgents, CapabilityOutputStyles, CapabilityMCP,
+	} {
+		if registry.Supports(Pi, capability) {
+			t.Fatalf("built-in Pi unexpectedly supports %s", capability)
+		}
+		if got := registry.IDsFor(capability); slices.Contains(got, Pi) {
+			t.Fatalf("IDsFor(%s) = %v includes Pi", capability, got)
+		}
+	}
+	if got, want := registry.IDsFor(CapabilityUserHooks), []ID{Codex, Claude, Agy, Pi}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("IDsFor(user-hooks) = %v, want %v", got, want)
+	}
+}
+
+func TestRegistryExposesBuiltinUserHooksAdapters(t *testing.T) {
+	registry := DefaultRegistry()
+	for id, want := range map[ID]struct {
+		target  string
+		adapter UserHooksAdapter
+	}{
+		Codex:  {filepath.Join(".codex", "hooks.json"), UserHooksCodexJSON},
+		Claude: {filepath.Join(".claude", "settings.json"), UserHooksClaudeJSON},
+		Agy:    {filepath.Join(".gemini", "config", "plugins"), UserHooksAgyPluginDir},
+		Pi:     {filepath.Join(".pi", "agent", "extensions"), UserHooksPiExtension},
+	} {
+		target, adapter, err := registry.UserHooks("/tmp/home", id)
+		if err != nil {
+			t.Fatalf("UserHooks(%s): %v", id, err)
+		}
+		if target != filepath.Join("/tmp/home", want.target) || adapter != want.adapter {
+			t.Fatalf("UserHooks(%s) = %q %q, want %q %q", id, target, adapter, filepath.Join("/tmp/home", want.target), want.adapter)
+		}
+	}
+	if _, _, err := registry.UserHooks("/tmp/home", "cursor"); err == nil || !strings.Contains(err.Error(), `unknown client "cursor"`) {
+		t.Fatalf("UserHooks(cursor) error = %v, want unknown client", err)
+	}
+}
+
+func TestRegistryValidatesUserHooksAdapter(t *testing.T) {
+	tests := []struct {
+		name       string
+		definition Definition
+		want       string
+	}{
+		{"target without adapter", Definition{UserHooksTarget: ".x/hooks.json"}, "userHooksAdapter is required"},
+		{"adapter without target", Definition{ProjectSkillsDir: ".x/skills", UserHooksAdapter: UserHooksClaudeJSON}, "userHooksTarget is required"},
+		{"unknown adapter", Definition{UserHooksTarget: ".x/hooks.json", UserHooksAdapter: "yaml-hooks"}, `unknown userHooksAdapter "yaml-hooks"`},
+		{"escaping target", Definition{UserHooksTarget: "../shared/hooks.json", UserHooksAdapter: UserHooksCodexJSON}, "must stay inside the user home"},
+		{"absolute target", Definition{UserHooksTarget: "/etc/hooks.json", UserHooksAdapter: UserHooksCodexJSON}, "must stay inside the user home"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := NewRegistry(map[ID]Definition{"custom": test.definition})
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("NewRegistry() error = %v, want %q", err, test.want)
+			}
+		})
+	}
+
+	registry, err := NewRegistry(map[ID]Definition{
+		"hooks-only": {UserHooksTarget: "./.hooks-only//settings.json", UserHooksAdapter: UserHooksClaudeJSON},
+		Pi:           {UserHooksTarget: ".pi/agent/custom-extensions"},
+		Agy:          {UserHooksTarget: ".gemini/settings.json", UserHooksAdapter: UserHooksClaudeJSON},
+	})
+	if err != nil {
+		t.Fatalf("hooks-only client rejected: %v", err)
+	}
+	target, adapter, err := registry.UserHooks("/tmp/home", "hooks-only")
+	if err != nil || target != filepath.Join("/tmp/home", ".hooks-only", "settings.json") || adapter != UserHooksClaudeJSON {
+		t.Fatalf("hooks-only UserHooks = %q %q, %v", target, adapter, err)
+	}
+	target, adapter, err = registry.UserHooks("/tmp/home", Pi)
+	if err != nil || target != filepath.Join("/tmp/home", ".pi", "agent", "custom-extensions") || adapter != UserHooksPiExtension {
+		t.Fatalf("overridden Pi UserHooks = %q %q, %v; want the built-in adapter kept", target, adapter, err)
+	}
+	target, adapter, err = registry.UserHooks("/tmp/home", Agy)
+	if err != nil || target != filepath.Join("/tmp/home", ".gemini", "settings.json") || adapter != UserHooksClaudeJSON {
+		t.Fatalf("overridden Agy UserHooks = %q %q, %v; want both fields replaced", target, adapter, err)
 	}
 }
