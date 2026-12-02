@@ -69,8 +69,18 @@ func (it *Item) disable(cause Cause) {
 	it.DisabledBy = append(it.DisabledBy, cause)
 }
 
+// gate records that project trust keeps the client from loading the item.
+// An explicit disable still wins the state; the trust cause is kept beside
+// it, so every reason the item does not run is reported.
+func (it *Item) gate(cause Cause) {
+	if it.State != StateDisabled {
+		it.State = StateGated
+	}
+	it.DisabledBy = append(it.DisabledBy, cause)
+}
+
 // markUnknown records that the audit cannot tell whether the client loads
-// the item; it never overrides a known disable.
+// the item; it never overrides a known disable or gate.
 func (it *Item) markUnknown() {
 	if it.State == StateEnabled {
 		it.State = StateUnknown

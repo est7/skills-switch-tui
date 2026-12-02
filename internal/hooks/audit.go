@@ -30,8 +30,10 @@ type Options struct {
 type reader func(*audit, client.Definition)
 
 var readers = map[client.UserHooksAdapter]reader{
-	client.UserHooksClaudeJSON: readClaude,
-	client.UserHooksCodexJSON:  readCodex,
+	client.UserHooksClaudeJSON:   readClaude,
+	client.UserHooksCodexJSON:    readCodex,
+	client.UserHooksAgyPluginDir: readAgy,
+	client.UserHooksPiExtension:  readPi,
 }
 
 // Audit statically scans every selected client's hook sources. It returns an

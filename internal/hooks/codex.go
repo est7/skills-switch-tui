@@ -21,11 +21,14 @@ import (
 type codexConfig struct {
 	path     string
 	read     bool
+	absent   bool
 	features *bool
 	hooks    hookEvents
 	hooksErr error
 	state    map[string]codexHookState
 	plugins  map[string]codexPluginState
+	projects map[string]string
+	markers  []string
 }
 
 type codexHookState struct {
@@ -55,26 +58,161 @@ func readCodex(a *audit, definition client.Definition) {
 	userHooks, _, _ := a.options.Clients.UserHooks(a.options.UserHome, definition.ID)
 	codexHome := filepath.Dir(userHooks)
 	user := a.readCodexConfig(definition.ID, filepath.Join(codexHome, "config.toml"))
-	project := codexConfig{}
 	var items []Item
 	items = append(items, a.readCodexHooksFile(definition.ID, ScopeUser, userHooks)...)
 	items = append(items, a.codexInlineItems(definition.ID, ScopeUser, user)...)
-	if a.options.ProjectRoot != "" {
-		projectDir := filepath.Join(a.options.ProjectRoot, ".codex")
-		items = append(items, a.readCodexHooksFile(definition.ID, ScopeProject, filepath.Join(projectDir, "hooks.json"))...)
-		project = a.readCodexConfig(definition.ID, filepath.Join(projectDir, "config.toml"))
-		items = append(items, a.codexInlineItems(definition.ID, ScopeProject, project)...)
+	// Feature precedence runs from the user config up through every project
+	// layer Codex loads, the closest to the project winning.
+	configs := []codexConfig{user}
+	var layerItems [][]Item
+	var layerTrust []codexProjectTrust
+	for _, dir := range codexProjectDirs(a.options.ProjectRoot, user, codexHome) {
+		trust := codexTrustFor(dir, user)
+		dotCodex := filepath.Join(dir, ".codex")
+		config := a.readCodexConfig(definition.ID, filepath.Join(dotCodex, "config.toml"))
+		hooksDir, mapped := codexHooksFolder(dir)
+		layer := a.readCodexHooksFile(definition.ID, ScopeProject, filepath.Join(hooksDir, "hooks.json"))
+		declared := config
+		if mapped {
+			declared = a.readCodexConfig(definition.ID, filepath.Join(hooksDir, "config.toml"))
+		}
+		layer = append(layer, a.codexInlineItems(definition.ID, ScopeProject, declared)...)
+		if trust.trusted {
+			configs = append(configs, config)
+		}
+		layerItems = append(layerItems, layer)
+		layerTrust = append(layerTrust, trust)
 	}
-	items = append(items, a.readCodexPlugins(definition.ID, codexHome, user)...)
-	kill := codexFeatureKill(user, project)
-	for index := range items {
-		item := &items[index]
-		codexResolve(item, user)
-		if kill != nil {
-			item.disable(*kill)
+	plugins := a.readCodexPlugins(definition.ID, codexHome, user)
+	kill := codexFeatureKill(configs)
+	resolve := func(group []Item, trust *codexProjectTrust) []Item {
+		for index := range group {
+			item := &group[index]
+			codexResolve(item, user)
+			if kill != nil {
+				item.disable(*kill)
+			}
+			if trust != nil {
+				trust.apply(item)
+			}
+		}
+		return group
+	}
+	a.add(resolve(items, nil)...)
+	for index := range layerItems {
+		a.add(resolve(layerItems[index], &layerTrust[index])...)
+	}
+	a.add(resolve(plugins, nil)...)
+}
+
+// codexProjectDirs lists the directories whose .codex folder Codex 0.172.0
+// reads as project layers: from the project root (the nearest ancestor of
+// the project holding a project_root_markers entry, .git by default) down
+// to the project itself, lowest precedence first (config/src/loader/mod.rs
+// discover_project_layers). Without a marker only the project counts. A
+// .codex folder that is CODEX_HOME is the user layer, not a project one.
+func codexProjectDirs(project string, user codexConfig, codexHome string) []string {
+	if project == "" {
+		return nil
+	}
+	markers := user.markers
+	if markers == nil {
+		markers = []string{".git"}
+	}
+	stop := project
+	if root, ok := markerRoot(project, markers); ok {
+		stop = root
+	}
+	var dirs []string
+	for _, dir := range ancestors(project, stop) {
+		dotCodex := filepath.Join(dir, ".codex")
+		if !isDir(dotCodex) || canonical(dotCodex) == canonical(codexHome) {
+			continue
+		}
+		dirs = append([]string{dir}, dirs...)
+	}
+	return dirs
+}
+
+// codexHooksFolder is the .codex folder a project layer at dir takes its
+// hook declarations from. In a linked Git worktree Codex 0.172.0 keeps the
+// worktree layer's other settings, [features] and trust included, but reads
+// both hooks.json and inline config.toml hooks from the same relative
+// folder of the main checkout (config/src/loader/mod.rs
+// root_checkout_hooks_folder_for_dir, merge_root_checkout_project_hooks).
+// It reports whether the folder was mapped.
+func codexHooksFolder(dir string) (string, bool) {
+	own := filepath.Join(dir, ".codex")
+	checkout, ok := gitCheckoutRoot(dir)
+	if !ok {
+		return own, false
+	}
+	main := mainRepoRoot(checkout)
+	if main == checkout {
+		return own, false
+	}
+	relative, err := filepath.Rel(checkout, dir)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return own, false
+	}
+	return filepath.Join(main, relative, ".codex"), true
+}
+
+// codexProjectTrust is whether Codex loads a project .codex layer: its
+// hooks.json, inline hooks, and [features]. Codex 0.172.0 loads a project
+// layer only when its directory's [projects."<dir>"].trust_level in the user
+// config is "trusted" (codex-rs config/src/loader/mod.rs decision_for_dir).
+type codexProjectTrust struct {
+	known   bool
+	trusted bool
+	cause   Cause
+}
+
+func (t codexProjectTrust) apply(item *Item) {
+	switch {
+	case t.trusted:
+	case !t.known:
+		item.markUnknown()
+	default:
+		item.gate(t.cause)
+	}
+}
+
+// codexTrustFor looks up a layer directory's trust as Codex's
+// decision_for_dir does: the directory's key, then its project root's (the
+// nearest ancestor holding a project_root_markers entry, .git by default),
+// then the repository root's, which for a linked worktree is the main
+// checkout. Each key is tried as the canonical path, then as given.
+// Unreadable user config leaves trust unknown.
+func codexTrustFor(dir string, user codexConfig) codexProjectTrust {
+	if !user.read && !user.absent {
+		return codexProjectTrust{}
+	}
+	markers := user.markers
+	if markers == nil {
+		markers = []string{".git"}
+	}
+	dirs := []string{dir}
+	if root, ok := markerRoot(dir, markers); ok {
+		dirs = append(dirs, root)
+	}
+	if checkout, ok := gitCheckoutRoot(dir); ok {
+		dirs = append(dirs, mainRepoRoot(checkout))
+	}
+	for _, candidate := range dirs {
+		for _, key := range []string{canonical(candidate), filepath.Clean(candidate)} {
+			level, ok := user.projects[key]
+			if !ok {
+				continue
+			}
+			if level == "trusted" {
+				return codexProjectTrust{known: true, trusted: true}
+			}
+			return codexProjectTrust{known: true, cause: Cause{Setting: fmt.Sprintf("projects.%q.trust_level", key), Value: level, Path: user.path}}
 		}
 	}
-	a.add(items...)
+	key := canonical(dirs[len(dirs)-1])
+	return codexProjectTrust{known: true, cause: Cause{Setting: fmt.Sprintf("projects.%q.trust_level", key), Value: "unset", Path: user.path}}
 }
 
 // codexItems expands Codex hook events into items, each carrying the
@@ -388,18 +526,21 @@ func (a *audit) readCodexConfig(clientID client.ID, path string) codexConfig {
 	config := codexConfig{path: path}
 	data, state := a.readFile(clientID, "config", path, false)
 	if state != SourceRead {
+		config.absent = state == SourceAbsent
 		return config
 	}
 	var raw struct {
-		Features map[string]any            `toml:"features"`
-		Hooks    map[string]any            `toml:"hooks"`
-		Plugins  map[string]map[string]any `toml:"plugins"`
+		Features           map[string]any            `toml:"features"`
+		Hooks              map[string]any            `toml:"hooks"`
+		Plugins            map[string]map[string]any `toml:"plugins"`
+		Projects           map[string]map[string]any `toml:"projects"`
+		ProjectRootMarkers any                       `toml:"project_root_markers"`
 	}
 	if _, err := toml.Decode(string(data), &raw); err != nil {
 		a.source(clientID, "config", path, SourceError, fmt.Errorf("parse config: %w", err))
 		return config
 	}
-	if err := config.decode(raw.Features, raw.Hooks, raw.Plugins); err != nil {
+	if err := errors.Join(config.decode(raw.Features, raw.Hooks, raw.Plugins), config.decodeProjects(raw.Projects, raw.ProjectRootMarkers)); err != nil {
 		a.source(clientID, "config", path, SourceError, fmt.Errorf("parse config: %w", err))
 		return config
 	}
@@ -435,6 +576,39 @@ func (c *codexConfig) decode(features, hooks map[string]any, plugins map[string]
 		return fmt.Errorf("hooks: %w", err)
 	}
 	c.hooks, _, c.hooksErr = decodeCodexEvents(data)
+	return nil
+}
+
+// decodeProjects reads the project trust table and project_root_markers.
+// A trust_level must be "trusted" or "untrusted", as Codex's TrustLevel.
+func (c *codexConfig) decodeProjects(projects map[string]map[string]any, markers any) error {
+	c.projects = map[string]string{}
+	for key, project := range projects {
+		value, ok := project["trust_level"]
+		if !ok {
+			continue
+		}
+		level, isString := value.(string)
+		if !isString || (level != "trusted" && level != "untrusted") {
+			return fmt.Errorf("projects.%q.trust_level must be \"trusted\" or \"untrusted\"", key)
+		}
+		c.projects[key] = level
+	}
+	if markers == nil {
+		return nil
+	}
+	list, ok := markers.([]any)
+	if !ok {
+		return errors.New("project_root_markers must be a list of strings")
+	}
+	c.markers = []string{}
+	for _, marker := range list {
+		name, isString := marker.(string)
+		if !isString {
+			return errors.New("project_root_markers must be a list of strings")
+		}
+		c.markers = append(c.markers, name)
+	}
 	return nil
 }
 
@@ -660,9 +834,11 @@ func codexResolve(item *Item, user codexConfig) {
 }
 
 // codexFeatureKill returns the cause when [features].hooks switches every
-// hook off; a project config that sets it overrides the user config.
-func codexFeatureKill(user, project codexConfig) *Cause {
-	for _, config := range []codexConfig{project, user} {
+// hook off. configs run from the user config to the closest loaded project
+// layer; the last that sets it wins.
+func codexFeatureKill(configs []codexConfig) *Cause {
+	for index := len(configs) - 1; index >= 0; index-- {
+		config := configs[index]
 		if !config.read || config.features == nil {
 			continue
 		}

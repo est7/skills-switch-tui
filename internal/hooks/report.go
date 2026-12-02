@@ -115,11 +115,13 @@ type Item struct {
 }
 
 // ItemSource names the file an item was declared in and, for plugin or
-// package items, which plugin or package and version shipped it. Target is
-// the resolved SSOT path of a legacy projection link.
+// package items, which plugin or package and version shipped it. Hook is
+// the Antigravity named hook the handler belongs to. Target is the resolved
+// SSOT path of a legacy projection link.
 type ItemSource struct {
 	Kind    string `json:"kind"`
 	Path    string `json:"path"`
+	Hook    string `json:"hook,omitempty"`
 	Plugin  string `json:"plugin,omitempty"`
 	Package string `json:"package,omitempty"`
 	Version string `json:"version,omitempty"`
