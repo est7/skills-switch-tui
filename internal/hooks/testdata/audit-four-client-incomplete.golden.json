@@ -1,0 +1,595 @@
+{
+  "version": 1,
+  "complete": false,
+  "sources": [
+    {
+      "client": "codex",
+      "kind": "config",
+      "path": "<HOME>/.codex/config.toml",
+      "state": "read"
+    },
+    {
+      "client": "codex",
+      "kind": "hooks",
+      "path": "<HOME>/.codex/hooks.json",
+      "state": "read"
+    },
+    {
+      "client": "codex",
+      "kind": "config",
+      "path": "<PROJECT>/.codex/config.toml",
+      "state": "absent"
+    },
+    {
+      "client": "codex",
+      "kind": "hooks",
+      "path": "<PROJECT>/.codex/hooks.json",
+      "state": "read"
+    },
+    {
+      "client": "codex",
+      "kind": "legacy-projection",
+      "path": "<PROJECT>/.codex/hooks",
+      "state": "absent"
+    },
+    {
+      "client": "claude",
+      "kind": "settings",
+      "path": "<HOME>/.claude/settings.json",
+      "state": "read"
+    },
+    {
+      "client": "claude",
+      "kind": "settings",
+      "path": "<PROJECT>/.claude/settings.json",
+      "state": "read"
+    },
+    {
+      "client": "claude",
+      "kind": "settings",
+      "path": "<PROJECT>/.claude/settings.local.json",
+      "state": "absent"
+    },
+    {
+      "client": "claude",
+      "kind": "workspace-trust",
+      "path": "<HOME>/.claude.json",
+      "state": "read"
+    },
+    {
+      "client": "claude",
+      "kind": "installed-plugins",
+      "path": "<HOME>/.claude/plugins/installed_plugins.json",
+      "state": "read"
+    },
+    {
+      "client": "claude",
+      "kind": "plugin-manifest",
+      "path": "<HOME>/.claude/plugins/cache/market/bark-notify/0.3.0/.claude-plugin/plugin.json",
+      "state": "absent"
+    },
+    {
+      "client": "claude",
+      "kind": "plugin-hooks",
+      "path": "<HOME>/.claude/plugins/cache/market/bark-notify/0.3.0/hooks/hooks.json",
+      "state": "read"
+    },
+    {
+      "client": "claude",
+      "kind": "plugin-manifest",
+      "path": "<HOME>/.claude/plugins/cache/market/clarify/1.0.0/.claude-plugin/plugin.json",
+      "state": "absent"
+    },
+    {
+      "client": "claude",
+      "kind": "plugin-hooks",
+      "path": "<HOME>/.claude/plugins/cache/market/clarify/1.0.0/hooks/hooks.json",
+      "state": "read"
+    },
+    {
+      "client": "claude",
+      "kind": "plugin-manifest",
+      "path": "<HOME>/.claude/plugins/cache/market/tidy-chat/0.6.0/.claude-plugin/plugin.json",
+      "state": "absent"
+    },
+    {
+      "client": "claude",
+      "kind": "plugin-hooks",
+      "path": "<HOME>/.claude/plugins/cache/market/tidy-chat/0.6.0/hooks/hooks.json",
+      "state": "read"
+    },
+    {
+      "client": "claude",
+      "kind": "legacy-projection",
+      "path": "<PROJECT>/.claude/hooks",
+      "state": "read"
+    },
+    {
+      "client": "agy",
+      "kind": "config",
+      "path": "<HOME>/.gemini/config/config.json",
+      "state": "absent"
+    },
+    {
+      "client": "agy",
+      "kind": "hooks",
+      "path": "<HOME>/.gemini/config/hooks.json",
+      "state": "read"
+    },
+    {
+      "client": "agy",
+      "kind": "plugins",
+      "path": "<HOME>/.gemini/config/plugins",
+      "state": "read"
+    },
+    {
+      "client": "agy",
+      "kind": "plugin-manifest",
+      "path": "<HOME>/.gemini/config/plugins/broken/plugin.json",
+      "state": "read"
+    },
+    {
+      "client": "agy",
+      "kind": "plugin-hooks",
+      "path": "<HOME>/.gemini/config/plugins/broken/hooks.json",
+      "state": "error",
+      "error": "parse plugin-hooks: unexpected end of JSON input"
+    },
+    {
+      "client": "agy",
+      "kind": "plugin-manifest",
+      "path": "<HOME>/.gemini/config/plugins/me-guard/plugin.json",
+      "state": "read"
+    },
+    {
+      "client": "agy",
+      "kind": "plugin-hooks",
+      "path": "<HOME>/.gemini/config/plugins/me-guard/hooks.json",
+      "state": "read"
+    },
+    {
+      "client": "agy",
+      "kind": "plugin-registry",
+      "path": "<HOME>/.gemini/config/plugins.json",
+      "state": "absent"
+    },
+    {
+      "client": "agy",
+      "kind": "hooks",
+      "path": "<PROJECT>/.agents/hooks.json",
+      "state": "read"
+    },
+    {
+      "client": "agy",
+      "kind": "plugins",
+      "path": "<PROJECT>/.agents/plugins",
+      "state": "absent"
+    },
+    {
+      "client": "agy",
+      "kind": "plugin-registry",
+      "path": "<PROJECT>/.agents/plugins.json",
+      "state": "absent"
+    },
+    {
+      "client": "agy",
+      "kind": "workspace-trust",
+      "path": "<HOME>/.gemini/antigravity-cli/settings.json",
+      "state": "absent"
+    },
+    {
+      "client": "pi",
+      "kind": "settings",
+      "path": "<HOME>/.pi/agent/settings.json",
+      "state": "read"
+    },
+    {
+      "client": "pi",
+      "kind": "settings",
+      "path": "<PROJECT>/.pi/settings.json",
+      "state": "absent"
+    },
+    {
+      "client": "pi",
+      "kind": "extensions",
+      "path": "<PROJECT>/.pi/extensions",
+      "state": "read"
+    },
+    {
+      "client": "pi",
+      "kind": "extensions",
+      "path": "<HOME>/.pi/agent/extensions",
+      "state": "read"
+    },
+    {
+      "client": "pi",
+      "kind": "project-trust",
+      "path": "<HOME>/.pi/agent/trust.json",
+      "state": "absent"
+    }
+  ],
+  "items": [
+    {
+      "client": "codex",
+      "scope": "user",
+      "source": {
+        "kind": "hooks",
+        "path": "<HOME>/.codex/hooks.json"
+      },
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "codex-trusted",
+      "owner": "external",
+      "state": "enabled",
+      "trust": {
+        "key": "<HOME>/.codex/hooks.json:pre_tool_use:0:0",
+        "status": "trusted"
+      }
+    },
+    {
+      "client": "codex",
+      "scope": "user",
+      "source": {
+        "kind": "hooks",
+        "path": "<HOME>/.codex/hooks.json"
+      },
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "position": {
+        "group": 1,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "codex-untrusted",
+      "owner": "external",
+      "state": "enabled",
+      "trust": {
+        "key": "<HOME>/.codex/hooks.json:pre_tool_use:1:0",
+        "status": "untrusted"
+      }
+    },
+    {
+      "client": "codex",
+      "scope": "user",
+      "source": {
+        "kind": "hooks",
+        "path": "<HOME>/.codex/hooks.json"
+      },
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "position": {
+        "group": 2,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "codex-modified",
+      "owner": "external",
+      "state": "enabled",
+      "trust": {
+        "key": "<HOME>/.codex/hooks.json:pre_tool_use:2:0",
+        "status": "modified"
+      }
+    },
+    {
+      "client": "codex",
+      "scope": "project",
+      "source": {
+        "kind": "hooks",
+        "path": "<PROJECT>/.codex/hooks.json"
+      },
+      "event": "Stop",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "codex-project",
+      "owner": "external",
+      "state": "gated",
+      "disabledBy": [
+        {
+          "setting": "projects.\"<PROJECT>\".trust_level",
+          "value": "unset",
+          "path": "<HOME>/.codex/config.toml"
+        }
+      ],
+      "trust": {
+        "key": "<PROJECT>/.codex/hooks.json:stop:0:0",
+        "status": "untrusted"
+      }
+    },
+    {
+      "client": "claude",
+      "scope": "user",
+      "source": {
+        "kind": "settings",
+        "path": "<HOME>/.claude/settings.json"
+      },
+      "event": "PreToolUse",
+      "matcher": "Bash",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "TOKEN=s3cret notify --key s3cret",
+      "owner": "external",
+      "state": "enabled"
+    },
+    {
+      "client": "claude",
+      "scope": "user",
+      "source": {
+        "kind": "settings",
+        "path": "<HOME>/.claude/settings.json"
+      },
+      "event": "Stop",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "<HOME>/bin/tripwire",
+      "timeout": 5,
+      "owner": "external",
+      "state": "enabled"
+    },
+    {
+      "client": "claude",
+      "scope": "project",
+      "source": {
+        "kind": "settings",
+        "path": "<PROJECT>/.claude/settings.json"
+      },
+      "event": "Stop",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "claude-project",
+      "owner": "external",
+      "state": "gated",
+      "disabledBy": [
+        {
+          "setting": "projects[\"<PROJECT>\"].hasTrustDialogAccepted",
+          "value": "unset",
+          "path": "<HOME>/.claude.json"
+        }
+      ]
+    },
+    {
+      "client": "claude",
+      "scope": "plugin",
+      "source": {
+        "kind": "plugin-hooks",
+        "path": "<HOME>/.claude/plugins/cache/market/bark-notify/0.3.0/hooks/hooks.json",
+        "plugin": "bark-notify@market",
+        "version": "0.3.0"
+      },
+      "event": "PermissionRequest",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "bark permission",
+      "timeout": 8,
+      "owner": "native-plugin",
+      "state": "enabled"
+    },
+    {
+      "client": "claude",
+      "scope": "plugin",
+      "source": {
+        "kind": "plugin-hooks",
+        "path": "<HOME>/.claude/plugins/cache/market/clarify/1.0.0/hooks/hooks.json",
+        "plugin": "clarify@market",
+        "version": "1.0.0"
+      },
+      "event": "Stop",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "clarify-stop",
+      "owner": "native-plugin",
+      "state": "disabled",
+      "disabledBy": [
+        {
+          "setting": "enabledPlugins[\"clarify@market\"]",
+          "value": "false",
+          "path": "<HOME>/.claude/settings.json"
+        }
+      ]
+    },
+    {
+      "client": "claude",
+      "scope": "plugin",
+      "source": {
+        "kind": "plugin-hooks",
+        "path": "<HOME>/.claude/plugins/cache/market/tidy-chat/0.6.0/hooks/hooks.json",
+        "plugin": "tidy-chat@market",
+        "version": "0.6.0"
+      },
+      "event": "unknown",
+      "type": "module",
+      "command": "./register.tsx",
+      "owner": "native-plugin",
+      "state": "enabled"
+    },
+    {
+      "client": "claude",
+      "scope": "project",
+      "source": {
+        "kind": "legacy-projection",
+        "path": "<PROJECT>/.claude/hooks/guard.sh",
+        "target": "<RESOURCES>/hooks/shared/guard.sh"
+      },
+      "event": "unknown",
+      "type": "command",
+      "owner": "legacy-projection",
+      "state": "enabled"
+    },
+    {
+      "client": "agy",
+      "scope": "user",
+      "source": {
+        "kind": "hooks",
+        "path": "<HOME>/.gemini/config/hooks.json",
+        "hook": "rex"
+      },
+      "event": "SessionStart",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "<HOME>/bin/tripwire",
+      "owner": "external",
+      "state": "enabled"
+    },
+    {
+      "client": "agy",
+      "scope": "user",
+      "source": {
+        "kind": "hooks",
+        "path": "<HOME>/.gemini/config/hooks.json",
+        "hook": "safety"
+      },
+      "event": "PreToolUse",
+      "matcher": "run_command",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "./safety.sh",
+      "owner": "external",
+      "state": "disabled",
+      "disabledBy": [
+        {
+          "setting": "\"safety\".enabled",
+          "value": "false",
+          "path": "<HOME>/.gemini/config/hooks.json"
+        }
+      ]
+    },
+    {
+      "client": "agy",
+      "scope": "plugin",
+      "source": {
+        "kind": "plugin-hooks",
+        "path": "<HOME>/.gemini/config/plugins/me-guard/hooks.json",
+        "hook": "me-guard",
+        "plugin": "me-guard",
+        "version": "1.0.0"
+      },
+      "event": "PreToolUse",
+      "matcher": "run_command",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "me hook pretooluse",
+      "owner": "native-plugin",
+      "state": "enabled"
+    },
+    {
+      "client": "agy",
+      "scope": "project",
+      "source": {
+        "kind": "hooks",
+        "path": "<PROJECT>/.agents/hooks.json",
+        "hook": "workspace"
+      },
+      "event": "Stop",
+      "position": {
+        "group": 0,
+        "handler": 0
+      },
+      "type": "command",
+      "command": "agy-project",
+      "owner": "external",
+      "state": "gated",
+      "disabledBy": [
+        {
+          "setting": "trustedWorkspaces",
+          "value": "unset",
+          "path": "<HOME>/.gemini/antigravity-cli/settings.json"
+        }
+      ]
+    },
+    {
+      "client": "pi",
+      "scope": "user",
+      "source": {
+        "kind": "extensions",
+        "path": "<HOME>/.pi/agent/extensions/guard.ts"
+      },
+      "event": "unknown",
+      "type": "module",
+      "owner": "external",
+      "state": "enabled"
+    },
+    {
+      "client": "pi",
+      "scope": "user",
+      "source": {
+        "kind": "extensions",
+        "path": "<HOME>/.pi/agent/extensions/rtk.ts"
+      },
+      "event": "unknown",
+      "type": "module",
+      "owner": "external",
+      "state": "disabled",
+      "disabledBy": [
+        {
+          "setting": "extensions",
+          "value": "!rtk.ts",
+          "path": "<HOME>/.pi/agent/settings.json"
+        }
+      ]
+    },
+    {
+      "client": "pi",
+      "scope": "project",
+      "source": {
+        "kind": "extensions",
+        "path": "<PROJECT>/.pi/extensions/pi-project.ts"
+      },
+      "event": "unknown",
+      "type": "module",
+      "owner": "external",
+      "state": "gated",
+      "disabledBy": [
+        {
+          "setting": "\"<PROJECT>\"",
+          "value": "unset",
+          "path": "<HOME>/.pi/agent/trust.json"
+        }
+      ]
+    }
+  ],
+  "diagnostics": [
+    {
+      "client": "codex",
+      "code": "plugin-missing",
+      "path": "<HOME>/.codex/plugins/cache/nowhere/missing",
+      "message": "plugin missing@nowhere is configured but not cached"
+    },
+    {
+      "client": "claude",
+      "code": "cache-only-version",
+      "path": "<HOME>/.claude/plugins/cache/market/tidy-chat/0.5.0",
+      "message": "plugin tidy-chat@market version 0.5.0 is cached but not installed; Claude Code does not load it"
+    }
+  ]
+}

@@ -16,6 +16,9 @@ func newUserResourceCommand(options *rootOptions, descriptor userresource.Descri
 	command.AddCommand(newUserResourceListCommand(options, descriptor))
 	command.AddCommand(newUserResourceToggleCommand(options, descriptor, true))
 	command.AddCommand(newUserResourceToggleCommand(options, descriptor, false))
+	if descriptor.Kind == userresource.KindHook {
+		command.AddCommand(newHooksAuditCommand(options))
+	}
 	return command
 }
 

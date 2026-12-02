@@ -42,7 +42,7 @@ var descriptors = []Descriptor{
 		Kind:           KindHook,
 		Directory:      "hooks",
 		Command:        "hooks",
-		CommandSummary: "Manage project hook files",
+		CommandSummary: "Manage project hook files and audit client hooks",
 		Capability:     client.CapabilityHooks,
 		TargetScope:    TargetProject,
 		BootstrapScope: "shared",

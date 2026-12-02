@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -18,8 +19,11 @@ func main() {
 	// after the user gave up.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := cli.NewRootCommand(version).ExecuteContext(ctx); err != nil {
+	err := cli.NewRootCommand(version).ExecuteContext(ctx)
+	var exit *cli.ExitError
+	if err != nil && !errors.As(err, &exit) {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
 	}
+	stop()
+	os.Exit(cli.ExitCode(err))
 }

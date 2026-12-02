@@ -23,5 +23,5 @@ skills-switch hooks list [flags]
 
 ### SEE ALSO
 
-* [skills-switch hooks](skills-switch_hooks.md)	 - Manage project hook files
+* [skills-switch hooks](skills-switch_hooks.md)	 - Manage project hook files and audit client hooks
 

@@ -299,6 +299,22 @@ const (
 	MCPImportNameFlag           Key = "mcp_import_name_flag"
 	MCPImportNameRequired       Key = "mcp_import_name_required"
 	MCPRemoveShort              Key = "mcp_remove_short"
+	HooksAuditShort             Key = "hooks_audit_short"
+	HooksAuditClientFlag        Key = "hooks_audit_client_flag"
+	ClientLacksUserHooks        Key = "client_lacks_user_hooks"
+	ProjectNotDirectory         Key = "project_not_directory"
+	HookEventHeader             Key = "hook_event_header"
+	HookTypeHeader              Key = "hook_type_header"
+	HookOwnerHeader             Key = "hook_owner_header"
+	HookTrustHeader             Key = "hook_trust_header"
+	HookErrorHeader             Key = "hook_error_header"
+	HookCodeHeader              Key = "hook_code_header"
+	HookMessageHeader           Key = "hook_message_header"
+	HooksAuditNoHooks           Key = "hooks_audit_no_hooks"
+	HooksAuditSourceErrors      Key = "hooks_audit_source_errors"
+	HooksAuditDiagnostics       Key = "hooks_audit_diagnostics"
+	HooksAuditSummary           Key = "hooks_audit_summary"
+	HooksAuditIncomplete        Key = "hooks_audit_incomplete"
 )
 
 type Translator struct {
@@ -437,7 +453,7 @@ var messages = map[Language]map[Key]string{
 		PromptBuildFailed:           "Prompt build failed",
 		PromptBuildUnavailable:      "%s uses tree projection and does not need a build",
 		CommandsCommandShort:        "Manage project command files",
-		HooksCommandShort:           "Manage project hook files",
+		HooksCommandShort:           "Manage project hook files and audit client hooks",
 		AgentsCommandShort:          "Manage user-global agent files",
 		OutputStylesCommandShort:    "Manage user-global output style files",
 		ProjectResourceListShort:    "List project resources and client state",
@@ -590,6 +606,22 @@ var messages = map[Language]map[Key]string{
 		MCPImportNameFlag:           "server name for a bare (unkeyed) object",
 		MCPImportNameRequired:       "a bare MCP object needs --name",
 		MCPRemoveShort:              "Remove an MCP server from the catalog",
+		HooksAuditShort:             "Audit every hook each client can run, read-only",
+		HooksAuditClientFlag:        "client to audit (repeatable; default every client with a user hook adapter)",
+		ClientLacksUserHooks:        "client %s has no user hook adapter",
+		ProjectNotDirectory:         "project %s is not a directory",
+		HookEventHeader:             "EVENT",
+		HookTypeHeader:              "TYPE",
+		HookOwnerHeader:             "OWNER",
+		HookTrustHeader:             "TRUST",
+		HookErrorHeader:             "ERROR",
+		HookCodeHeader:              "CODE",
+		HookMessageHeader:           "MESSAGE",
+		HooksAuditNoHooks:           "no hooks",
+		HooksAuditSourceErrors:      "Source errors",
+		HooksAuditDiagnostics:       "Diagnostics",
+		HooksAuditSummary:           "%d hook(s): %d enabled, %d disabled, %d gated, %d unknown",
+		HooksAuditIncomplete:        "Incomplete: %d source(s) could not be read; hooks they declare are missing above",
 	},
 	Chinese: {
 		Ready:                       "就绪",
@@ -722,7 +754,7 @@ var messages = map[Language]map[Key]string{
 		PromptBuildFailed:           "提示词构建失败",
 		PromptBuildUnavailable:      "%s 使用 tree 投影，不需要构建",
 		CommandsCommandShort:        "管理项目级命令文件",
-		HooksCommandShort:           "管理项目级 Hook 文件",
+		HooksCommandShort:           "管理项目级 Hook 文件并审计客户端 Hook",
 		AgentsCommandShort:          "管理用户级 Agent 文件",
 		OutputStylesCommandShort:    "管理用户级输出样式文件",
 		ProjectResourceListShort:    "列出项目级资源及客户端状态",
@@ -875,6 +907,22 @@ var messages = map[Language]map[Key]string{
 		MCPImportNameFlag:           "为裸(无键)对象指定服务器名称",
 		MCPImportNameRequired:       "裸 MCP 对象需要 --name",
 		MCPRemoveShort:              "从目录移除 MCP 服务器",
+		HooksAuditShort:             "只读审计各客户端可运行的全部 Hook",
+		HooksAuditClientFlag:        "要审计的客户端（可重复；默认所有具备用户 Hook 适配器的客户端）",
+		ClientLacksUserHooks:        "客户端 %s 没有用户 Hook 适配器",
+		ProjectNotDirectory:         "项目 %s 不是目录",
+		HookEventHeader:             "事件",
+		HookTypeHeader:              "类型",
+		HookOwnerHeader:             "归属",
+		HookTrustHeader:             "信任",
+		HookErrorHeader:             "错误",
+		HookCodeHeader:              "代码",
+		HookMessageHeader:           "信息",
+		HooksAuditNoHooks:           "无 Hook",
+		HooksAuditSourceErrors:      "来源错误",
+		HooksAuditDiagnostics:       "诊断",
+		HooksAuditSummary:           "共 %d 个 Hook：%d 个启用、%d 个停用、%d 个受信任门控、%d 个未知",
+		HooksAuditIncomplete:        "不完整：%d 个来源无法读取，上表缺少它们声明的 Hook",
 	},
 }
 
