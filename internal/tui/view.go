@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/est7/skills-switch-tui/internal/catalog"
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/hooks"
 	"github.com/est7/skills-switch-tui/internal/i18n"
 	"github.com/est7/skills-switch-tui/internal/projection"
 	"github.com/est7/skills-switch-tui/internal/systemprompt"
@@ -158,6 +159,9 @@ func (m Model) renderFilterLine() string {
 }
 
 func (m Model) renderTable() string {
+	if m.showingHookBundles() {
+		return m.styles.panel.Width(m.contentWidth()).Render(m.renderHookBundleTable())
+	}
 	if isUserResourceTab(m.tab) {
 		return m.styles.panel.Width(m.contentWidth()).Render(m.renderUserResourceTable())
 	}
@@ -195,6 +199,41 @@ func (m Model) renderUserResourceTable() string {
 			return "·", m.styles.incompatible
 		case userresource.StateBroken:
 			return "×", m.styles.issue
+		default:
+			return "!", m.styles.issue
+		}
+	})
+}
+
+func (m Model) renderHookBundleTable() string {
+	if m.hookBundlesErr != nil && len(m.hookBundles) == 0 {
+		clientStart, clientEnd := m.visibleClientRange()
+		visibleClientCount := clientEnd - clientStart
+		tableWidth := m.tableWidth()
+		labelWidth := max(16, tableWidth-2-clientColumnWidth*visibleClientCount)
+		header := m.styles.tableHeader.Width(tableWidth).Render(
+			"  " + lipgloss.NewStyle().Width(labelWidth).Background(m.styles.tableHeader.GetBackground()).Render(m.translator.Text(i18n.HooksBundleHeader)) + m.renderClientHeaders(clientStart, clientEnd),
+		)
+		message := truncate(m.translator.Text(i18n.HookBundlesLoadFailed)+": "+strings.ReplaceAll(m.hookBundlesErr.Error(), "\n", "; "), max(16, tableWidth-4))
+		return header + "\n" + m.styles.issue.Padding(1, 2).Render(message)
+	}
+	bundles := m.filteredHookBundles()
+	labels := make([]string, len(bundles))
+	for index, bundle := range bundles {
+		labels[index] = bundle.ID
+	}
+	return m.renderResourceTableWithHeader(m.translator.Text(i18n.HooksBundleHeader), labels, func(name string, clientID catalog.Client) (string, lipgloss.Style) {
+		state, err := m.hookBundleState(name, clientID)
+		if err != nil {
+			return "!", m.styles.issue
+		}
+		switch state {
+		case hooks.BundleEnabled:
+			return "●", m.styles.enabled
+		case hooks.BundleDisabled:
+			return "○", m.styles.disabled
+		case hooks.BundleIncompatible:
+			return "·", m.styles.incompatible
 		default:
 			return "!", m.styles.issue
 		}
@@ -348,12 +387,16 @@ func (m Model) promptState(group systemprompt.Group) string {
 }
 
 func (m Model) renderResourceTable(labels []string, cell func(string, catalog.Client) (string, lipgloss.Style)) string {
+	return m.renderResourceTableWithHeader(m.translator.Text(i18n.ResourceHeader), labels, cell)
+}
+
+func (m Model) renderResourceTableWithHeader(headerLabel string, labels []string, cell func(string, catalog.Client) (string, lipgloss.Style)) string {
 	clientStart, clientEnd := m.visibleClientRange()
 	visibleClientCount := clientEnd - clientStart
 	tableWidth := m.tableWidth()
 	labelWidth := max(16, tableWidth-2-clientColumnWidth*visibleClientCount)
 	header := m.styles.tableHeader.Width(tableWidth).Render(
-		"  " + lipgloss.NewStyle().Width(labelWidth).Background(m.styles.tableHeader.GetBackground()).Render(m.translator.Text(i18n.ResourceHeader)) + m.renderClientHeaders(clientStart, clientEnd),
+		"  " + lipgloss.NewStyle().Width(labelWidth).Background(m.styles.tableHeader.GetBackground()).Render(headerLabel) + m.renderClientHeaders(clientStart, clientEnd),
 	)
 	if len(labels) == 0 {
 		return header + "\n" + m.styles.subtle.Padding(1, 2).Render(m.translator.Text(i18n.NoResourcesMatch))
@@ -605,6 +648,9 @@ func (m Model) stateCell(skill catalog.Skill, client catalog.Client) (string, li
 }
 
 func (m Model) renderDetail() string {
+	if m.showingHookBundles() {
+		return m.renderHookBundleDetail()
+	}
 	if isUserResourceTab(m.tab) {
 		return m.renderUserResourceDetail()
 	}
@@ -673,6 +719,38 @@ func (m Model) renderUserResourceDetail() string {
 	lines := []string{
 		m.styles.accent.Render(resource.ID) + "  " + m.styles.subtle.Render(resource.Scope),
 		m.styles.subtle.Render(truncate(resource.SourcePath, m.detailTextWidth())),
+	}
+	return m.styles.detail.Width(m.contentWidth()).Render(strings.Join(lines, "\n"))
+}
+
+func (m Model) renderHookBundleDetail() string {
+	bundles := m.filteredHookBundles()
+	if len(bundles) == 0 || m.cursor < 0 || m.cursor >= len(bundles) {
+		return m.styles.detail.Width(m.contentWidth()).Render(m.translator.Text(i18n.NoSelection))
+	}
+	bundle := bundles[m.cursor]
+	headline := m.styles.accent.Render(bundle.ID)
+	if bundle.Description != "" {
+		headline += "  " + m.styles.subtle.Render(truncate(bundle.Description, max(12, m.detailTextWidth()-len([]rune(bundle.ID))-2)))
+	}
+	handlers := make([]string, 0, len(bundle.Handlers))
+	for _, handler := range bundle.Handlers {
+		handlers = append(handlers, handler.ID)
+	}
+	targets := make([]string, 0, len(m.clientsForTab()))
+	for _, clientID := range m.clientsForTab() {
+		if def, ok := m.catalog.Clients.Definition(clientID); ok && bundle.Supports(def.UserHooksAdapter) {
+			targets = append(targets, string(clientID))
+		}
+	}
+	meta := m.translator.Text(i18n.HookBundleHandlersLabel, strings.Join(handlers, ", "))
+	if len(targets) > 0 {
+		meta += " · " + m.translator.Text(i18n.TargetsLabel, strings.Join(targets, ", "))
+	}
+	lines := []string{
+		headline,
+		m.styles.subtle.Render(truncate(meta, m.detailTextWidth())),
+		m.styles.subtle.Render(truncate(bundle.Dir, m.detailTextWidth())),
 	}
 	return m.styles.detail.Width(m.contentWidth()).Render(strings.Join(lines, "\n"))
 }
@@ -749,12 +827,20 @@ func (m Model) renderAdoptConfirmCard() string {
 }
 
 func (m Model) renderErrorPanel() string {
-	items := joinedErrorItems(m.err)
+	var title string
+	var items []string
+	if m.err != nil {
+		title = m.styles.error.Render(m.translator.Text(i18n.ErrorPanelTitle))
+		items = append(items, joinedErrorItems(m.err)...)
+	} else {
+		title = m.styles.accent.Render(m.translator.Text(i18n.NoticePanelTitle))
+	}
+	items = append(items, m.notices...)
 	if len(items) > 10 {
 		items = items[len(items)-10:]
 	}
 	width := max(12, m.modalInnerWidth())
-	lines := []string{m.styles.error.Render(m.translator.Text(i18n.ErrorPanelTitle)), ""}
+	lines := []string{title, ""}
 	for index, item := range items {
 		item = strings.ReplaceAll(item, "\n", "; ")
 		lines = append(lines, ansi.Wrap(fmt.Sprintf("%d. %s", index+1, item), width, ""))
@@ -766,6 +852,20 @@ func (m Model) renderErrorPanel() string {
 func joinedErrorItems(err error) []string {
 	if err == nil {
 		return nil
+	}
+	if conflictErr, ok := err.(*hooks.ConflictError); ok && len(conflictErr.Conflicts) > 0 {
+		items := make([]string, 0, len(conflictErr.Conflicts))
+		for _, conflict := range conflictErr.Conflicts {
+			where := conflict.Path
+			if conflict.Event != "" {
+				where += " " + conflict.Event
+			}
+			if conflict.Position != nil {
+				where += fmt.Sprintf("[%d].hooks[%d]", conflict.Position.Group, conflict.Position.Handler)
+			}
+			items = append(items, fmt.Sprintf("%s on %s: %s: %s", conflict.Bundle, conflict.Client, where, conflict.Reason))
+		}
+		return items
 	}
 	joined, ok := err.(interface{ Unwrap() []error })
 	if !ok {
@@ -869,6 +969,9 @@ func paintCanvasBackground(content string, background color.Color) string {
 }
 
 func (m Model) tabCount(tab resourceTab) int {
+	if tab == tabHooks && m.hookScope == projection.ScopeGlobal {
+		return len(m.hookBundles)
+	}
 	if isUserResourceTab(tab) {
 		return len(m.userResourceSets[describeTab(tab).resourceKind].Catalog.Resources)
 	}

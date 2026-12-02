@@ -363,6 +363,15 @@ const (
 	HooksPolicyTimeoutHeader       Key = "hooks_policy_timeout_header"
 	HooksPolicyFailModeHeader      Key = "hooks_policy_fail_mode_header"
 	HooksPolicyFallbackNotice      Key = "hooks_policy_fallback_notice"
+	HookScopeSelected              Key = "hook_scope_selected"
+	HookBundlesLoadFailed          Key = "hook_bundles_load_failed"
+	HookBundleHandlersLabel        Key = "hook_bundle_handlers_label"
+	EnabledHookBundleAllClients    Key = "enabled_hook_bundle_all_clients"
+	DisabledHookBundleAllClients   Key = "disabled_hook_bundle_all_clients"
+	HooksBundleShiftsNotice        Key = "hooks_bundle_shifts_notice"
+	HooksBundleWarningsNotice      Key = "hooks_bundle_warnings_notice"
+	HooksBundleShiftDetail         Key = "hooks_bundle_shift_detail"
+	NoticePanelTitle               Key = "notice_panel_title"
 )
 
 type Translator struct {
@@ -718,6 +727,15 @@ var messages = map[Language]map[Key]string{
 		HooksPolicyTimeoutHeader:       "TIMEOUT",
 		HooksPolicyFailModeHeader:      "FAIL MODE",
 		HooksPolicyFallbackNotice:      "Warning: %s on %s %s: %s; runner applies fallback %s",
+		HookScopeSelected:              "Hook scope: %s",
+		HookBundlesLoadFailed:          "Could not load hook bundles",
+		HookBundleHandlersLabel:        "Handlers  %s",
+		EnabledHookBundleAllClients:    "Enabled %s for all %d compatible clients",
+		DisabledHookBundleAllClients:   "Disabled %s for all %d compatible clients",
+		HooksBundleShiftsNotice:        "%d Codex index shift(s) need re-approval",
+		HooksBundleWarningsNotice:      "%d cleanup warning(s)",
+		HooksBundleShiftDetail:         "Codex index shift (re-approve trust): %s",
+		NoticePanelTitle:               "Notices",
 	},
 	Chinese: {
 		Ready:                          "就绪",
@@ -1067,6 +1085,15 @@ var messages = map[Language]map[Key]string{
 		HooksPolicyTimeoutHeader:       "超时",
 		HooksPolicyFailModeHeader:      "失败策略",
 		HooksPolicyFallbackNotice:      "警告：%s 在 %s %s 上不满足原生约束：%s；运行时将应用 fallback %s",
+		HookScopeSelected:              "Hook 作用域：%s",
+		HookBundlesLoadFailed:          "无法加载 Hook bundle",
+		HookBundleHandlersLabel:        "处理程序  %s",
+		EnabledHookBundleAllClients:    "已在全部 %[2]d 个兼容客户端启用 %[1]s",
+		DisabledHookBundleAllClients:   "已在全部 %[2]d 个兼容客户端停用 %[1]s",
+		HooksBundleShiftsNotice:        "%d 个 Codex 索引移动需重新确认信任",
+		HooksBundleWarningsNotice:      "%d 条清理警告",
+		HooksBundleShiftDetail:         "Codex 索引移动（需重新确认信任）：%s",
+		NoticePanelTitle:               "提示详情",
 	},
 }
 

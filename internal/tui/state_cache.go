@@ -6,6 +6,7 @@ import (
 
 	"github.com/est7/skills-switch-tui/internal/catalog"
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/hooks"
 	"github.com/est7/skills-switch-tui/internal/mcp"
 	"github.com/est7/skills-switch-tui/internal/projection"
 	"github.com/est7/skills-switch-tui/internal/systemprompt"
@@ -39,11 +40,17 @@ type userResourceStateKey struct {
 	client   client.ID
 }
 
+type hookBundleStateKey struct {
+	bundle string
+	client client.ID
+}
+
 type stateCache struct {
 	skills       map[skillStateKey]cachedState[projection.State]
 	skillsByName map[string][]catalog.Skill
 	mcp          map[mcpStateKey]cachedState[mcp.State]
 	userResource map[userResourceStateKey]cachedState[userresource.State]
+	hookBundles  map[hookBundleStateKey]cachedState[hooks.BundleState]
 	prompts      map[string]cachedState[systemprompt.State]
 }
 
@@ -61,6 +68,7 @@ func (m *Model) rebuildStateCache() {
 		skillsByName: make(map[string][]catalog.Skill),
 		mcp:          make(map[mcpStateKey]cachedState[mcp.State]),
 		userResource: make(map[userResourceStateKey]cachedState[userresource.State]),
+		hookBundles:  make(map[hookBundleStateKey]cachedState[hooks.BundleState]),
 		prompts:      make(map[string]cachedState[systemprompt.State]),
 	}
 
@@ -77,6 +85,7 @@ func (m *Model) rebuildStateCache() {
 	for _, set := range m.userResourceSets {
 		m.refreshUserResourceStates(set.Catalog.Resources, clients)
 	}
+	m.refreshHookBundleStates(m.hookBundles)
 	m.refreshSystemPromptStates(m.prompts.Groups)
 }
 
@@ -214,6 +223,30 @@ func (m *Model) refreshSystemPromptStates(groups []systemprompt.Group) {
 	}
 }
 
+func (m *Model) refreshHookBundleStates(bundles []hooks.Bundle) {
+	if len(bundles) == 0 || m.userHome == "" {
+		return
+	}
+	clients := m.catalog.Clients.IDsFor(client.CapabilityUserHooks)
+	if len(clients) == 0 {
+		return
+	}
+	program := m.inspectHookRunnerProgram()
+	// Inspect one client at a time so an unreadable config for one client
+	// isolates the error to its column while other clients stay accurate.
+	for _, clientID := range clients {
+		states, err := hooks.InspectStates(m.userHome, m.hookBundlesRoot, m.catalog.Clients, program, bundles, []client.ID{clientID})
+		for _, bundle := range bundles {
+			key := hookBundleStateKey{bundle: bundle.ID, client: clientID}
+			if err != nil {
+				m.stateCache.hookBundles[key] = cachedState[hooks.BundleState]{err: err}
+				continue
+			}
+			m.stateCache.hookBundles[key] = cachedState[hooks.BundleState]{value: states[bundle.ID][clientID]}
+		}
+	}
+}
+
 func (m Model) skillState(skill catalog.Skill, clientID catalog.Client) (projection.State, error) {
 	state, ok := m.stateCache.skills[skillStateKey{scope: m.skillScope, skill: skill.ID, client: clientID}]
 	if !ok {
@@ -242,6 +275,14 @@ func (m Model) systemPromptState(group systemprompt.Group) (systemprompt.State, 
 	state, ok := m.stateCache.prompts[group.ID]
 	if !ok {
 		return "", fmt.Errorf("system prompt state cache missing group %s", group.ID)
+	}
+	return state.value, state.err
+}
+
+func (m Model) hookBundleState(bundleID string, clientID client.ID) (hooks.BundleState, error) {
+	state, ok := m.stateCache.hookBundles[hookBundleStateKey{bundle: bundleID, client: clientID}]
+	if !ok {
+		return "", fmt.Errorf("hook bundle state cache missing %s for client %s", bundleID, clientID)
 	}
 	return state.value, state.err
 }

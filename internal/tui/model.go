@@ -13,6 +13,7 @@ import (
 	huh "charm.land/huh/v2"
 	"github.com/est7/skills-switch-tui/internal/catalog"
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/hooks"
 	"github.com/est7/skills-switch-tui/internal/i18n"
 	"github.com/est7/skills-switch-tui/internal/mcp"
 	"github.com/est7/skills-switch-tui/internal/projection"
@@ -64,8 +65,12 @@ func isUserResourceTab(tab resourceTab) bool {
 	return describeTab(tab).userResource
 }
 
+func (m Model) showingHookBundles() bool {
+	return m.tab == tabHooks && m.hookScope == projection.ScopeGlobal
+}
+
 func (m Model) tabUsesUserHome() bool {
-	if m.tab == tabSystemPrompts || (m.tab == tabSkills && m.skillScope == projection.ScopeGlobal) {
+	if m.tab == tabSystemPrompts || (m.tab == tabSkills && m.skillScope == projection.ScopeGlobal) || m.showingHookBundles() {
 		return true
 	}
 	descriptor := describeTab(m.tab)
@@ -159,47 +164,53 @@ type deleteFinishedMsg struct {
 }
 
 type Model struct {
-	catalog          catalog.Catalog
-	project          string
-	userHome         string
-	projection       projection.Manager
-	mcpCatalog       mcp.Catalog
-	mcpManager       mcp.Manager
-	prompts          systemprompt.Catalog
-	promptMgr        systemprompt.Manager
-	userResourceSets map[userresource.Kind]UserResourceSet
-	stateCache       stateCache
-	updater          *source.Manager
-	tab              resourceTab
-	skillScope       projection.Scope
-	clientIndex      int
-	cursor           int
-	offset           int
-	width            int
-	height           int
-	expanded         map[string]bool
-	filter           filterMode
-	searching        bool
-	search           textinput.Model
-	help             help.Model
-	spinner          spinner.Model
-	keys             keyMap
-	showHelp         bool
-	showErrorPanel   bool
-	discovering      bool
-	discoveries      []projection.UnmanagedSkill
-	updating         bool
-	deleting         bool
-	pendingDelete    *deletionPlan
-	pendingAdopt     *adoptionPlan
-	active           *activeForm
-	isDark           bool
-	styles           styles
-	translator       i18n.Translator
-	status           string
-	err              error
-	context          context.Context
-	cancel           context.CancelFunc
+	catalog           catalog.Catalog
+	project           string
+	userHome          string
+	projection        projection.Manager
+	mcpCatalog        mcp.Catalog
+	mcpManager        mcp.Manager
+	prompts           systemprompt.Catalog
+	promptMgr         systemprompt.Manager
+	userResourceSets  map[userresource.Kind]UserResourceSet
+	hookBundlesRoot   string
+	hookBundles       []hooks.Bundle
+	hookBundlesErr    error
+	hookRunnerProgram string
+	stateCache        stateCache
+	updater           *source.Manager
+	tab               resourceTab
+	skillScope        projection.Scope
+	hookScope         projection.Scope
+	clientIndex       int
+	cursor            int
+	offset            int
+	width             int
+	height            int
+	expanded          map[string]bool
+	filter            filterMode
+	searching         bool
+	search            textinput.Model
+	help              help.Model
+	spinner           spinner.Model
+	keys              keyMap
+	showHelp          bool
+	showErrorPanel    bool
+	discovering       bool
+	discoveries       []projection.UnmanagedSkill
+	updating          bool
+	deleting          bool
+	pendingDelete     *deletionPlan
+	pendingAdopt      *adoptionPlan
+	active            *activeForm
+	isDark            bool
+	styles            styles
+	translator        i18n.Translator
+	status            string
+	err               error
+	notices           []string
+	context           context.Context
+	cancel            context.CancelFunc
 }
 
 type Resources struct {
@@ -208,7 +219,16 @@ type Resources struct {
 	Prompts       systemprompt.Catalog
 	PromptManager systemprompt.Manager
 	UserResources map[userresource.Kind]UserResourceSet
+	HookBundles   HookBundleSet
 	UserHome      string
+}
+
+type HookBundleSet struct {
+	ResourcesRoot string
+	Bundles       []hooks.Bundle
+	LoadErr       error
+	// RunnerProgram overrides hooks.RunnerProgram() when non-empty.
+	RunnerProgram string
 }
 
 type UserResourceSet struct {
@@ -235,6 +255,7 @@ func NewModel(loaded catalog.Catalog, projectRoot string, manager projection.Man
 		project:          projectRoot,
 		projection:       manager,
 		skillScope:       projection.ScopeProject,
+		hookScope:        projection.ScopeProject,
 		updater:          updater,
 		width:            100,
 		height:           30,
@@ -258,6 +279,13 @@ func NewModel(loaded catalog.Catalog, projectRoot string, manager projection.Man
 		model.promptMgr = resources[0].PromptManager
 		for kind, set := range resources[0].UserResources {
 			model.userResourceSets[kind] = set
+		}
+		model.hookBundlesRoot = resources[0].HookBundles.ResourcesRoot
+		model.hookBundles = resources[0].HookBundles.Bundles
+		model.hookBundlesErr = resources[0].HookBundles.LoadErr
+		model.hookRunnerProgram = resources[0].HookBundles.RunnerProgram
+		if model.hookBundlesRoot != "" && model.hookBundles == nil && model.hookBundlesErr == nil {
+			model.hookBundles, model.hookBundlesErr = hooks.LoadBundles(model.hookBundlesRoot)
 		}
 		model.userHome = resources[0].UserHome
 	}
@@ -428,7 +456,7 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if key.String() == "e" {
-		if m.err != nil {
+		if m.err != nil || len(m.notices) > 0 {
 			m.showErrorPanel = true
 		}
 		return m, nil
@@ -437,6 +465,7 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateDiscover(key)
 	}
 	m.err = nil
+	m.notices = nil
 
 	switch key.String() {
 	case "q":
@@ -455,7 +484,7 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case "f":
 		m.cycleFilter(1)
 	case "s":
-		m.toggleSkillScope()
+		m.toggleScope()
 	case "up", "k":
 		m.moveCursor(-1)
 	case "down", "j":
@@ -745,6 +774,9 @@ func (m *Model) reloadCatalog() error {
 		m.mcpCatalog = mcpReloaded
 		m.mcpManager = mcp.NewManager(m.project, mcpReloaded, reloaded.Clients)
 	}
+	if m.hookBundlesRoot != "" {
+		m.hookBundles, m.hookBundlesErr = hooks.LoadBundles(m.hookBundlesRoot)
+	}
 	m.rebuildStateCache()
 	if clients := m.clientsForTab(); m.clientIndex >= len(clients) {
 		m.clientIndex = max(0, len(clients)-1)
@@ -775,6 +807,7 @@ func (m *Model) toggleLanguage() {
 	m.search.Placeholder = m.translator.Text(i18n.SearchPlaceholder)
 	m.status = m.translator.Text(i18n.Ready)
 	m.err = nil
+	m.notices = nil
 }
 
 func (m Model) updateSearch(key tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -838,24 +871,40 @@ func (m *Model) cycleResource(delta int) {
 
 func (m *Model) syncContextKeys() {
 	m.keys.Build.SetEnabled(m.tab == tabSystemPrompts)
-	m.keys.Scope.SetEnabled(m.tab == tabSkills)
+	m.keys.Scope.SetEnabled(m.tab == tabSkills || m.tab == tabHooks)
 	m.keys.Discover.SetEnabled(m.tab == tabSkills)
 }
 
-func (m *Model) toggleSkillScope() {
-	if m.tab != tabSkills {
-		return
+func (m *Model) toggleScope() {
+	switch m.tab {
+	case tabSkills:
+		previous := m.currentClient()
+		if m.skillScope == projection.ScopeGlobal {
+			m.skillScope = projection.ScopeProject
+		} else {
+			m.skillScope = projection.ScopeGlobal
+		}
+		m.clientIndex = indexClient(m.clientsForTab(), previous)
+		m.cursor = 0
+		m.offset = 0
+		m.status = m.translator.Text(i18n.ScopeSelected, m.skillScope)
+	case tabHooks:
+		previous := m.currentClient()
+		if m.hookScope == projection.ScopeGlobal {
+			m.hookScope = projection.ScopeProject
+		} else {
+			m.hookScope = projection.ScopeGlobal
+		}
+		m.clientIndex = indexClient(m.clientsForTab(), previous)
+		m.cursor = 0
+		m.offset = 0
+		if m.showingHookBundles() && m.hookBundlesErr != nil {
+			m.err = m.hookBundlesErr
+			m.status = m.translator.Text(i18n.HookBundlesLoadFailed)
+			return
+		}
+		m.status = m.translator.Text(i18n.HookScopeSelected, m.hookScope)
 	}
-	previous := m.currentClient()
-	if m.skillScope == projection.ScopeGlobal {
-		m.skillScope = projection.ScopeProject
-	} else {
-		m.skillScope = projection.ScopeGlobal
-	}
-	m.clientIndex = indexClient(m.clientsForTab(), previous)
-	m.cursor = 0
-	m.offset = 0
-	m.status = m.translator.Text(i18n.ScopeSelected, m.skillScope)
 }
 
 func indexClient(clients []client.ID, target client.ID) int {
@@ -879,6 +928,10 @@ func (m *Model) moveCursor(delta int) {
 
 func (m *Model) moveClient(delta int) {
 	clients := m.clientsForTab()
+	if len(clients) == 0 {
+		m.clientIndex = 0
+		return
+	}
 	m.clientIndex = (m.clientIndex + delta + len(clients)) % len(clients)
 	m.status = m.translator.Text(i18n.TargetSelected, m.currentClient())
 }
@@ -897,6 +950,10 @@ func (m *Model) toggleExpanded() {
 }
 
 func (m *Model) toggleSelection() {
+	if m.showingHookBundles() {
+		m.toggleHookBundleSelection()
+		return
+	}
 	if isUserResourceTab(m.tab) {
 		m.toggleUserResourceSelection()
 		return
@@ -1036,6 +1093,10 @@ func (m Model) peerGloballyLocked(clientID client.ID, peerState func(client.ID) 
 }
 
 func (m *Model) toggleAllClients() {
+	if m.showingHookBundles() {
+		m.toggleAllClientsHookBundle()
+		return
+	}
 	if isUserResourceTab(m.tab) {
 		m.toggleAllClientsUserResource()
 		return
@@ -1376,6 +1437,177 @@ func (m *Model) toggleAllClientsUserResource() {
 	m.status = m.translator.Text(key, resource.ID, compatibleCount)
 }
 
+func (m *Model) toggleHookBundleSelection() {
+	if m.hookBundlesErr != nil {
+		m.err = m.hookBundlesErr
+		m.status = m.translator.Text(i18n.HookBundlesLoadFailed)
+		return
+	}
+	bundles := m.filteredHookBundles()
+	if len(bundles) == 0 || m.cursor < 0 || m.cursor >= len(bundles) {
+		m.status = m.translator.Text(i18n.NoSelection)
+		return
+	}
+	clients := m.clientsForTab()
+	if len(clients) == 0 || m.clientIndex < 0 || m.clientIndex >= len(clients) {
+		m.status = m.translator.Text(i18n.NoCompatibleClients, bundles[m.cursor].ID)
+		return
+	}
+	bundle := bundles[m.cursor]
+	clientID := clients[m.clientIndex]
+	state, err := m.hookBundleState(bundle.ID, clientID)
+	if err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.InspectProjectFailed)
+		return
+	}
+	if state == hooks.BundleIncompatible {
+		m.err = errors.New(m.translator.Text(i18n.ResourceIncompatible, bundle.ID, clientID))
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
+	manager, err := m.newHookBundleManager()
+	if err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
+	enable := state != hooks.BundleEnabled
+	operations := []hooks.BundleOperation{{Bundle: bundle.ID, Client: clientID, Enabled: enable}}
+	result, err := manager.Apply(operations)
+	m.refreshHookBundleStates([]hooks.Bundle{bundle})
+	m.clampCursor()
+	if err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
+	var key i18n.Key
+	switch {
+	case enable && result.Changed:
+		key = i18n.EnabledResource
+	case enable:
+		key = i18n.HooksBundleAlreadyEnabled
+	case result.Changed:
+		key = i18n.DisabledResource
+	default:
+		key = i18n.HooksBundleAlreadyDisabled
+	}
+	m.applyHookBundleResultNotices(m.translator.Text(key, bundle.ID, clientID), result)
+}
+
+func (m *Model) toggleAllClientsHookBundle() {
+	if m.hookBundlesErr != nil {
+		m.err = m.hookBundlesErr
+		m.status = m.translator.Text(i18n.HookBundlesLoadFailed)
+		return
+	}
+	bundles := m.filteredHookBundles()
+	if len(bundles) == 0 || m.cursor < 0 || m.cursor >= len(bundles) {
+		m.status = m.translator.Text(i18n.NoSelection)
+		return
+	}
+	bundle := bundles[m.cursor]
+	clients := m.clientsForTab()
+	states := make(map[client.ID]hooks.BundleState, len(clients))
+	compatibleCount := 0
+	enable := false
+	for _, clientID := range clients {
+		state, err := m.hookBundleState(bundle.ID, clientID)
+		if err != nil {
+			m.err = err
+			m.status = m.translator.Text(i18n.InspectProjectFailed)
+			return
+		}
+		states[clientID] = state
+		if state == hooks.BundleIncompatible {
+			continue
+		}
+		compatibleCount++
+		if state != hooks.BundleEnabled {
+			enable = true
+		}
+	}
+	if compatibleCount == 0 {
+		m.status = m.translator.Text(i18n.NoCompatibleClients, bundle.ID)
+		return
+	}
+	operations := make([]hooks.BundleOperation, 0, compatibleCount)
+	for _, clientID := range clients {
+		state := states[clientID]
+		if state == hooks.BundleIncompatible {
+			continue
+		}
+		if (enable && state != hooks.BundleEnabled) || (!enable && state == hooks.BundleEnabled) {
+			operations = append(operations, hooks.BundleOperation{Bundle: bundle.ID, Client: clientID, Enabled: enable})
+		}
+	}
+	manager, err := m.newHookBundleManager()
+	if err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
+	result, err := manager.Apply(operations)
+	m.refreshHookBundleStates([]hooks.Bundle{bundle})
+	m.clampCursor()
+	if err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
+	key := i18n.DisabledHookBundleAllClients
+	if enable {
+		key = i18n.EnabledHookBundleAllClients
+	}
+	m.applyHookBundleResultNotices(m.translator.Text(key, bundle.ID, compatibleCount), result)
+}
+
+func (m *Model) applyHookBundleResultNotices(baseStatus string, result hooks.ApplyResult) {
+	m.err = nil
+	m.notices = nil
+	parts := []string{baseStatus}
+	if len(result.Shifts) > 0 {
+		parts = append(parts, m.translator.Text(i18n.HooksBundleShiftsNotice, len(result.Shifts)))
+		for _, shift := range result.Shifts {
+			m.notices = append(m.notices, m.translator.Text(i18n.HooksBundleShiftDetail, shift.String()))
+		}
+	}
+	if len(result.Warnings) > 0 {
+		parts = append(parts, m.translator.Text(i18n.HooksBundleWarningsNotice, len(result.Warnings)))
+		for _, warning := range result.Warnings {
+			m.notices = append(m.notices, m.translator.Text(i18n.HooksBundleWarning, warning))
+		}
+	}
+	m.status = strings.Join(parts, " · ")
+}
+
+func (m Model) resolveHookRunnerProgram() (string, error) {
+	if m.hookRunnerProgram != "" {
+		return m.hookRunnerProgram, nil
+	}
+	return hooks.RunnerProgram()
+}
+
+func (m Model) inspectHookRunnerProgram() string {
+	if m.hookRunnerProgram != "" {
+		return m.hookRunnerProgram
+	}
+	program, err := hooks.RunnerProgram()
+	if err != nil {
+		return ""
+	}
+	return program
+}
+
+func (m Model) newHookBundleManager() (hooks.BundleManager, error) {
+	program, err := m.resolveHookRunnerProgram()
+	if err != nil {
+		return hooks.BundleManager{}, err
+	}
+	return hooks.NewBundleManager(m.userHome, m.hookBundlesRoot, m.catalog.Clients, program)
+}
+
 func (m *Model) togglePromptSelection() {
 	groups := m.promptGroups()
 	if len(groups) == 0 || m.cursor >= len(groups) {
@@ -1490,10 +1722,20 @@ func (m Model) startPromptBuild() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) currentClient() catalog.Client {
-	return m.clientsForTab()[m.clientIndex]
+	clients := m.clientsForTab()
+	if len(clients) == 0 {
+		return ""
+	}
+	if m.clientIndex < 0 || m.clientIndex >= len(clients) {
+		return clients[0]
+	}
+	return clients[m.clientIndex]
 }
 
 func (m Model) clientsForTab() []client.ID {
+	if m.showingHookBundles() {
+		return m.catalog.Clients.IDsFor(client.CapabilityUserHooks)
+	}
 	tab := describeTab(m.tab)
 	capability := tab.capability
 	if tab.userResource {
@@ -1531,6 +1773,9 @@ func (m *Model) clampCursor() {
 func (m Model) activeRowCount() int {
 	if m.discovering {
 		return len(m.discoveries)
+	}
+	if m.showingHookBundles() {
+		return len(m.filteredHookBundles())
 	}
 	if describeTab(m.tab).userResource {
 		return len(m.userResourcesForTab())
@@ -1591,6 +1836,37 @@ func (m Model) userResourceSet() UserResourceSet {
 
 func (m Model) userResourcesForTab() []userresource.Resource {
 	return m.userResourceSet().Catalog.Resources
+}
+
+func (m Model) filteredHookBundles() []hooks.Bundle {
+	query := strings.ToLower(strings.TrimSpace(m.search.Value()))
+	result := make([]hooks.Bundle, 0, len(m.hookBundles))
+	for _, bundle := range m.hookBundles {
+		if query != "" && !containsFold(bundle.ID+" "+bundle.Description, query) {
+			continue
+		}
+		if m.filter != filterAll && !m.hookBundleMatchesFilter(bundle) {
+			continue
+		}
+		result = append(result, bundle)
+	}
+	return result
+}
+
+func (m Model) hookBundleMatchesFilter(bundle hooks.Bundle) bool {
+	for _, clientID := range m.clientsForTab() {
+		state, err := m.hookBundleState(bundle.ID, clientID)
+		if err != nil {
+			return m.filter == filterIssues
+		}
+		if m.filter == filterEnabled && state == hooks.BundleEnabled {
+			return true
+		}
+		if m.filter == filterIssues && state == hooks.BundleConflict {
+			return true
+		}
+	}
+	return false
 }
 
 func (m Model) mcpNames() []string {
