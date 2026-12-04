@@ -803,5 +803,66 @@ resources:
 	}
 }
 
+func TestDoctorJSONRetainsHealthyClientOrphansAlongsideCorruptSkillDir(t *testing.T) {
+	userHome := t.TempDir()
+	projectRoot := t.TempDir()
+	resourceRoot := t.TempDir()
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	if err := os.MkdirAll(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(resourceRoot, "skills", "local", "shared", "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCLISkill(t, filepath.Join(resourceRoot, "skills", "local", "shared", "live"), "live")
+
+	// Corrupt .claude/skills as a regular file, AND create an orphaned projection
+	// in codex's .agents/skills plus an invalid plugin manifest.
+	corruptClaudeSkills := filepath.Join(projectRoot, ".claude", "skills")
+	writePluginTestFile(t, corruptClaudeSkills, "not a directory\n")
+	codexOrphan := filepath.Join(projectRoot, ".agents", "skills", "dangling")
+	if err := os.MkdirAll(filepath.Dir(codexOrphan), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missingSSOT := filepath.Join(resourceRoot, "skills", "local", "shared", "deleted")
+	if err := os.Symlink(missingSSOT, codexOrphan); err != nil {
+		t.Fatal(err)
+	}
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "broken-ref.yaml"), `version: 1
+id: broken-ref
+resources:
+  skills:
+    - id: local-shared/missing/nope
+      scope: global
+`)
+
+	out, err := execute(t, "--resources", resourceRoot, "--project", projectRoot, "doctor", "--json")
+	if err == nil {
+		t.Fatal("expected doctor --json to report issues")
+	}
+	doc := decodeJSON[doctorOutput](t, out)
+	if doc.Healthy {
+		t.Fatalf("expected healthy=false, got %+v", doc)
+	}
+
+	var foundClaudeInvalid, foundCodexOrphan, foundPluginInvalid bool
+	for _, issue := range doc.Issues {
+		switch {
+		case issue.Kind == "skill" && issue.Client == "claude" && issue.Scope == "project" && issue.State == "invalid" && issue.Path == corruptClaudeSkills:
+			foundClaudeInvalid = true
+		case issue.Kind == "skill" && issue.Client == "codex" && issue.Scope == "project" && issue.State == "orphaned" && issue.Path == codexOrphan:
+			foundCodexOrphan = true
+		case issue.Kind == "plugin" && issue.Resource == "broken-ref" && issue.State == "invalid":
+			foundPluginInvalid = true
+		}
+	}
+	if !foundClaudeInvalid || !foundCodexOrphan || !foundPluginInvalid {
+		t.Fatalf("doctor --json missing expected issues (claudeInvalid=%v codexOrphan=%v pluginInvalid=%v): %+v",
+			foundClaudeInvalid, foundCodexOrphan, foundPluginInvalid, doc.Issues)
+	}
+}
+
 // Keep unused import check satisfied if hooks.IndexShift is referenced in assertions.
 var _ hooks.IndexShift

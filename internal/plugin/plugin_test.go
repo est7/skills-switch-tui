@@ -2780,3 +2780,70 @@ func TestCanonicalSlotPathEdgeCases(t *testing.T) {
 		t.Fatal("expected error when parent path is a regular file")
 	}
 }
+
+func TestPreflightRejectsAutoPromotedSkillAncestorCollision(t *testing.T) {
+	f := newTestFixture(t)
+	// Custom copy-mode client whose ProjectCommandsDir sits underneath an
+	// auto-promoted project skill slot (.custom/skills/tool/commands).
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		"custom": {
+			ProjectSkillsDir:   ".custom/skills",
+			ProjectSkillsMode:  client.SkillModeCopy,
+			UserSkillsDir:      ".custom-home/skills",
+			ProjectCommandsDir: ".custom/skills/tool/commands",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clients = registry
+	f.writeFile(filepath.Join(f.layout.SkillsRoot(), "local", "shared", "tool", "SKILL.md"), "---\nname: tool\ndescription: Tool\n---\n# Tool\n", 0o644)
+	f.reload()
+
+	// Pre-install clean managed copy of tool at project .custom/skills/tool
+	// (without commands/ inside it). Enabling global tool auto-promotes and
+	// retires .custom/skills/tool, which must conflict with .custom/skills/tool/commands/check.md.
+	projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+	toolSkill, ok := f.skills.Skill("local-shared/tool/tool")
+	if !ok {
+		t.Fatal("missing tool skill")
+	}
+	if err := projMgr.Apply([]projection.Operation{{
+		Skills:  []catalog.Skill{toolSkill},
+		Client:  "custom",
+		Enabled: true,
+		Scope:   projection.ScopeProject,
+	}}); err != nil {
+		t.Fatalf("seed project copy: %v", err)
+	}
+	projectToolDir := filepath.Join(f.project, ".custom", "skills", "tool")
+	assertExists(t, projectToolDir)
+
+	f.writePlugin("auto-promo-collision", `version: 1
+id: auto-promo-collision
+resources:
+  skills:
+    - id: local-shared/tool/tool
+      scope: global
+  commands:
+    - id: shared/check.md
+      scope: project
+`)
+
+	mgr := f.manager()
+	for _, dryRun := range []bool{true, false} {
+		_, err := mgr.Apply(ApplyRequest{
+			PluginID: "auto-promo-collision",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+			DryRun:   dryRun,
+		})
+		if err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("dryRun=%v expected cross-resource target slot conflict on auto-promoted skill ancestor, got %v", dryRun, err)
+		}
+		// Zero mutations: project copy stays intact and neither global skill nor command is written.
+		assertExists(t, projectToolDir)
+		assertNotExists(t, filepath.Join(f.home, ".custom-home", "skills", "tool"))
+		assertNotExists(t, filepath.Join(projectToolDir, "commands", "check.md"))
+	}
+}

@@ -495,7 +495,7 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 	if err := checkCrossStepConfigFileOverlap(mcpPrepared, hooksPrepared); err != nil {
 		overlapErrs = append(overlapErrs, err)
 	}
-	if err := m.checkCrossStepSlotOverlap(batches, mcpPrepared); err != nil {
+	if err := m.checkCrossStepSlotOverlap(batches, mcpPrepared, skillsPrepared); err != nil {
 		overlapErrs = append(overlapErrs, err)
 	}
 	if err := errors.Join(overlapErrs...); err != nil {
@@ -870,9 +870,10 @@ func toPluginKind(kind userresource.Kind) ResourceKind {
 	}
 }
 
-func (m Manager) collectTransactionSlots(batches plannedBatches, mcpPrepared *mcp.PreparedApply) ([]txSlotEntry, error) {
+func (m Manager) collectTransactionSlots(batches plannedBatches, mcpPrepared *mcp.PreparedApply, skillsPrepared *projection.PreparedApply) ([]txSlotEntry, error) {
 	var slots []txSlotEntry
 	var resolveErrs []error
+	explicitSkillCanons := make(map[string]struct{})
 
 	addSlot := func(rawPath string, category slotCategory, kind ResourceKind, id string, cid client.ID) {
 		var (
@@ -888,6 +889,9 @@ func (m Manager) collectTransactionSlots(batches plannedBatches, mcpPrepared *mc
 		if err != nil {
 			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
 			return
+		}
+		if category == slotSkill && !strings.HasPrefix(id, "auto-promoted:") {
+			explicitSkillCanons[canonPath] = struct{}{}
 		}
 		slots = append(slots, txSlotEntry{
 			canonPath: canonPath,
@@ -907,6 +911,18 @@ func (m Manager) collectTransactionSlots(batches plannedBatches, mcpPrepared *mc
 				continue
 			}
 			addSlot(targetPath, slotSkill, KindSkill, skill.ID, op.Client)
+		}
+	}
+
+	if skillsPrepared != nil {
+		for _, slotPath := range skillsPrepared.ChangedSlots() {
+			canonSlot, err := canonicalSlotPath(slotPath)
+			if err == nil {
+				if _, seen := explicitSkillCanons[canonSlot]; seen {
+					continue
+				}
+			}
+			addSlot(slotPath, slotSkill, KindSkill, "auto-promoted:"+filepath.Base(slotPath), "")
 		}
 	}
 
@@ -955,8 +971,8 @@ func (m Manager) collectTransactionSlots(batches plannedBatches, mcpPrepared *mc
 	return slots, nil
 }
 
-func (m Manager) checkCrossStepSlotOverlap(batches plannedBatches, mcpPrepared *mcp.PreparedApply) error {
-	slots, err := m.collectTransactionSlots(batches, mcpPrepared)
+func (m Manager) checkCrossStepSlotOverlap(batches plannedBatches, mcpPrepared *mcp.PreparedApply, skillsPrepared *projection.PreparedApply) error {
+	slots, err := m.collectTransactionSlots(batches, mcpPrepared, skillsPrepared)
 	if err != nil {
 		return err
 	}
@@ -1147,7 +1163,7 @@ func (m Manager) canonicalSSOTRoots() []string {
 	return roots
 }
 
-func (m Manager) plannedSkillAndHookSlots(batches plannedBatches) map[string]struct{} {
+func (m Manager) plannedSkillAndHookSlots(batches plannedBatches, skillsPrepared *projection.PreparedApply) map[string]struct{} {
 	slots := make(map[string]struct{})
 	addPath := func(path string) {
 		if path == "" {
@@ -1166,6 +1182,11 @@ func (m Manager) plannedSkillAndHookSlots(batches plannedBatches) map[string]str
 			if targetPath, err := m.projection.TargetPathAt(skill, op.Client, op.Scope); err == nil {
 				addPath(targetPath)
 			}
+		}
+	}
+	if skillsPrepared != nil {
+		for _, slotPath := range skillsPrepared.ChangedSlots() {
+			addPath(slotPath)
 		}
 	}
 	for _, op := range batches.hookBundleOps {
@@ -1261,7 +1282,7 @@ func (m Manager) assembleSteps(
 	outputStylesPrepared *userresource.PreparedApply,
 ) []txStep {
 	ssotRoots := m.canonicalSSOTRoots()
-	protectedSlots := m.plannedSkillAndHookSlots(batches)
+	protectedSlots := m.plannedSkillAndHookSlots(batches, skillsPrepared)
 
 	steps := make([]txStep, 0, 7)
 	if mcpPrepared != nil {

@@ -324,7 +324,6 @@ func recordSkillIssueErr(
 	err error,
 	skillErrs map[skillErrKey]bool,
 	invalidSkillPaths map[string]bool,
-	invalidPathsByScope map[projection.Scope][]string,
 ) {
 	key := skillErrKey{client: clientID, scope: scope}
 	if skillErrs[key] {
@@ -337,9 +336,6 @@ func recordSkillIssueErr(
 	}
 	if canonKey != "" {
 		invalidSkillPaths[canonKey] = true
-	}
-	if targetPath != "" {
-		invalidPathsByScope[scope] = append(invalidPathsByScope[scope], targetPath)
 	}
 	if resource == "" {
 		resource = "skills"
@@ -364,7 +360,6 @@ func validateSkillTargetDirs(
 	result *doctorOutput,
 	skillErrs map[skillErrKey]bool,
 	invalidSkillPaths map[string]bool,
-	invalidPathsByScope map[projection.Scope][]string,
 ) {
 	for _, clientID := range runtime.catalog.Clients.IDsFor(client.CapabilitySkills) {
 		for _, scope := range []projection.Scope{projection.ScopeProject, projection.ScopeGlobal} {
@@ -378,65 +373,53 @@ func validateSkillTargetDirs(
 			if _, lstatErr := os.Lstat(targetDir); errors.Is(lstatErr, os.ErrNotExist) {
 				continue
 			} else if lstatErr != nil {
-				recordSkillIssueErr(result, clientID, scope, filepath.Base(targetDir), targetDir, lstatErr, skillErrs, invalidSkillPaths, invalidPathsByScope)
+				recordSkillIssueErr(result, clientID, scope, filepath.Base(targetDir), targetDir, lstatErr, skillErrs, invalidSkillPaths)
 				continue
 			}
 			info, statErr := os.Stat(targetDir)
 			if statErr != nil {
-				recordSkillIssueErr(result, clientID, scope, filepath.Base(targetDir), targetDir, statErr, skillErrs, invalidSkillPaths, invalidPathsByScope)
+				recordSkillIssueErr(result, clientID, scope, filepath.Base(targetDir), targetDir, statErr, skillErrs, invalidSkillPaths)
 				continue
 			}
 			if !info.IsDir() {
-				recordSkillIssueErr(result, clientID, scope, filepath.Base(targetDir), targetDir, fmt.Errorf("skill projection directory %s exists and is not a directory", targetDir), skillErrs, invalidSkillPaths, invalidPathsByScope)
+				recordSkillIssueErr(result, clientID, scope, filepath.Base(targetDir), targetDir, fmt.Errorf("skill projection directory %s exists and is not a directory", targetDir), skillErrs, invalidSkillPaths)
 				continue
 			}
 			if _, readErr := os.ReadDir(targetDir); readErr != nil {
-				recordSkillIssueErr(result, clientID, scope, filepath.Base(targetDir), targetDir, readErr, skillErrs, invalidSkillPaths, invalidPathsByScope)
+				recordSkillIssueErr(result, clientID, scope, filepath.Base(targetDir), targetDir, readErr, skillErrs, invalidSkillPaths)
 			}
 		}
 	}
 }
 
-func recordOrphanInspectionError(
-	runtime runtime,
+func recordProjectionInspectionIssue(
 	result *doctorOutput,
-	scope projection.Scope,
-	err error,
-	invalidPathsByScope map[projection.Scope][]string,
+	issue projection.InspectionIssue,
+	invalidSkillPaths map[string]bool,
 ) {
-	msg := err.Error()
-	for _, recorded := range invalidPathsByScope[scope] {
-		if recorded != "" && strings.Contains(msg, recorded) {
-			return
-		}
+	if issue.Err == nil {
+		return
 	}
-	var matchedClient string
-	var matchedPath string
+	canonKey := canonicalPathKey(issue.Path)
+	if canonKey != "" && invalidSkillPaths[canonKey] {
+		return
+	}
+	if canonKey != "" {
+		invalidSkillPaths[canonKey] = true
+	}
 	resource := "projections"
-	for _, clientID := range runtime.catalog.Clients.IDsFor(client.CapabilitySkills) {
-		if !runtime.projection.SupportsScope(clientID, scope) {
-			continue
-		}
-		targetDir, dirErr := skillTargetDir(runtime, clientID, scope)
-		if dirErr != nil || targetDir == "" {
-			continue
-		}
-		if strings.Contains(msg, targetDir) {
-			matchedClient = string(clientID)
-			matchedPath = targetDir
-			resource = filepath.Base(targetDir)
-			break
-		}
+	if issue.Path != "" {
+		resource = filepath.Base(issue.Path)
 	}
 	result.Healthy = false
 	result.Issues = append(result.Issues, doctorIssue{
 		Kind:     "skill",
 		Resource: resource,
-		Client:   matchedClient,
-		Scope:    string(scope),
+		Client:   string(issue.Client),
+		Scope:    string(issue.Scope),
 		State:    "invalid",
-		Path:     matchedPath,
-		Detail:   msg,
+		Path:     issue.Path,
+		Detail:   issue.Err.Error(),
 	})
 }
 
@@ -448,8 +431,7 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 	}
 	skillErrs := make(map[skillErrKey]bool)
 	invalidSkillPaths := make(map[string]bool)
-	invalidPathsByScope := make(map[projection.Scope][]string)
-	validateSkillTargetDirs(runtime, &result, skillErrs, invalidSkillPaths, invalidPathsByScope)
+	validateSkillTargetDirs(runtime, &result, skillErrs, invalidSkillPaths)
 
 	for _, source := range runtime.catalog.Sources {
 		if source.IsArchived() {
@@ -478,13 +460,13 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 						if pathErr != nil {
 							targetPath = ""
 						}
-						recordSkillIssueErr(&result, clientID, projection.ScopeProject, skill.ID, targetPath, err, skillErrs, invalidSkillPaths, invalidPathsByScope)
+						recordSkillIssueErr(&result, clientID, projection.ScopeProject, skill.ID, targetPath, err, skillErrs, invalidSkillPaths)
 					} else if projectHealth.State != projection.StateDisabled && projectHealth.State != projection.StateIncompatible {
 						projectState := projectHealth.State
 						combinedState, stateErr := runtime.projection.State(skill, clientID)
 						if stateErr != nil {
 							if !skillErrs[skillErrKey{client: clientID, scope: projection.ScopeGlobal}] {
-								recordSkillIssueErr(&result, clientID, projection.ScopeProject, skill.ID, projectHealth.Path, stateErr, skillErrs, invalidSkillPaths, invalidPathsByScope)
+								recordSkillIssueErr(&result, clientID, projection.ScopeProject, skill.ID, projectHealth.Path, stateErr, skillErrs, invalidSkillPaths)
 							}
 						} else {
 							if combinedState == projection.StateDuplicate {
@@ -512,7 +494,7 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 						if pathErr != nil {
 							targetPath = ""
 						}
-						recordSkillIssueErr(&result, clientID, projection.ScopeGlobal, skill.ID, targetPath, err, skillErrs, invalidSkillPaths, invalidPathsByScope)
+						recordSkillIssueErr(&result, clientID, projection.ScopeGlobal, skill.ID, targetPath, err, skillErrs, invalidSkillPaths)
 					} else if isSkillIssueState(globalHealth.State) {
 						result.Healthy = false
 						result.Issues = append(result.Issues, doctorIssue{
@@ -530,30 +512,28 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 		}
 	}
 	active := activeSources(runtime.catalog)
-	orphans, err := runtime.projection.OrphanedProjections(active)
-	if err != nil {
-		recordOrphanInspectionError(runtime, &result, projection.ScopeProject, err, invalidPathsByScope)
-	} else {
+	for _, scope := range []projection.Scope{projection.ScopeProject, projection.ScopeGlobal} {
+		orphans, issues := runtime.projection.OrphanedProjectionsBestEffort(active, scope)
+		for _, issue := range issues {
+			recordProjectionInspectionIssue(&result, issue, invalidSkillPaths)
+		}
 		for _, orphan := range orphans {
 			result.Healthy = false
-			result.Issues = append(result.Issues, doctorIssue{Kind: "skill", Resource: orphan.Name, Client: string(orphan.Client), Scope: string(projection.ScopeProject), State: "orphaned", Path: orphan.Path})
-		}
-	}
-	globalOrphans, err := runtime.projection.OrphanedProjectionsAt(active, projection.ScopeGlobal)
-	if err != nil {
-		recordOrphanInspectionError(runtime, &result, projection.ScopeGlobal, err, invalidPathsByScope)
-	} else {
-		for _, orphan := range globalOrphans {
-			result.Healthy = false
-			result.Issues = append(result.Issues, doctorIssue{Kind: "skill", Resource: orphan.Name, Client: string(orphan.Client), Scope: string(projection.ScopeGlobal), State: "orphaned", Path: orphan.Path})
+			result.Issues = append(result.Issues, doctorIssue{
+				Kind:     "skill",
+				Resource: orphan.Name,
+				Client:   string(orphan.Client),
+				Scope:    string(orphan.Scope),
+				State:    "orphaned",
+				Path:     orphan.Path,
+			})
 		}
 	}
 	seenModifiedPaths := make(map[string]bool)
 	for _, scope := range []projection.Scope{projection.ScopeProject, projection.ScopeGlobal} {
-		modifiedOrphans, err := runtime.projection.OrphanedModifiedCopiesAt(active, scope)
-		if err != nil {
-			recordOrphanInspectionError(runtime, &result, scope, err, invalidPathsByScope)
-			continue
+		modifiedOrphans, issues := runtime.projection.OrphanedModifiedCopiesAtBestEffort(active, scope)
+		for _, issue := range issues {
+			recordProjectionInspectionIssue(&result, issue, invalidSkillPaths)
 		}
 		for _, conflict := range modifiedOrphans {
 			if seenModifiedPaths[conflict.Path] {
