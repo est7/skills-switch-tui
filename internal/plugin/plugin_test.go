@@ -2847,3 +2847,465 @@ resources:
 		assertNotExists(t, filepath.Join(projectToolDir, "commands", "check.md"))
 	}
 }
+
+func TestMixedCaseAncestorSameFileCollision(t *testing.T) {
+	t.Run("preflight detects os.SameFile ancestor across mixed-case canonical paths", func(t *testing.T) {
+		root := t.TempDir()
+		skillDir := filepath.Join(root, "skills", "Tool")
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		skillInfo, err := os.Lstat(skillDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate Windows mixed CS/CI canonicalization divergence:
+		// skillSlot folds "tool" under CI "skills", while cmdSlot preserves "Tool"
+		// because existing "Tool" is CS. cmdSlot also sorts before skillSlot.
+		skillCanon := filepath.Join(root, "skills", "tool")
+		cmdRaw := filepath.Join(skillDir, "commands", "check.md")
+		cmdCanon := filepath.Join(root, "skills", "Tool", "commands", "check.md")
+
+		skillSlot := txSlotEntry{
+			canonPath:     skillCanon,
+			rawPath:       skillDir,
+			lstatInfo:     skillInfo,
+			ancestorInfos: collectSlotAncestors(skillDir, skillCanon),
+			category:      slotSkill,
+			kind:          KindSkill,
+			id:            "local-shared/tool/tool",
+			client:        "custom",
+		}
+		cmdSlot := txSlotEntry{
+			canonPath:     cmdCanon,
+			rawPath:       cmdRaw,
+			ancestorInfos: collectSlotAncestors(cmdRaw, cmdCanon),
+			category:      slotUserResource,
+			kind:          KindCommand,
+			id:            "shared/check.md",
+			client:        "custom",
+		}
+
+		if err := checkSlotListOverlap([]txSlotEntry{cmdSlot, skillSlot}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("expected cross-resource target slot conflict via os.SameFile ancestor, got %v", err)
+		}
+	})
+
+	t.Run("preflight detects os.SameFile ancestor across symlinked alias dir", func(t *testing.T) {
+		root := t.TempDir()
+		skillDir := filepath.Join(root, "skills", "Tool")
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		aliasDir := filepath.Join(root, "skills", "alias-tool")
+		if err := os.Symlink(skillDir, aliasDir); err != nil {
+			t.Fatal(err)
+		}
+		skillInfo, err := os.Lstat(skillDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cmdRaw := filepath.Join(aliasDir, "commands", "check.md")
+		cmdCanon, err := canonicalSlotPath(cmdRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		skillSlot := txSlotEntry{
+			canonPath:     filepath.Join(root, "skills", "tool"),
+			rawPath:       skillDir,
+			lstatInfo:     skillInfo,
+			ancestorInfos: collectSlotAncestors(skillDir, skillDir),
+			category:      slotSkill,
+			kind:          KindSkill,
+			id:            "local-shared/tool/tool",
+			client:        "custom",
+		}
+		cmdSlot := txSlotEntry{
+			canonPath:     cmdCanon,
+			rawPath:       cmdRaw,
+			ancestorInfos: collectSlotAncestors(cmdRaw, cmdCanon),
+			category:      slotUserResource,
+			kind:          KindCommand,
+			id:            "shared/check.md",
+			client:        "custom",
+		}
+
+		if err := checkSlotListOverlap([]txSlotEntry{skillSlot, cmdSlot}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("expected cross-resource target slot conflict via symlinked ancestor os.SameFile, got %v", err)
+		}
+	})
+
+	t.Run("phase-2 ancestor verifier rejects real non-symlink protected slot dir", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				ProjectSkillsDir:   ".custom/skills",
+				ProjectSkillsMode:  client.SkillModeCopy,
+				ProjectCommandsDir: ".custom/skills/Tool/commands",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.reload()
+
+		realSkillDir := filepath.Join(f.project, ".custom", "skills", "Tool")
+		if err := os.MkdirAll(realSkillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cmdRes, ok := f.userRes[userresource.KindCommand].Resource("shared/check.md")
+		if !ok {
+			t.Fatal("missing command resource")
+		}
+		mgr := f.manager()
+		protected := protectedSlotSet{
+			paths:    map[string]struct{}{filepath.Join(f.project, ".custom", "skills", "tool"): {}},
+			rawPaths: []string{realSkillDir},
+		}
+		verify := mgr.newUserResourceAncestorVerifier(
+			[]userresource.Operation{{Resource: cmdRes, Client: "custom", Enabled: true, Scope: userresource.ScopeProject}},
+			mgr.canonicalSSOTRoots(),
+			protected,
+		)
+		if err := verify(); err == nil || !strings.Contains(err.Error(), "managed slot ancestor") {
+			t.Fatalf("expected phase-2 verifier to reject real directory protected slot, got %v", err)
+		}
+	})
+
+	t.Run("integration rejects auto-promoted copy skill with mixed-case command path", func(t *testing.T) {
+		f := newTestFixture(t)
+		if !isCaseInsensitiveDir(t, f.project) {
+			t.Skip("temp directory is on a case-sensitive filesystem")
+		}
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				ProjectSkillsDir:   ".custom/skills",
+				ProjectSkillsMode:  client.SkillModeCopy,
+				UserSkillsDir:      ".custom-home/skills",
+				ProjectCommandsDir: ".custom/skills/Tool/commands",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.writeFile(filepath.Join(f.layout.SkillsRoot(), "local", "shared", "tool", "SKILL.md"), "---\nname: tool\ndescription: Tool\n---\n# Tool\n", 0o644)
+		f.reload()
+
+		// Seed a valid managed copy via projection.Manager, then rename its directory
+		// to uppercase "Tool" so the on-disk directory casing differs from "tool".
+		projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+		toolSkill, ok := f.skills.Skill("local-shared/tool/tool")
+		if !ok {
+			t.Fatal("missing tool skill")
+		}
+		if err := projMgr.Apply([]projection.Operation{{
+			Skills:  []catalog.Skill{toolSkill},
+			Client:  "custom",
+			Enabled: true,
+			Scope:   projection.ScopeProject,
+		}}); err != nil {
+			t.Fatalf("seed project copy: %v", err)
+		}
+		lowerToolDir := filepath.Join(f.project, ".custom", "skills", "tool")
+		tmpToolDir := filepath.Join(f.project, ".custom", "skills", "tool-tmp")
+		projectToolDir := filepath.Join(f.project, ".custom", "skills", "Tool")
+		if err := os.Rename(lowerToolDir, tmpToolDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmpToolDir, projectToolDir); err != nil {
+			t.Fatal(err)
+		}
+
+		f.writePlugin("mixed-case-promo", `version: 1
+id: mixed-case-promo
+resources:
+  skills:
+    - id: local-shared/tool/tool
+      scope: global
+  commands:
+    - id: shared/check.md
+      scope: project
+`)
+
+		mgr := f.manager()
+		for _, dryRun := range []bool{true, false} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "mixed-case-promo",
+				Clients:  []client.ID{"custom"},
+				Enabled:  true,
+				DryRun:   dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+				t.Fatalf("dryRun=%v expected cross-resource target slot conflict, got %v", dryRun, err)
+			}
+			assertExists(t, projectToolDir)
+			assertNotExists(t, filepath.Join(f.home, ".custom-home", "skills", "tool"))
+			assertNotExists(t, filepath.Join(projectToolDir, "commands", "check.md"))
+		}
+	})
+}
+
+func TestPreflightRejectsMCPAndHooksThroughManagedProjectionSymlink(t *testing.T) {
+	t.Run("MCP inside UserCommandsDir rejected on both enable and disable", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				UserCommandsDir: ".custom/commands",
+				UserMCPFile:     ".custom/commands/config.json",
+				UserMCPFormat:   client.MCPClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+
+		ssotCmd := filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "config.json")
+		initialJSON := "{\n  \"mcpServers\": {\n    \"rtk-mcp\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@example/rtk-mcp\"]\n    }\n  }\n}\n"
+		f.writeFile(ssotCmd, initialJSON, 0o644)
+		f.reload()
+
+		f.writePlugin("mcp-cmd-ssot", `version: 1
+id: mcp-cmd-ssot
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  commands:
+    - id: shared/config.json
+      scope: global
+`)
+
+		mgr := f.manager()
+		cmdTarget := filepath.Join(f.home, ".custom", "commands", "config.json")
+		for _, dryRun := range []bool{true, false} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "mcp-cmd-ssot",
+				Clients:  []client.ID{"custom"},
+				Enabled:  true,
+				DryRun:   dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+				t.Fatalf("enable dryRun=%v expected cross-resource target slot conflict, got %v", dryRun, err)
+			}
+			assertNotExists(t, cmdTarget)
+		}
+
+		// Now pre-enable only the command so .custom/commands/config.json -> <SSOT>/commands/shared/config.json exists.
+		urMgr := userresource.NewManager(f.project, f.home, f.clients)
+		cmdRes, ok := f.userRes[userresource.KindCommand].Resource("shared/config.json")
+		if !ok {
+			t.Fatal("missing shared/config.json command")
+		}
+		if err := urMgr.Apply([]userresource.Operation{{Resource: cmdRes, Client: "custom", Enabled: true, Scope: userresource.ScopeGlobal}}); err != nil {
+			t.Fatalf("seed command symlink: %v", err)
+		}
+
+		for _, dryRun := range []bool{true, false} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "mcp-cmd-ssot",
+				Clients:  []client.ID{"custom"},
+				Enabled:  false,
+				DryRun:   dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+				t.Fatalf("disable dryRun=%v expected cross-resource target slot conflict, got %v", dryRun, err)
+			}
+			gotSSOT, readErr := os.ReadFile(ssotCmd)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(gotSSOT) != initialJSON {
+				t.Fatalf("SSOT command file was mutated during rejected disable:\ngot:\n%s\nwant:\n%s", string(gotSSOT), initialJSON)
+			}
+			info, lstatErr := os.Lstat(cmdTarget)
+			if lstatErr != nil || info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("expected managed command symlink %s to stay intact, err=%v", cmdTarget, lstatErr)
+			}
+		}
+	})
+
+	t.Run("MCP symlink resolving inside SSOT root rejected even without command member", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				UserMCPFile:   ".custom/mcp.json",
+				UserMCPFormat: client.MCPClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+
+		ssotTarget := filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "config.json")
+		initialJSON := "{\n  \"mcpServers\": {\n    \"rtk-mcp\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@example/rtk-mcp\"]\n    }\n  }\n}\n"
+		f.writeFile(ssotTarget, initialJSON, 0o644)
+		f.reload()
+
+		mcpLink := filepath.Join(f.home, ".custom", "mcp.json")
+		if err := os.MkdirAll(filepath.Dir(mcpLink), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ssotTarget, mcpLink); err != nil {
+			t.Fatal(err)
+		}
+
+		f.writePlugin("mcp-only-ssot", `version: 1
+id: mcp-only-ssot
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+`)
+
+		mgr := f.manager()
+		for _, enabled := range []bool{true, false} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "mcp-only-ssot",
+				Clients:  []client.ID{"custom"},
+				Enabled:  enabled,
+			})
+			if err == nil || !strings.Contains(err.Error(), "SSOT root") {
+				t.Fatalf("enabled=%v expected SSOT root conflict, got %v", enabled, err)
+			}
+			gotSSOT, readErr := os.ReadFile(ssotTarget)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(gotSSOT) != initialJSON {
+				t.Fatalf("enabled=%v mutated SSOT file: %s", enabled, string(gotSSOT))
+			}
+		}
+	})
+
+	t.Run("Hook bundle JSON inside UserCommandsDir rejected on enable and disable", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				UserCommandsDir:  ".custom/commands",
+				UserHooksTarget:  ".custom/commands/settings.json",
+				UserHooksAdapter: client.UserHooksClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+
+		ssotCmd := filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "settings.json")
+		initialJSON := "{}\n"
+		f.writeFile(ssotCmd, initialJSON, 0o644)
+		f.reload()
+
+		f.writePlugin("hooks-cmd-ssot", `version: 1
+id: hooks-cmd-ssot
+resources:
+  hookBundles:
+    - guard
+  commands:
+    - id: shared/settings.json
+      scope: global
+`)
+
+		mgr := f.manager()
+		for _, dryRun := range []bool{true, false} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "hooks-cmd-ssot",
+				Clients:  []client.ID{"custom"},
+				Enabled:  true,
+				DryRun:   dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+				t.Fatalf("enable dryRun=%v expected cross-resource target slot conflict, got %v", dryRun, err)
+			}
+		}
+
+		// Seed command symlink so disable also exercises the live symlink.
+		urMgr := userresource.NewManager(f.project, f.home, f.clients)
+		cmdRes, ok := f.userRes[userresource.KindCommand].Resource("shared/settings.json")
+		if !ok {
+			t.Fatal("missing shared/settings.json command")
+		}
+		if err := urMgr.Apply([]userresource.Operation{{Resource: cmdRes, Client: "custom", Enabled: true, Scope: userresource.ScopeGlobal}}); err != nil {
+			t.Fatalf("seed command symlink: %v", err)
+		}
+		_, err = mgr.Apply(ApplyRequest{
+			PluginID: "hooks-cmd-ssot",
+			Clients:  []client.ID{"custom"},
+			Enabled:  false,
+		})
+		if err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("disable expected cross-resource target slot conflict, got %v", err)
+		}
+		gotSSOT, readErr := os.ReadFile(ssotCmd)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(gotSSOT) != initialJSON {
+			t.Fatalf("SSOT command file mutated on hooks disable: %s", string(gotSSOT))
+		}
+	})
+
+	t.Run("Auto-promoted project MCP inside ProjectCommandsDir rejected", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				ProjectCommandsDir: ".custom/commands",
+				ProjectMCPFile:     ".custom/commands/proj-mcp.json",
+				ProjectMCPFormat:   client.MCPClaudeJSON,
+				UserMCPFile:        ".custom-home/mcp.json",
+				UserMCPFormat:      client.MCPClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+
+		ssotCmd := filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "proj-mcp.json")
+		initialJSON := "{\n  \"mcpServers\": {\n    \"rtk-mcp\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@example/rtk-mcp\"]\n    }\n  }\n}\n"
+		f.writeFile(ssotCmd, initialJSON, 0o644)
+		f.reload()
+
+		urMgr := userresource.NewManager(f.project, f.home, f.clients)
+		cmdRes, ok := f.userRes[userresource.KindCommand].Resource("shared/proj-mcp.json")
+		if !ok {
+			t.Fatal("missing shared/proj-mcp.json command")
+		}
+		if err := urMgr.Apply([]userresource.Operation{{Resource: cmdRes, Client: "custom", Enabled: true, Scope: userresource.ScopeProject}}); err != nil {
+			t.Fatalf("seed project command symlink: %v", err)
+		}
+
+		f.writePlugin("mcp-autopromo-ssot", `version: 1
+id: mcp-autopromo-ssot
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+`)
+		mgr := f.manager()
+		_, err = mgr.Apply(ApplyRequest{
+			PluginID: "mcp-autopromo-ssot",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "SSOT root") {
+			t.Fatalf("expected SSOT root conflict for auto-promoted project MCP symlink, got %v", err)
+		}
+		gotSSOT, readErr := os.ReadFile(ssotCmd)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(gotSSOT) != initialJSON {
+			t.Fatalf("SSOT command file mutated on auto-promotion: %s", string(gotSSOT))
+		}
+		assertNotExists(t, filepath.Join(f.home, ".custom-home", "mcp.json"))
+	})
+}

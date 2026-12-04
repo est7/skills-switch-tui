@@ -463,27 +463,29 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 						recordSkillIssueErr(&result, clientID, projection.ScopeProject, skill.ID, targetPath, err, skillErrs, invalidSkillPaths)
 					} else if projectHealth.State != projection.StateDisabled && projectHealth.State != projection.StateIncompatible {
 						projectState := projectHealth.State
-						combinedState, stateErr := runtime.projection.State(skill, clientID)
-						if stateErr != nil {
-							if !skillErrs[skillErrKey{client: clientID, scope: projection.ScopeGlobal}] {
-								recordSkillIssueErr(&result, clientID, projection.ScopeProject, skill.ID, projectHealth.Path, stateErr, skillErrs, invalidSkillPaths)
-							}
-						} else {
-							if combinedState == projection.StateDuplicate {
+						if !skillErrs[skillErrKey{client: clientID, scope: projection.ScopeGlobal}] {
+							combinedState, stateErr := runtime.projection.State(skill, clientID)
+							if stateErr != nil {
+								globalPath, pathErr := runtime.projection.TargetPathAt(skill, clientID, projection.ScopeGlobal)
+								if pathErr != nil {
+									globalPath = projectHealth.Path
+								}
+								recordSkillIssueErr(&result, clientID, projection.ScopeGlobal, skill.ID, globalPath, stateErr, skillErrs, invalidSkillPaths)
+							} else if combinedState == projection.StateDuplicate {
 								projectState = projection.StateDuplicate
 							}
-							if isSkillIssueState(projectState) {
-								result.Healthy = false
-								result.Issues = append(result.Issues, doctorIssue{
-									Kind:     "skill",
-									Resource: skill.ID,
-									Client:   string(clientID),
-									Scope:    string(projection.ScopeProject),
-									State:    string(projectState),
-									Path:     projectHealth.Path,
-									Detail:   healthCauseDetail(projectHealth),
-								})
-							}
+						}
+						if isSkillIssueState(projectState) {
+							result.Healthy = false
+							result.Issues = append(result.Issues, doctorIssue{
+								Kind:     "skill",
+								Resource: skill.ID,
+								Client:   string(clientID),
+								Scope:    string(projection.ScopeProject),
+								State:    string(projectState),
+								Path:     projectHealth.Path,
+								Detail:   healthCauseDetail(projectHealth),
+							})
 						}
 					}
 				}

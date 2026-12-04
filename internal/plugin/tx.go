@@ -495,7 +495,7 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 	if err := checkCrossStepConfigFileOverlap(mcpPrepared, hooksPrepared); err != nil {
 		overlapErrs = append(overlapErrs, err)
 	}
-	if err := m.checkCrossStepSlotOverlap(batches, mcpPrepared, skillsPrepared); err != nil {
+	if err := m.checkCrossStepSlotOverlap(batches, mcpPrepared, hooksPrepared, skillsPrepared); err != nil {
 		overlapErrs = append(overlapErrs, err)
 	}
 	if err := errors.Join(overlapErrs...); err != nil {
@@ -834,12 +834,14 @@ const (
 )
 
 type txSlotEntry struct {
-	canonPath string
-	rawPath   string
-	category  slotCategory
-	kind      ResourceKind
-	id        string
-	client    client.ID
+	canonPath     string
+	rawPath       string
+	lstatInfo     os.FileInfo
+	ancestorInfos []os.FileInfo
+	category      slotCategory
+	kind          ResourceKind
+	id            string
+	client        client.ID
 }
 
 func (e txSlotEntry) describe() string {
@@ -870,37 +872,87 @@ func toPluginKind(kind userresource.Kind) ResourceKind {
 	}
 }
 
-func (m Manager) collectTransactionSlots(batches plannedBatches, mcpPrepared *mcp.PreparedApply, skillsPrepared *projection.PreparedApply) ([]txSlotEntry, error) {
+func (m Manager) collectTransactionSlots(
+	batches plannedBatches,
+	mcpPrepared *mcp.PreparedApply,
+	hooksPrepared *hooks.PreparedApply,
+	skillsPrepared *projection.PreparedApply,
+) ([]txSlotEntry, error) {
 	var slots []txSlotEntry
 	var resolveErrs []error
 	explicitSkillCanons := make(map[string]struct{})
 
-	addSlot := func(rawPath string, category slotCategory, kind ResourceKind, id string, cid client.ID) {
-		var (
-			canonPath string
-			err       error
-		)
-		switch category {
-		case slotMCPConfigFile, slotHookConfigFile:
-			canonPath, err = atomicfile.CanonicalPath(rawPath)
-		default:
-			canonPath, err = canonicalSlotPath(rawPath)
-		}
+	var canonResourcesRoot string
+	if m.resourcesRoot != "" {
+		var err error
+		canonResourcesRoot, err = atomicfile.CanonicalPath(m.resourcesRoot)
 		if err != nil {
-			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
-			return
+			resolveErrs = append(resolveErrs, fmt.Errorf("resolve SSOT resources root %s: %w", m.resourcesRoot, err))
+		}
+	}
+
+	appendSlot := func(rawPath, canonPath string, category slotCategory, kind ResourceKind, id string, cid client.ID) {
+		var lstatInfo os.FileInfo
+		if info, lstatErr := os.Lstat(rawPath); lstatErr == nil {
+			lstatInfo = info
+		}
+		if category == slotMCPConfigFile || category == slotHookConfigFile {
+			for _, existing := range slots {
+				if existing.category != category || existing.canonPath != canonPath {
+					continue
+				}
+				if (existing.lstatInfo == nil && lstatInfo == nil) ||
+					(existing.lstatInfo != nil && lstatInfo != nil && os.SameFile(existing.lstatInfo, lstatInfo)) {
+					return
+				}
+			}
 		}
 		if category == slotSkill && !strings.HasPrefix(id, "auto-promoted:") {
 			explicitSkillCanons[canonPath] = struct{}{}
 		}
 		slots = append(slots, txSlotEntry{
-			canonPath: canonPath,
-			rawPath:   rawPath,
-			category:  category,
-			kind:      kind,
-			id:        id,
-			client:    cid,
+			canonPath:     canonPath,
+			rawPath:       rawPath,
+			lstatInfo:     lstatInfo,
+			ancestorInfos: collectSlotAncestors(rawPath, canonPath),
+			category:      category,
+			kind:          kind,
+			id:            id,
+			client:        cid,
 		})
+	}
+
+	addSlot := func(rawPath string, category slotCategory, kind ResourceKind, id string, cid client.ID) {
+		canonPath, err := canonicalSlotPath(rawPath)
+		if err != nil {
+			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
+			return
+		}
+		appendSlot(rawPath, canonPath, category, kind, id, cid)
+	}
+
+	addConfigTargets := func(rawPath string, category slotCategory, kind ResourceKind, cid client.ID, includeAlias bool) {
+		if includeAlias {
+			addSlot(rawPath, category, kind, "", cid)
+		}
+		resolvedPath, err := atomicfile.Resolve(rawPath)
+		if err != nil {
+			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
+			return
+		}
+		canonResolved, err := atomicfile.CanonicalPath(resolvedPath)
+		if err != nil {
+			resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s target path %s: %w", kind, resolvedPath, err))
+			return
+		}
+		if canonResourcesRoot != "" && isSameOrAncestorPath(canonResourcesRoot, canonResolved) {
+			resolveErrs = append(resolveErrs, fmt.Errorf(
+				"cross-resource target slot conflict: %s config target %s resolves inside SSOT root %s",
+				kind, resolvedPath, canonResourcesRoot,
+			))
+			return
+		}
+		appendSlot(resolvedPath, canonResolved, category, kind, "", cid)
 	}
 
 	for _, op := range batches.skillOps {
@@ -938,13 +990,31 @@ func (m Manager) collectTransactionSlots(batches plannedBatches, mcpPrepared *mc
 		case client.UserHooksAgyPluginDir:
 			addSlot(filepath.Join(targetRoot, "skills-switch-"+op.Bundle), slotHookPluginDir, KindHookBundle, op.Bundle, op.Client)
 		case client.UserHooksClaudeJSON, client.UserHooksCodexJSON:
-			addSlot(targetRoot, slotHookConfigFile, KindHookBundle, "", op.Client)
+			addConfigTargets(targetRoot, slotHookConfigFile, KindHookBundle, op.Client, true)
+		}
+	}
+	if hooksPrepared != nil {
+		for _, path := range hooksPrepared.TargetFiles() {
+			addConfigTargets(path, slotHookConfigFile, KindHookBundle, "", false)
 		}
 	}
 
+	for _, op := range batches.mcpOps {
+		reqPath, _, err := m.mcpManager.TargetFile(op.Client, op.Scope)
+		if err != nil {
+			resolveErrs = append(resolveErrs, fmt.Errorf("resolve mcp target path on %s (%s): %w", op.Client, op.Scope, err))
+			continue
+		}
+		addConfigTargets(reqPath, slotMCPConfigFile, KindMCP, op.Client, true)
+		if op.Enabled && op.Scope == mcp.ScopeGlobal && m.mcpManager.SupportsScope(op.Client, mcp.ScopeProject) {
+			if projPath, _, projErr := m.mcpManager.TargetFile(op.Client, mcp.ScopeProject); projErr == nil {
+				addConfigTargets(projPath, slotMCPConfigFile, KindMCP, op.Client, true)
+			}
+		}
+	}
 	if mcpPrepared != nil {
 		for _, path := range mcpPrepared.TargetPaths() {
-			addSlot(path, slotMCPConfigFile, KindMCP, "", "")
+			addConfigTargets(path, slotMCPConfigFile, KindMCP, "", false)
 		}
 	}
 
@@ -971,11 +1041,97 @@ func (m Manager) collectTransactionSlots(batches plannedBatches, mcpPrepared *mc
 	return slots, nil
 }
 
-func (m Manager) checkCrossStepSlotOverlap(batches plannedBatches, mcpPrepared *mcp.PreparedApply, skillsPrepared *projection.PreparedApply) error {
-	slots, err := m.collectTransactionSlots(batches, mcpPrepared, skillsPrepared)
+func collectSlotAncestors(rawPath, canonPath string) []os.FileInfo {
+	var infos []os.FileInfo
+	addInfo := func(path string) {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return
+		}
+		for _, existing := range infos {
+			if os.SameFile(existing, info) {
+				return
+			}
+		}
+		infos = append(infos, info)
+	}
+	walkCleanAncestors := func(parent string) {
+		for cur := filepath.Clean(parent); cur != ""; {
+			addInfo(cur)
+			next := filepath.Dir(cur)
+			if next == cur {
+				break
+			}
+			cur = next
+		}
+	}
+	walkRawPrefixes := func(rawParent string) {
+		vol := filepath.VolumeName(rawParent)
+		rest := rawParent[len(vol):]
+		var prefix string
+		idx := 0
+		if vol != "" {
+			prefix = vol
+			if idx < len(rest) && os.IsPathSeparator(rest[idx]) {
+				prefix += string(rest[idx])
+				idx++
+			}
+		} else if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+			prefix = string(rest[0])
+			idx++
+		}
+		if prefix != "" {
+			addInfo(prefix)
+		}
+		for idx < len(rest) {
+			for idx < len(rest) && os.IsPathSeparator(rest[idx]) {
+				idx++
+			}
+			start := idx
+			for idx < len(rest) && !os.IsPathSeparator(rest[idx]) {
+				idx++
+			}
+			if idx == start {
+				break
+			}
+			seg := rest[start:idx]
+			if prefix == "" {
+				prefix = seg
+			} else if os.IsPathSeparator(prefix[len(prefix)-1]) {
+				prefix += seg
+			} else {
+				prefix += string(filepath.Separator) + seg
+			}
+			if seg != "." {
+				addInfo(prefix)
+			}
+		}
+	}
+
+	if rawParent, _, ok := splitRawParentAndBase(rawPath); ok {
+		walkRawPrefixes(rawParent)
+		walkCleanAncestors(rawParent)
+	}
+	if canonParent, _, ok := splitRawParentAndBase(canonPath); ok {
+		walkCleanAncestors(canonParent)
+	}
+	return infos
+}
+
+func (m Manager) checkCrossStepSlotOverlap(
+	batches plannedBatches,
+	mcpPrepared *mcp.PreparedApply,
+	hooksPrepared *hooks.PreparedApply,
+	skillsPrepared *projection.PreparedApply,
+) error {
+	slots, err := m.collectTransactionSlots(batches, mcpPrepared, hooksPrepared, skillsPrepared)
 	if err != nil {
 		return err
 	}
+	return checkSlotListOverlap(slots)
+}
+
+func checkSlotListOverlap(slots []txSlotEntry) error {
 	sort.Slice(slots, func(i, j int) bool {
 		if slots[i].canonPath != slots[j].canonPath {
 			return slots[i].canonPath < slots[j].canonPath
@@ -997,10 +1153,9 @@ func (m Manager) checkCrossStepSlotOverlap(batches plannedBatches, mcpPrepared *
 		a := slots[i]
 		for j := i + 1; j < len(slots); j++ {
 			b := slots[j]
-			if !strings.HasPrefix(b.canonPath, a.canonPath) {
-				break
-			}
-			if a.canonPath == b.canonPath {
+			sameSlot := a.canonPath == b.canonPath ||
+				(a.lstatInfo != nil && b.lstatInfo != nil && os.SameFile(a.lstatInfo, b.lstatInfo))
+			if sameSlot {
 				if slotsCoalesce(a, b) {
 					continue
 				}
@@ -1010,15 +1165,37 @@ func (m Manager) checkCrossStepSlotOverlap(batches plannedBatches, mcpPrepared *
 				))
 				continue
 			}
-			if isStrictAncestorPath(a.canonPath, b.canonPath) {
+			if isStrictAncestorSlot(a, b) {
 				conflicts = append(conflicts, fmt.Errorf(
 					"cross-resource target slot conflict: %s (%s) is an ancestor of %s (%s)",
 					a.canonPath, a.describe(), b.canonPath, b.describe(),
+				))
+				continue
+			}
+			if isStrictAncestorSlot(b, a) {
+				conflicts = append(conflicts, fmt.Errorf(
+					"cross-resource target slot conflict: %s (%s) is an ancestor of %s (%s)",
+					b.canonPath, b.describe(), a.canonPath, a.describe(),
 				))
 			}
 		}
 	}
 	return errors.Join(conflicts...)
+}
+
+func isStrictAncestorSlot(ancestor, descendant txSlotEntry) bool {
+	if isStrictAncestorPath(ancestor.canonPath, descendant.canonPath) {
+		return true
+	}
+	if ancestor.lstatInfo == nil {
+		return false
+	}
+	for _, ancInfo := range descendant.ancestorInfos {
+		if os.SameFile(ancestor.lstatInfo, ancInfo) {
+			return true
+		}
+	}
+	return false
 }
 
 func slotsCoalesce(a, b txSlotEntry) bool {
@@ -1163,18 +1340,36 @@ func (m Manager) canonicalSSOTRoots() []string {
 	return roots
 }
 
-func (m Manager) plannedSkillAndHookSlots(batches plannedBatches, skillsPrepared *projection.PreparedApply) map[string]struct{} {
-	slots := make(map[string]struct{})
+type protectedSlotSet struct {
+	paths    map[string]struct{}
+	rawPaths []string
+}
+
+func (m Manager) plannedSkillAndHookSlots(
+	batches plannedBatches,
+	mcpPrepared *mcp.PreparedApply,
+	hooksPrepared *hooks.PreparedApply,
+	skillsPrepared *projection.PreparedApply,
+) protectedSlotSet {
+	slots := protectedSlotSet{
+		paths: make(map[string]struct{}),
+	}
+	seenRaw := make(map[string]struct{})
 	addPath := func(path string) {
 		if path == "" {
 			return
 		}
-		slots[filepath.Clean(path)] = struct{}{}
+		clean := filepath.Clean(path)
+		slots.paths[clean] = struct{}{}
 		if slotCanon, err := canonicalSlotPath(path); err == nil {
-			slots[slotCanon] = struct{}{}
+			slots.paths[slotCanon] = struct{}{}
 		}
 		if canon, err := atomicfile.CanonicalPath(path); err == nil {
-			slots[canon] = struct{}{}
+			slots.paths[canon] = struct{}{}
+		}
+		if _, seen := seenRaw[clean]; !seen {
+			seenRaw[clean] = struct{}{}
+			slots.rawPaths = append(slots.rawPaths, path)
 		}
 	}
 	for _, op := range batches.skillOps {
@@ -1199,6 +1394,37 @@ func (m Manager) plannedSkillAndHookSlots(batches plannedBatches, skillsPrepared
 			addPath(filepath.Join(targetRoot, "skills-switch-"+op.Bundle+".ts"))
 		case client.UserHooksAgyPluginDir:
 			addPath(filepath.Join(targetRoot, "skills-switch-"+op.Bundle))
+		case client.UserHooksClaudeJSON, client.UserHooksCodexJSON:
+			addPath(targetRoot)
+			if resolved, resErr := atomicfile.Resolve(targetRoot); resErr == nil {
+				addPath(resolved)
+			}
+		}
+	}
+	if hooksPrepared != nil {
+		for _, path := range hooksPrepared.TargetFiles() {
+			addPath(path)
+		}
+	}
+	for _, op := range batches.mcpOps {
+		if reqPath, _, err := m.mcpManager.TargetFile(op.Client, op.Scope); err == nil {
+			addPath(reqPath)
+			if resolved, resErr := atomicfile.Resolve(reqPath); resErr == nil {
+				addPath(resolved)
+			}
+		}
+		if op.Enabled && op.Scope == mcp.ScopeGlobal && m.mcpManager.SupportsScope(op.Client, mcp.ScopeProject) {
+			if projPath, _, projErr := m.mcpManager.TargetFile(op.Client, mcp.ScopeProject); projErr == nil {
+				addPath(projPath)
+				if resolved, resErr := atomicfile.Resolve(projPath); resErr == nil {
+					addPath(resolved)
+				}
+			}
+		}
+	}
+	if mcpPrepared != nil {
+		for _, path := range mcpPrepared.TargetPaths() {
+			addPath(path)
 		}
 	}
 	return slots
@@ -1209,7 +1435,7 @@ type userResourceTargetCheck struct {
 	baseRoot   string
 }
 
-func (m Manager) newUserResourceAncestorVerifier(ops []userresource.Operation, ssotRoots []string, protectedSlots map[string]struct{}) func() error {
+func (m Manager) newUserResourceAncestorVerifier(ops []userresource.Operation, ssotRoots []string, protectedSlots protectedSlotSet) func() error {
 	if len(ops) == 0 {
 		return nil
 	}
@@ -1234,6 +1460,34 @@ func (m Manager) newUserResourceAncestorVerifier(ops []userresource.Operation, s
 		}
 	}
 	return func() error {
+		slotInfos := make([]os.FileInfo, 0, len(protectedSlots.rawPaths))
+		for _, slotPath := range protectedSlots.rawPaths {
+			if info, err := os.Lstat(slotPath); err == nil {
+				slotInfos = append(slotInfos, info)
+			}
+		}
+		matchProtected := func(cur string, info os.FileInfo) (string, bool) {
+			if _, protected := protectedSlots.paths[cur]; protected {
+				return cur, true
+			}
+			if slotCanon, err := canonicalSlotPath(cur); err == nil {
+				if _, protected := protectedSlots.paths[slotCanon]; protected {
+					return slotCanon, true
+				}
+			}
+			if canonCur, err := atomicfile.CanonicalPath(cur); err == nil {
+				if _, protected := protectedSlots.paths[canonCur]; protected {
+					return canonCur, true
+				}
+			}
+			for _, slotInfo := range slotInfos {
+				if os.SameFile(info, slotInfo) {
+					return cur, true
+				}
+			}
+			return "", false
+		}
+
 		for _, target := range targets {
 			cleanBase := filepath.Clean(target.baseRoot)
 			for cur := filepath.Dir(filepath.Clean(target.targetPath)); cur != "" && cur != cleanBase && isStrictAncestorPath(cleanBase, cur); cur = filepath.Dir(cur) {
@@ -1244,18 +1498,22 @@ func (m Manager) newUserResourceAncestorVerifier(ops []userresource.Operation, s
 				if err != nil {
 					return fmt.Errorf("inspect ancestor directory %s for %s: %w", cur, target.targetPath, err)
 				}
-				if info.Mode()&os.ModeSymlink == 0 {
-					continue
+				isSymlink := info.Mode()&os.ModeSymlink != 0
+				if matched, protected := matchProtected(cur, info); protected {
+					if isSymlink {
+						if matched != cur {
+							return fmt.Errorf("refusing to traverse managed symlink ancestor %s (%s) for target %s", cur, matched, target.targetPath)
+						}
+						return fmt.Errorf("refusing to traverse managed symlink ancestor %s for target %s", cur, target.targetPath)
+					}
+					return fmt.Errorf("refusing to traverse managed slot ancestor %s for target %s", cur, target.targetPath)
 				}
-				if _, protected := protectedSlots[cur]; protected {
-					return fmt.Errorf("refusing to traverse managed symlink ancestor %s for target %s", cur, target.targetPath)
+				if !isSymlink {
+					continue
 				}
 				canonCur, canonErr := atomicfile.CanonicalPath(cur)
 				if canonErr != nil {
 					return fmt.Errorf("resolve symlink ancestor %s for %s: %w", cur, target.targetPath, canonErr)
-				}
-				if _, protected := protectedSlots[canonCur]; protected {
-					return fmt.Errorf("refusing to traverse managed symlink ancestor %s (%s) for target %s", cur, canonCur, target.targetPath)
 				}
 				for _, root := range ssotRoots {
 					if isSameOrAncestorPath(root, canonCur) {
@@ -1282,7 +1540,7 @@ func (m Manager) assembleSteps(
 	outputStylesPrepared *userresource.PreparedApply,
 ) []txStep {
 	ssotRoots := m.canonicalSSOTRoots()
-	protectedSlots := m.plannedSkillAndHookSlots(batches, skillsPrepared)
+	protectedSlots := m.plannedSkillAndHookSlots(batches, mcpPrepared, hooksPrepared, skillsPrepared)
 
 	steps := make([]txStep, 0, 7)
 	if mcpPrepared != nil {

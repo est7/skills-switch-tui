@@ -864,5 +864,55 @@ resources:
 	}
 }
 
+func TestDoctorJSONKeepsProjectSkillConflictWhenGlobalSkillDirIsInvalid(t *testing.T) {
+	userHome := t.TempDir()
+	projectRoot := t.TempDir()
+	resourceRoot := t.TempDir()
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	if err := os.MkdirAll(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(resourceRoot, "skills", "local", "shared", "rtk"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCLISkill(t, filepath.Join(resourceRoot, "skills", "local", "shared", "rtk"), "rtk")
+
+	// Corrupt global .claude/skills as a regular file (ENOTDIR on child lookup)
+	// while .claude/skills/rtk in projectRoot has an unmanaged conflict.
+	corruptGlobalSkills := filepath.Join(userHome, ".claude", "skills")
+	writePluginTestFile(t, corruptGlobalSkills, "not a directory\n")
+	projectConflictPath := filepath.Join(projectRoot, ".claude", "skills", "rtk")
+	writeCLISkill(t, projectConflictPath, "rtk")
+
+	out, err := execute(t, "--resources", resourceRoot, "--project", projectRoot, "doctor", "--json")
+	if err == nil {
+		t.Fatal("expected doctor --json to fail when global skill dir is invalid and project skill conflicts")
+	}
+	if code := ExitCode(err); code != 1 {
+		t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
+	}
+
+	doc := decodeJSON[doctorOutput](t, out)
+	if doc.Healthy {
+		t.Fatalf("expected healthy=false, got %+v", doc)
+	}
+
+	var foundGlobalInvalid, foundProjectConflict bool
+	for _, issue := range doc.Issues {
+		switch {
+		case issue.Kind == "skill" && issue.Client == "claude" && issue.Scope == "global" && issue.State == "invalid" && issue.Path == corruptGlobalSkills:
+			foundGlobalInvalid = true
+		case issue.Kind == "skill" && issue.Client == "claude" && issue.Scope == "project" && issue.State == "conflict" && issue.Resource == "local-shared/rtk/rtk" && issue.Path == projectConflictPath:
+			foundProjectConflict = true
+		}
+	}
+	if !foundGlobalInvalid || !foundProjectConflict {
+		t.Fatalf("doctor --json missing expected issues (globalInvalid=%v projectConflict=%v): %+v",
+			foundGlobalInvalid, foundProjectConflict, doc.Issues)
+	}
+}
+
 // Keep unused import check satisfied if hooks.IndexShift is referenced in assertions.
 var _ hooks.IndexShift
