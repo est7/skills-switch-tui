@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -610,5 +611,140 @@ func TestMixedCaseSensitiveCaseInsensitiveFolding(t *testing.T) {
 	allCI := canonicalizeSimulated(`C:\Users`, `C:\Users\Foo\Config.toml`)
 	if allCI != `c:\users\foo\config.toml` {
 		t.Fatalf("allCI = %q, want c:\\users\\foo\\config.toml", allCI)
+	}
+}
+
+func TestResolveChainAndEvalChain(t *testing.T) {
+	root, err := EvalPath(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalPath(TempDir): %v", err)
+	}
+
+	projDir := filepath.Join(root, "proj")
+	homeCmdDir := filepath.Join(root, "home", ".claude", "commands")
+	sharedDir := filepath.Join(projDir, "resources", "commands", "shared")
+	outsideDir := filepath.Join(root, "outside")
+	for _, dir := range []string{projDir, homeCmdDir, sharedDir, outsideDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	outsideValid := filepath.Join(outsideDir, "valid.json")
+	if err := os.WriteFile(outsideValid, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Chain: .mcp.json -> ~/.claude/commands/config.json -> resources/commands/shared/config.json -> /outside/valid.json
+	sharedCfg := filepath.Join(sharedDir, "config.json")
+	if err := os.Symlink(outsideValid, sharedCfg); err != nil {
+		t.Fatal(err)
+	}
+	claudeCmdCfg := filepath.Join(homeCmdDir, "config.json")
+	if err := os.Symlink(sharedCfg, claudeCmdCfg); err != nil {
+		t.Fatal(err)
+	}
+	mcpLink := filepath.Join(projDir, ".mcp.json")
+	if err := os.Symlink(claudeCmdCfg, mcpLink); err != nil {
+		t.Fatal(err)
+	}
+
+	wantHops := []string{mcpLink, claudeCmdCfg, sharedCfg}
+	gotResolved, gotHops, err := ResolveChain(mcpLink)
+	if err != nil {
+		t.Fatalf("ResolveChain(3-hop): %v", err)
+	}
+	if gotResolved != outsideValid {
+		t.Fatalf("ResolveChain(3-hop) resolved = %q, want %q", gotResolved, outsideValid)
+	}
+	if !reflect.DeepEqual(gotHops, wantHops) {
+		t.Fatalf("ResolveChain(3-hop) hops = %v, want %v", gotHops, wantHops)
+	}
+
+	gotEval, gotEvalHops, err := EvalChain(mcpLink)
+	if err != nil {
+		t.Fatalf("EvalChain(3-hop): %v", err)
+	}
+	if gotEval != outsideValid || !reflect.DeepEqual(gotEvalHops, wantHops) {
+		t.Fatalf("EvalChain(3-hop) = (%q, %v), want (%q, %v)", gotEval, gotEvalHops, outsideValid, wantHops)
+	}
+
+	// Intermediate directory symlink with "..": viaHop.json -> hop/../config.json,
+	// where hop -> deep/nested and deep/config.json -> /outside/valid.json.
+	deepNested := filepath.Join(projDir, "deep", "nested")
+	if err := os.MkdirAll(deepNested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hopLink := filepath.Join(projDir, "hop")
+	if err := os.Symlink(filepath.Join("deep", "nested"), hopLink); err != nil {
+		t.Fatal(err)
+	}
+	deepConfig := filepath.Join(projDir, "deep", "config.json")
+	if err := os.Symlink(outsideValid, deepConfig); err != nil {
+		t.Fatal(err)
+	}
+	viaHop := filepath.Join(projDir, "viaHop.json")
+	if err := os.Symlink("hop"+string(filepath.Separator)+".."+string(filepath.Separator)+"config.json", viaHop); err != nil {
+		t.Fatal(err)
+	}
+	wantDotDotHops := []string{viaHop, hopLink, deepConfig}
+	gotDotDotResolved, gotDotDotHops, err := ResolveChain(viaHop)
+	if err != nil {
+		t.Fatalf("ResolveChain(hop/..): %v", err)
+	}
+	if gotDotDotResolved != outsideValid {
+		t.Fatalf("ResolveChain(hop/..) resolved = %q, want %q", gotDotDotResolved, outsideValid)
+	}
+	if !reflect.DeepEqual(gotDotDotHops, wantDotDotHops) {
+		t.Fatalf("ResolveChain(hop/..) hops = %v, want %v", gotDotDotHops, wantDotDotHops)
+	}
+
+	// Deduplicates repeated intermediate directory symlink hops.
+	subDir := filepath.Join(projDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(projDir, "dirlink")
+	if err := os.Symlink("sub", dirLink); err != nil {
+		t.Fatal(err)
+	}
+	subTarget := filepath.Join(subDir, "c.json")
+	if err := os.WriteFile(subTarget, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subHop := filepath.Join(subDir, "b.json")
+	if err := os.Symlink(filepath.Join("..", "dirlink", "c.json"), subHop); err != nil {
+		t.Fatal(err)
+	}
+	entryLink := filepath.Join(projDir, "entry.json")
+	if err := os.Symlink(filepath.Join("dirlink", "b.json"), entryLink); err != nil {
+		t.Fatal(err)
+	}
+	gotDedupResolved, gotDedupHops, err := ResolveChain(entryLink)
+	if err != nil {
+		t.Fatalf("ResolveChain(dedup): %v", err)
+	}
+	if gotDedupResolved != subTarget {
+		t.Fatalf("ResolveChain(dedup) resolved = %q, want %q", gotDedupResolved, subTarget)
+	}
+	wantDedupHops := []string{entryLink, dirLink, subHop}
+	if !reflect.DeepEqual(gotDedupHops, wantDedupHops) {
+		t.Fatalf("ResolveChain(dedup) hops = %v, want %v", gotDedupHops, wantDedupHops)
+	}
+
+	// EvalChain accepts directory symlink targets while ResolveChain rejects them.
+	dirSymlink := filepath.Join(projDir, "dir-symlink")
+	if err := os.Symlink(outsideDir, dirSymlink); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ResolveChain(dirSymlink); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("ResolveChain(dir-symlink) error = %v, want not a regular file", err)
+	}
+	gotDirEval, gotDirHops, err := EvalChain(dirSymlink)
+	if err != nil {
+		t.Fatalf("EvalChain(dir-symlink): %v", err)
+	}
+	if gotDirEval != outsideDir || !reflect.DeepEqual(gotDirHops, []string{dirSymlink}) {
+		t.Fatalf("EvalChain(dir-symlink) = (%q, %v), want (%q, [%q])", gotDirEval, gotDirHops, outsideDir, dirSymlink)
 	}
 }

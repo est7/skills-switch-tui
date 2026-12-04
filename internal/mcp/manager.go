@@ -88,6 +88,62 @@ func NewManagerWithUserHome(projectRoot, userHome string, catalog Catalog, clien
 	}
 }
 
+func oppositeScope(scope Scope) Scope {
+	if scope == ScopeGlobal {
+		return ScopeProject
+	}
+	return ScopeGlobal
+}
+
+type clientScopeBinding struct {
+	clientID  client.ID
+	scope     Scope
+	path      string
+	format    client.MCPFormat
+	canonical string
+}
+
+type canonicalScopeIndex struct {
+	byCanonical map[string][]clientScopeBinding
+	byClient    map[client.ID]map[Scope]clientScopeBinding
+}
+
+func (m Manager) buildCanonicalScopeIndex() canonicalScopeIndex {
+	ids := m.clients.IDsFor(client.CapabilityMCP)
+	index := canonicalScopeIndex{
+		byCanonical: make(map[string][]clientScopeBinding, len(ids)*2),
+		byClient:    make(map[client.ID]map[Scope]clientScopeBinding, len(ids)),
+	}
+	for _, id := range ids {
+		for _, scope := range []Scope{ScopeProject, ScopeGlobal} {
+			if !m.SupportsScope(id, scope) {
+				continue
+			}
+			path, format, err := m.TargetFile(id, scope)
+			if err != nil {
+				continue
+			}
+			canonical, err := atomicfile.CanonicalPath(path)
+			if err != nil {
+				continue
+			}
+			binding := clientScopeBinding{
+				clientID:  id,
+				scope:     scope,
+				path:      path,
+				format:    format,
+				canonical: canonical,
+			}
+			index.byCanonical[canonical] = append(index.byCanonical[canonical], binding)
+			if index.byClient[id] == nil {
+				index.byClient[id] = make(map[Scope]clientScopeBinding, 2)
+			}
+			index.byClient[id][scope] = binding
+		}
+	}
+	return index
+}
+
 func normalizeScope(scope Scope) (Scope, error) {
 	switch scope {
 	case "", ScopeProject:
@@ -531,6 +587,7 @@ func (m Manager) TargetPathsForOps(operations []Operation) ([]string, error) {
 	if len(operations) == 0 {
 		return nil, nil
 	}
+	index := m.buildCanonicalScopeIndex()
 	seen := make(map[string]struct{}, len(operations)*2)
 	paths := make([]string, 0, len(operations)*2)
 	addPath := func(path string) {
@@ -540,6 +597,19 @@ func (m Manager) TargetPathsForOps(operations []Operation) ([]string, error) {
 		}
 		seen[clean] = struct{}{}
 		paths = append(paths, clean)
+	}
+	touchedCanonicals := make(map[string]struct{}, len(operations)*2)
+	touchedOrder := make([]string, 0, len(operations)*2)
+	addTouchedCanonical := func(path string) {
+		canon, err := atomicfile.CanonicalPath(path)
+		if err != nil {
+			return
+		}
+		if _, ok := touchedCanonicals[canon]; ok {
+			return
+		}
+		touchedCanonicals[canon] = struct{}{}
+		touchedOrder = append(touchedOrder, canon)
 	}
 
 	if m.catalog.Path != "" {
@@ -556,15 +626,24 @@ func (m Manager) TargetPathsForOps(operations []Operation) ([]string, error) {
 			return nil, err
 		}
 		addPath(path)
+		addTouchedCanonical(path)
 
 		if operation.Enabled && scope == ScopeGlobal && m.SupportsScope(operation.Client, ScopeProject) {
 			if projectPath, _, projErr := m.TargetFile(operation.Client, ScopeProject); projErr == nil {
 				addPath(projectPath)
+				addTouchedCanonical(projectPath)
 			}
 		}
 		if operation.Enabled && scope == ScopeProject && m.SupportsScope(operation.Client, ScopeGlobal) {
 			if globalPath, _, globalErr := m.TargetFile(operation.Client, ScopeGlobal); globalErr == nil {
 				addPath(globalPath)
+			}
+		}
+	}
+	for _, canon := range touchedOrder {
+		for _, binding := range index.byCanonical[canon] {
+			if opp, ok := index.byClient[binding.clientID][oppositeScope(binding.scope)]; ok {
+				addPath(opp.path)
 			}
 		}
 	}
@@ -753,13 +832,14 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 			plan.changed = true
 		}
 	}
+	index := m.buildCanonicalScopeIndex()
 	if len(conflicts) == 0 {
 		// Auto-promotion runs after all explicit operations so client ordering
 		// cannot mask an explicit enable/disable targeting an aliased file.
 		for _, item := range appliedOps {
 			if item.operation.Scope == ScopeGlobal && item.operation.Enabled && m.SupportsScope(item.operation.Client, ScopeProject) {
 				item.plan.verifyOnly = true
-				conflict, err := m.planAutoPromotion(item.operation, item.server, plans, explicitIntents, addAlias)
+				conflict, err := m.planAutoPromotion(item.operation, item.server, plans, explicitIntents, index, addAlias)
 				if err != nil {
 					return nil, err
 				}
@@ -770,7 +850,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		}
 	}
 	if len(conflicts) == 0 {
-		postConflicts, err := m.verifyPostMergeState(appliedOps, explicitIntents, plans, addAlias)
+		postConflicts, err := m.verifyPostMergeState(appliedOps, explicitIntents, plans, index, addAlias)
 		if err != nil {
 			return nil, err
 		}
@@ -915,25 +995,46 @@ func (m Manager) verifyPostMergeState(
 	appliedOps []appliedOperation,
 	explicitIntents map[intentKey]*fileServerIntent,
 	plans map[string]*filePlan,
+	index canonicalScopeIndex,
 	addAlias func(string, string, string),
 ) ([]Conflict, error) {
 	var conflicts []Conflict
 	checked := make(map[string]struct{}, len(appliedOps))
-	for _, item := range appliedOps {
-		if !item.operation.Enabled || !m.SupportsScope(item.operation.Client, ScopeProject) || !m.SupportsScope(item.operation.Client, ScopeGlobal) {
-			continue
+	checkClientServer := func(clientID client.ID, server Server) error {
+		if !m.SupportsScope(clientID, ScopeProject) || !m.SupportsScope(clientID, ScopeGlobal) {
+			return nil
 		}
-		pairKey := string(item.operation.Client) + "\x00" + item.operation.Server
+		pairKey := string(clientID) + "\x00" + server.Name
 		if _, seen := checked[pairKey]; seen {
-			continue
+			return nil
 		}
 		checked[pairKey] = struct{}{}
-		conflict, err := m.checkPostMergeMutualExclusion(item.operation.Client, item.server, plans, addAlias)
+		conflict, err := m.checkPostMergeMutualExclusion(clientID, server, plans, addAlias)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if conflict != nil {
 			conflicts = append(conflicts, *conflict)
+		}
+		return nil
+	}
+	for _, item := range appliedOps {
+		if !item.operation.Enabled {
+			continue
+		}
+		if err := checkClientServer(item.operation.Client, item.server); err != nil {
+			return nil, err
+		}
+		canons := []string{item.plan.canonicalPath}
+		if b, ok := index.byClient[item.operation.Client][oppositeScope(item.operation.Scope)]; ok {
+			canons = append(canons, b.canonical)
+		}
+		for _, canon := range canons {
+			for _, binding := range index.byCanonical[canon] {
+				if err := checkClientServer(binding.clientID, item.server); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	reportedContradiction := make(map[intentKey]bool)
@@ -1014,6 +1115,7 @@ func (m Manager) planAutoPromotion(
 	server Server,
 	plans map[string]*filePlan,
 	explicitIntents map[intentKey]*fileServerIntent,
+	index canonicalScopeIndex,
 	addAlias func(string, string, string),
 ) (*Conflict, error) {
 	proj, _, sameTarget, ok, err := m.resolveDualScopeTargets(operation.Client, server, addAlias)
@@ -1038,6 +1140,14 @@ func (m Manager) planAutoPromotion(
 			Path:   proj.path,
 			Reason: fmt.Sprintf("server %q is globally configured and cannot be retired from %s while also requested enabled there", operation.Server, proj.path),
 		}, nil
+	}
+	for _, binding := range index.byCanonical[proj.canonical] {
+		if binding.scope == ScopeGlobal && binding.clientID != operation.Client {
+			return &Conflict{
+				Path:   proj.path,
+				Reason: fmt.Sprintf("server %q is globally configured for %s at %s and cannot be retired from %s", operation.Server, binding.clientID, binding.path, proj.path),
+			}, nil
+		}
 	}
 	if err := projectPlan.document.remove(operation.Server); err != nil {
 		return nil, fmt.Errorf("plan MCP auto-promotion removal in %s: %w", proj.path, err)

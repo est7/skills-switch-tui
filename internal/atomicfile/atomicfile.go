@@ -20,27 +20,8 @@ import (
 // input path or resolved final symlink target) or existing non-regular file is
 // an error.
 func Resolve(path string) (string, error) {
-	resolved, err := resolvePath(path)
-	if err != nil {
-		return "", err
-	}
-	if resolved.trailingSep {
-		return "", fmt.Errorf("config path is not a regular file: %s", resolved.real)
-	}
-	if !resolved.existed {
-		return resolved.real, nil
-	}
-	info, err := os.Lstat(resolved.real)
-	if errors.Is(err, os.ErrNotExist) {
-		return resolved.real, nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("config path is not a regular file: %s", resolved.real)
-	}
-	return resolved.real, nil
+	resolved, _, err := ResolveChain(path)
+	return resolved, err
 }
 
 // Read returns path's bytes, whether it exists, and its permission bits. A

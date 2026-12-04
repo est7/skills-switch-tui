@@ -2349,3 +2349,208 @@ func TestCatalogRejectsDanglingDirectorySymlink(t *testing.T) {
 		t.Fatal("LoadCatalog(mcp.json -> future/) unexpectedly succeeded")
 	}
 }
+
+// R8-B1: Alias validation and locking must cover ALL registered CapabilityMCP
+// clients, including non-batch clients whose config files alias a batch target.
+func TestAliasedNonBatchClientR8B1(t *testing.T) {
+	alphaClient := client.ID("alpha")
+	betaClient := client.ID("beta")
+	newAlphaBetaManager := func(t *testing.T, project, home string) Manager {
+		t.Helper()
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			alphaClient: {
+				ProjectMCPFile:   ".alpha.json",
+				ProjectMCPFormat: client.MCPClaudeJSON,
+				UserMCPFile:      ".alpha-global.json",
+				UserMCPFormat:    client.MCPClaudeJSON,
+			},
+			betaClient: {
+				ProjectMCPFile:   ".beta/mcp.json",
+				ProjectMCPFormat: client.MCPClaudeJSON,
+				UserMCPFile:      ".beta-global.json",
+				UserMCPFormat:    client.MCPClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		return NewManagerWithUserHome(project, home, Catalog{Servers: map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		}}, registry)
+	}
+
+	srvJSON := "{\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"srv-bin\"\n    }\n  }\n}\n"
+
+	t.Run("beta.project == alpha.global with srv only in alpha.project rejects beta project enable", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		alphaGlobal := filepath.Join(home, ".alpha-global.json")
+		alphaProject := filepath.Join(project, ".alpha.json")
+		writeTestFile(t, alphaProject, srvJSON)
+
+		betaProjectDir := filepath.Join(project, ".beta")
+		if err := os.MkdirAll(betaProjectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(alphaGlobal, filepath.Join(betaProjectDir, "mcp.json")); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := newAlphaBetaManager(t, project, home)
+		ops := []Operation{{Server: "srv", Client: betaClient, Scope: ScopeProject, Enabled: true}}
+
+		lockPaths, err := manager.TargetPathsForOps(ops)
+		if err != nil {
+			t.Fatalf("TargetPathsForOps: %v", err)
+		}
+		foundAlphaProject := false
+		for _, p := range lockPaths {
+			if p == filepath.Clean(alphaProject) {
+				foundAlphaProject = true
+				break
+			}
+		}
+		if !foundAlphaProject {
+			t.Fatalf("TargetPathsForOps = %v, missing aliased non-batch opposite scope %s", lockPaths, alphaProject)
+		}
+
+		err = manager.Apply(ops)
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) || !strings.Contains(err.Error(), "globally configured") {
+			t.Fatalf("Apply() error = %v, want ConflictError mentioning globally configured", err)
+		}
+		if _, statErr := os.Lstat(alphaGlobal); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("alphaGlobal was created despite conflict: %v", statErr)
+		}
+		if got := readTestFile(t, alphaProject); got != srvJSON {
+			t.Fatalf("alphaProject modified despite conflict:\ngot:\n%s\nwant:\n%s", got, srvJSON)
+		}
+	})
+
+	t.Run("alpha.global == beta.project holding srv rejects beta global enable without deleting alpha.global", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		alphaGlobal := filepath.Join(home, ".alpha-global.json")
+		alphaProject := filepath.Join(project, ".alpha.json")
+		betaGlobal := filepath.Join(home, ".beta-global.json")
+		writeTestFile(t, alphaGlobal, srvJSON)
+
+		betaProjectDir := filepath.Join(project, ".beta")
+		if err := os.MkdirAll(betaProjectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(alphaGlobal, filepath.Join(betaProjectDir, "mcp.json")); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := newAlphaBetaManager(t, project, home)
+		ops := []Operation{{Server: "srv", Client: betaClient, Scope: ScopeGlobal, Enabled: true}}
+
+		lockPaths, err := manager.TargetPathsForOps(ops)
+		if err != nil {
+			t.Fatalf("TargetPathsForOps: %v", err)
+		}
+		foundAlphaProject := false
+		for _, p := range lockPaths {
+			if p == filepath.Clean(alphaProject) {
+				foundAlphaProject = true
+				break
+			}
+		}
+		if !foundAlphaProject {
+			t.Fatalf("TargetPathsForOps = %v, missing aliased non-batch opposite scope %s", lockPaths, alphaProject)
+		}
+
+		err = manager.Apply(ops)
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) {
+			t.Fatalf("Apply() error = %v, want ConflictError", err)
+		}
+		if _, statErr := os.Lstat(betaGlobal); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("betaGlobal was created despite conflict: %v", statErr)
+		}
+		if got := readTestFile(t, alphaGlobal); got != srvJSON {
+			t.Fatalf("alphaGlobal was mutated despite conflict:\ngot:\n%s\nwant:\n%s", got, srvJSON)
+		}
+	})
+
+	t.Run("beta.global == alpha.project with srv in alpha.global rejects beta global enable", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		alphaGlobal := filepath.Join(home, ".alpha-global.json")
+		alphaProject := filepath.Join(project, ".alpha.json")
+		betaGlobal := filepath.Join(home, ".beta-global.json")
+		writeTestFile(t, alphaGlobal, srvJSON)
+		if err := os.Symlink(alphaProject, betaGlobal); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := newAlphaBetaManager(t, project, home)
+		ops := []Operation{{Server: "srv", Client: betaClient, Scope: ScopeGlobal, Enabled: true}}
+
+		lockPaths, err := manager.TargetPathsForOps(ops)
+		if err != nil {
+			t.Fatalf("TargetPathsForOps: %v", err)
+		}
+		foundAlphaGlobal := false
+		for _, p := range lockPaths {
+			if p == filepath.Clean(alphaGlobal) {
+				foundAlphaGlobal = true
+				break
+			}
+		}
+		if !foundAlphaGlobal {
+			t.Fatalf("TargetPathsForOps = %v, missing aliased non-batch opposite scope %s", lockPaths, alphaGlobal)
+		}
+
+		err = manager.Apply(ops)
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) || !strings.Contains(err.Error(), "globally configured") {
+			t.Fatalf("Apply() error = %v, want ConflictError mentioning globally configured", err)
+		}
+		if _, statErr := os.Lstat(alphaProject); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("alphaProject was created despite conflict: %v", statErr)
+		}
+		if got := readTestFile(t, alphaGlobal); got != srvJSON {
+			t.Fatalf("alphaGlobal was mutated despite conflict:\ngot:\n%s\nwant:\n%s", got, srvJSON)
+		}
+	})
+
+	t.Run("beta.project == alpha.global records verifyOnly sentinel on non-batch alpha.project", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		alphaGlobal := filepath.Join(home, ".alpha-global.json")
+		alphaProject := filepath.Join(project, ".alpha.json")
+
+		betaProjectDir := filepath.Join(project, ".beta")
+		if err := os.MkdirAll(betaProjectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(alphaGlobal, filepath.Join(betaProjectDir, "mcp.json")); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := newAlphaBetaManager(t, project, home)
+		prepared, err := manager.Prepare([]Operation{{Server: "srv", Client: betaClient, Scope: ScopeProject, Enabled: true}})
+		if err != nil {
+			t.Fatalf("Prepare(beta project when alpha.project absent): %v", err)
+		}
+
+		// TargetPaths() must not leak verifyOnly sentinel alphaProject.
+		if got := prepared.TargetPaths(); len(got) != 1 {
+			t.Fatalf("TargetPaths() = %v, want 1 target path", got)
+		}
+
+		// Externally creating alpha.project between Prepare and Verify/Apply must fail verification.
+		writeTestFile(t, alphaProject, srvJSON)
+		if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "created or removed") {
+			t.Fatalf("Verify() after late alphaProject creation = %v, want created or removed", err)
+		}
+		if err := prepared.Apply(); err == nil || !strings.Contains(err.Error(), "created or removed") {
+			t.Fatalf("Apply() after late alphaProject creation = %v, want created or removed", err)
+		}
+		if _, statErr := os.Lstat(alphaGlobal); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("alphaGlobal was created despite failed Verify: %v", statErr)
+		}
+	})
+}

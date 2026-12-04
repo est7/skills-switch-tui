@@ -13,6 +13,7 @@ const maxSymlinkHops = 64
 type resolvedPath struct {
 	real        string
 	canonical   string
+	hops        []string
 	existed     bool
 	trailingSep bool
 }
@@ -23,11 +24,49 @@ type resolvedPath struct {
 // EvalPath accepts directories as well as regular files and not-yet-created
 // paths.
 func EvalPath(path string) (string, error) {
-	resolved, err := resolvePath(path)
+	resolved, _, err := EvalChain(path)
+	return resolved, err
+}
+
+// EvalChain resolves symlinks in both parent directories and the final path
+// component (including dangling symlinks and non-existent tails), returning the
+// real path with exact on-disk casing for existing components together with
+// every deduplicated symlink hop traversed along the chain.
+func EvalChain(path string) (resolved string, hops []string, err error) {
+	r, err := resolvePath(path)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return resolved.real, nil
+	return r.real, r.hops, nil
+}
+
+// ResolveChain follows symlinks in both parent directories and the final path
+// component to the regular file a write must replace, returning the final
+// resolved path together with every deduplicated symlink hop traversed along
+// the chain. Like Resolve, ResolveChain rejects trailing path separators and
+// existing non-regular files.
+func ResolveChain(path string) (resolved string, hops []string, err error) {
+	r, err := resolvePath(path)
+	if err != nil {
+		return "", nil, err
+	}
+	if r.trailingSep {
+		return "", nil, fmt.Errorf("config path is not a regular file: %s", r.real)
+	}
+	if !r.existed {
+		return r.real, r.hops, nil
+	}
+	info, err := os.Lstat(r.real)
+	if errors.Is(err, os.ErrNotExist) {
+		return r.real, r.hops, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("config path is not a regular file: %s", r.real)
+	}
+	return r.real, r.hops, nil
 }
 
 // CanonicalPath resolves path to a stable canonical identity suitable for
@@ -61,7 +100,9 @@ func resolvePath(path string) (resolvedPath, error) {
 	dest, parts, trailingSep := splitVolumeAndRawSegments(absRaw)
 	volLen := len(dest)
 	var tail []string
-	hops := 0
+	var hops []string
+	hopSeen := make(map[string]bool)
+	hopCount := 0
 	seen := make(map[string]bool)
 
 	for i := 0; i < len(parts); {
@@ -102,8 +143,8 @@ func resolvePath(path string) (resolvedPath, error) {
 		}
 
 		if info.Mode()&os.ModeSymlink != 0 {
-			hops++
-			if hops > maxSymlinkHops {
+			hopCount++
+			if hopCount > maxSymlinkHops {
 				return resolvedPath{}, fmt.Errorf("symlink chain exceeds %d links: %s", maxSymlinkHops, path)
 			}
 			loopKey := nextDest + "\x00" + strings.Join(parts[i+1:], "\x00")
@@ -118,6 +159,10 @@ func resolvePath(path string) (resolvedPath, error) {
 			}
 			if target == "" {
 				return resolvedPath{}, fmt.Errorf("empty symlink target at %s", nextDest)
+			}
+			if !hopSeen[nextDest] {
+				hopSeen[nextDest] = true
+				hops = append(hops, nextDest)
 			}
 			isLast := i+1 == len(parts)
 			if isAbsoluteSymlinkTarget(target) {
@@ -156,6 +201,7 @@ func resolvePath(path string) (resolvedPath, error) {
 			return resolvedPath{
 				real:        realFull,
 				canonical:   foldMissingRoot(realFull),
+				hops:        hops,
 				existed:     false,
 				trailingSep: trailingSep,
 			}, nil
@@ -179,6 +225,7 @@ func resolvePath(path string) (resolvedPath, error) {
 	return resolvedPath{
 		real:        realFull,
 		canonical:   canonicalFull,
+		hops:        hops,
 		existed:     len(tail) == 0,
 		trailingSep: trailingSep,
 	}, nil
