@@ -3,10 +3,10 @@ package plugin
 import (
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
+	"strings"
 
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/catalog"
 	"github.com/est7/skills-switch-tui/internal/client"
 	"github.com/est7/skills-switch-tui/internal/filelock"
@@ -68,6 +68,7 @@ type ApplyResult struct {
 
 type txStep interface {
 	Name() string
+	Changed() bool
 	Verify() error
 	Apply() error
 	Rollback() error
@@ -79,6 +80,7 @@ type mcpTxStep struct {
 }
 
 func (s mcpTxStep) Name() string       { return "mcp" }
+func (s mcpTxStep) Changed() bool      { return s.prepared.Changed() }
 func (s mcpTxStep) Verify() error      { return s.prepared.Verify() }
 func (s mcpTxStep) Apply() error       { return s.prepared.Apply() }
 func (s mcpTxStep) Rollback() error    { return s.prepared.Rollback() }
@@ -89,6 +91,7 @@ type hooksTxStep struct {
 }
 
 func (s hooksTxStep) Name() string       { return "hook-bundles" }
+func (s hooksTxStep) Changed() bool      { return s.prepared.Changed() }
 func (s hooksTxStep) Verify() error      { return s.prepared.Verify() }
 func (s hooksTxStep) Apply() error       { return s.prepared.Apply() }
 func (s hooksTxStep) Rollback() error    { return s.prepared.Rollback() }
@@ -99,6 +102,7 @@ type skillsTxStep struct {
 }
 
 func (s skillsTxStep) Name() string    { return "skills" }
+func (s skillsTxStep) Changed() bool   { return s.prepared.Changed() }
 func (s skillsTxStep) Verify() error   { return s.prepared.Verify() }
 func (s skillsTxStep) Apply() error    { return s.prepared.Apply() }
 func (s skillsTxStep) Rollback() error { return s.prepared.Rollback() }
@@ -115,6 +119,7 @@ type userResourceTxStep struct {
 }
 
 func (s userResourceTxStep) Name() string       { return s.name }
+func (s userResourceTxStep) Changed() bool      { return s.prepared.Changed() }
 func (s userResourceTxStep) Verify() error      { return s.prepared.Verify() }
 func (s userResourceTxStep) Apply() error       { return s.prepared.Apply() }
 func (s userResourceTxStep) Rollback() error    { return s.prepared.Rollback() }
@@ -130,12 +135,17 @@ func (m Manager) Apply(req ApplyRequest) (ApplyResult, error) {
 	if err := m.requireRootsFor(p); err != nil {
 		return ApplyResult{}, err
 	}
-	if err := m.verifySSOTReferences(p); err != nil {
-		return ApplyResult{}, err
+	if req.Enabled {
+		if err := m.verifySSOTReferences(p); err != nil {
+			return ApplyResult{}, err
+		}
 	}
 	candidateClients, explicitClients, err := m.resolveCandidateClients(req.Clients)
 	if err != nil {
 		return ApplyResult{}, err
+	}
+	if req.DryRun {
+		return m.applyLocked(p, candidateClients, explicitClients, req)
 	}
 
 	lockPaths, err := m.collectLockTargets(p, candidateClients, req.Enabled)
@@ -219,6 +229,9 @@ func (m Manager) collectLockTargets(p Plugin, clientIDs []client.ID, enabled boo
 
 	mcpOps := make([]mcp.Operation, 0)
 	for _, member := range p.Members {
+		if !enabled && !m.memberExists(member) {
+			continue
+		}
 		switch member.Kind {
 		case KindSkill:
 			projScope := toProjectionScope(member.Scope)
@@ -269,8 +282,13 @@ func (m Manager) collectLockTargets(p Plugin, clientIDs []client.ID, enabled boo
 			}
 
 		case KindHookBundle:
+			bundle, ok := m.hookBundles[member.ID]
+			if !ok {
+				continue
+			}
 			for _, cid := range clientIDs {
-				if !m.clients.Supports(cid, client.CapabilityUserHooks) {
+				def, hasDef := m.clients.Definition(cid)
+				if !hasDef || !def.Supports(client.CapabilityUserHooks) || !bundle.Supports(def.UserHooksAdapter) {
 					continue
 				}
 				if target, _, err := m.clients.UserHooks(m.userHome, cid); err == nil {
@@ -321,6 +339,25 @@ func (m Manager) skillDir(cid client.ID, scope projection.Scope) (string, error)
 	return m.clients.TargetDir(m.projectRoot, cid)
 }
 
+func (m Manager) memberExists(member Member) bool {
+	switch member.Kind {
+	case KindSkill:
+		_, ok := m.skills.Skill(member.ID)
+		return ok
+	case KindMCP:
+		_, ok := m.mcp.Server(member.ID)
+		return ok
+	case KindHookBundle:
+		_, ok := m.hookBundles[member.ID]
+		return ok
+	case KindHook, KindCommand, KindAgent, KindOutputStyle:
+		_, ok := m.userResources[toUserResourceKind(member.Kind)].Resource(member.ID)
+		return ok
+	default:
+		return false
+	}
+}
+
 func (m Manager) collectSharedSkillPeerGlobalDirs(cid client.ID, add func(string)) {
 	if m.projectRoot == "" || m.userHome == "" {
 		return
@@ -329,13 +366,20 @@ func (m Manager) collectSharedSkillPeerGlobalDirs(cid client.ID, add func(string
 	if err != nil {
 		return
 	}
-	want := canonicalPathOrClean(targetDir)
+	want, err := atomicfile.CanonicalPath(targetDir)
+	if err != nil {
+		return
+	}
 	for _, peer := range m.clients.IDsFor(client.CapabilityProjectSkills) {
 		if peer == cid || !m.projection.SupportsScope(peer, projection.ScopeGlobal) {
 			continue
 		}
 		peerDir, err := m.clients.TargetDir(m.projectRoot, peer)
-		if err != nil || canonicalPathOrClean(peerDir) != want {
+		if err != nil {
+			continue
+		}
+		peerCanonical, err := atomicfile.CanonicalPath(peerDir)
+		if err != nil || peerCanonical != want {
 			continue
 		}
 		if peerGlobalDir, err := m.clients.UserSkillsTargetDir(m.userHome, peer); err == nil {
@@ -348,6 +392,7 @@ type plannedBatches struct {
 	activeClients  []client.ID
 	operations     []OperationResult
 	skipped        []SkippedItem
+	warnings       []string
 	mcpOps         []mcp.Operation
 	hookBundleOps  []hooks.BundleOperation
 	skillOps       []projection.Operation
@@ -484,14 +529,14 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 
 	// Reconcile hook-bundle changed flags with hooks.BundleManager's exact plan.
 	applyHookChangedFlags(batches.operations, hooksResult)
-	changed := computeChanged(batches.operations, hooksResult, skillsPrepared)
+	changed := computeChanged(steps)
 
 	shifts := hooksResult.Shifts
 	if shifts == nil {
 		shifts = []hooks.IndexShift{}
 	}
 
-	var warnings []string
+	warnings := append([]string(nil), batches.warnings...)
 	if !req.Enabled {
 		warnings = append(warnings, m.sharedDisableWarnings(p, batches.operations, hookStates)...)
 	}
@@ -572,11 +617,32 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 	skillGroupOrder := make([]skillBatchKey, 0)
 
 	var rogueConflicts []error
+	var missingWarnings []string
+	seenMissing := make(map[string]struct{})
 	for _, cid := range candidateClients {
 		applicableCount := 0
 		clientSkipped := make([]SkippedItem, 0)
 
 		for _, mi := range inspection.Resources {
+			if !mi.Exists {
+				// Reachable on disable when a referenced SSOT resource was removed
+				// after the plugin was enabled; skip it with a warning so remaining
+				// members still disable cleanly.
+				missingKey := fmt.Sprintf("%s:%s", mi.Kind, mi.ID)
+				if _, seen := seenMissing[missingKey]; !seen {
+					seenMissing[missingKey] = struct{}{}
+					missingWarnings = append(missingWarnings, fmt.Sprintf("skipped missing %s %q (no longer in SSOT catalog)", mi.Kind, mi.ID))
+				}
+				clientSkipped = append(clientSkipped, SkippedItem{
+					Kind:   mi.Kind,
+					ID:     mi.ID,
+					Scope:  mi.Scope,
+					Client: cid,
+					Reason: fmt.Sprintf("missing %s %q in SSOT catalog", mi.Kind, mi.ID),
+				})
+				continue
+			}
+
 			view := mi.Clients[cid]
 			if !view.Applicable {
 				if view.State == StateConflict {
@@ -594,7 +660,7 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 			}
 
 			applicableCount++
-			opChanged := memberWillChange(view.State, enabled)
+			opChanged := m.memberOperationWillChange(mi, cid, view, enabled)
 			batches.operations = append(batches.operations, OperationResult{
 				Kind:    mi.Kind,
 				ID:      mi.ID,
@@ -668,6 +734,9 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 
 		if applicableCount == 0 {
 			if explicitClients {
+				if len(missingWarnings) > 0 {
+					return plannedBatches{}, fmt.Errorf("plugin %s has no disableable resources for client %s (%s)", p.ID, cid, strings.Join(missingWarnings, "; "))
+				}
 				return plannedBatches{}, fmt.Errorf("plugin %s has no resources compatible with client %s", p.ID, cid)
 			}
 			batches.skipped = append(batches.skipped, clientSkipped...)
@@ -681,8 +750,12 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 		return plannedBatches{}, fmt.Errorf("plugin %s conflicts on incompatible targets: %w", p.ID, err)
 	}
 	if len(batches.activeClients) == 0 {
+		if len(missingWarnings) > 0 {
+			return plannedBatches{}, fmt.Errorf("plugin %s has no disableable resources remaining (%s)", p.ID, strings.Join(missingWarnings, "; "))
+		}
 		return plannedBatches{}, fmt.Errorf("plugin %s has no compatible clients", p.ID)
 	}
+	batches.warnings = missingWarnings
 
 	for _, key := range skillGroupOrder {
 		batches.skillOps = append(batches.skillOps, projection.Operation{
@@ -695,11 +768,28 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 	return batches, nil
 }
 
-func memberWillChange(current ClientState, enabled bool) bool {
+func (m Manager) memberOperationWillChange(mi MemberInspection, cid client.ID, view MemberClientView, enabled bool) bool {
 	if enabled {
-		return current != StateEnabled
+		if view.State != StateEnabled {
+			return true
+		}
+		// Global enable on an already globally-enabled MCP server or Skill still
+		// mutates disk when auto-promotion retires a duplicate project copy.
+		if mi.Kind == KindMCP && mi.Scope == ScopeGlobal && m.mcpManager.SupportsScope(cid, mcp.ScopeProject) {
+			if state, err := m.mcpManager.StateAt(mi.ID, cid, mcp.ScopeProject); err == nil && state == mcp.StateDuplicate {
+				return true
+			}
+		}
+		if mi.Kind == KindSkill && mi.Scope == ScopeGlobal && m.projection.SupportsScope(cid, projection.ScopeProject) {
+			if skill, ok := m.skills.Skill(mi.ID); ok {
+				if state, err := m.projection.StateAt(skill, cid, projection.ScopeProject); err == nil && state == projection.StateDuplicate {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	return current == StateEnabled || current == StateStale
+	return view.State == StateEnabled || view.State == StateStale || view.duplicate
 }
 
 func checkCrossStepConfigFileOverlap(mcpPrepared *mcp.PreparedApply, hooksPrepared *hooks.PreparedApply) error {
@@ -708,11 +798,18 @@ func checkCrossStepConfigFileOverlap(mcpPrepared *mcp.PreparedApply, hooksPrepar
 	}
 	mcpFiles := make(map[string]struct{})
 	for _, path := range mcpPrepared.TargetPaths() {
-		mcpFiles[canonicalPathOrClean(path)] = struct{}{}
+		key, err := atomicfile.CanonicalPath(path)
+		if err != nil {
+			return fmt.Errorf("resolve MCP target path %s: %w", path, err)
+		}
+		mcpFiles[key] = struct{}{}
 	}
 	var overlaps []error
 	for _, path := range hooksPrepared.TargetFiles() {
-		key := canonicalPathOrClean(path)
+		key, err := atomicfile.CanonicalPath(path)
+		if err != nil {
+			return fmt.Errorf("resolve hook target path %s: %w", path, err)
+		}
 		if _, collision := mcpFiles[key]; collision {
 			overlaps = append(overlaps, fmt.Errorf("cross-resource config file conflict: %s is targeted by both MCP and hook bundles", key))
 		}
@@ -787,12 +884,9 @@ func applyHookChangedFlags(ops []OperationResult, hooksResult hooks.ApplyResult)
 	}
 }
 
-func computeChanged(ops []OperationResult, hooksResult hooks.ApplyResult, skillsPrepared *projection.PreparedApply) bool {
-	if hooksResult.Changed || (skillsPrepared != nil && skillsPrepared.Changed()) {
-		return true
-	}
-	for _, op := range ops {
-		if op.Changed {
+func computeChanged(steps []txStep) bool {
+	for _, step := range steps {
+		if step.Changed() {
 			return true
 		}
 	}
@@ -901,31 +995,4 @@ func (m Manager) sharedDisableWarnings(target Plugin, ops []OperationResult, exi
 	}
 	sort.Strings(warnings)
 	return warnings
-}
-
-func canonicalPathOrClean(path string) string {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return filepath.Clean(path)
-	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved)
-	}
-	var tail []string
-	for current := filepath.Clean(abs); ; {
-		if resolved, err := filepath.EvalSymlinks(current); err == nil {
-			for index := len(tail) - 1; index >= 0; index-- {
-				resolved = filepath.Join(resolved, tail[index])
-			}
-			return filepath.Clean(resolved)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return filepath.Clean(abs)
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return filepath.Clean(abs)
-		}
-		tail = append(tail, filepath.Base(current))
-		current = parent
-	}
 }

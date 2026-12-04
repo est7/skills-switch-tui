@@ -336,5 +336,140 @@ resources:
 	}
 }
 
+func TestDoctorJSONReportsMalformedGlobalMCPConfigAndContinues(t *testing.T) {
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	resourceRoot, projectRoot, base := mutationFixture(t)
+
+	// Configure two MCP servers in catalog so a broken ~/.claude.json would
+	// otherwise repeat or abort before checking plugins and user resources.
+	writePluginTestFile(t, filepath.Join(resourceRoot, "mcp", "mcp.json"), `{
+  "mcpServers": {
+    "alpha": {"url": "https://alpha.example.com/mcp"},
+    "beta": {"url": "https://beta.example.com/mcp"}
+  }
+}`)
+	claudeGlobal := filepath.Join(userHome, ".claude.json")
+	writePluginTestFile(t, claudeGlobal, `{"mcpServers": null}`)
+
+	// Add a downstream userresource conflict AND an invalid plugin to prove
+	// doctor continues past the broken global MCP config.
+	writePluginTestFile(t, filepath.Join(resourceRoot, "commands", "shared", "build.md"), "# build\n")
+	writePluginTestFile(t, filepath.Join(projectRoot, ".claude", "commands", "build.md"), "unmanaged\n")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "broken-ref.yaml"), `version: 1
+id: broken-ref
+resources:
+  skills:
+    - id: local-shared/missing/nope
+      scope: global
+`)
+
+	out, err := execute(t, append(base, "doctor", "--json")...)
+	if err == nil {
+		t.Fatal("doctor unexpectedly reported healthy with malformed ~/.claude.json")
+	}
+	doc := decodeJSON[doctorOutput](t, out)
+	if doc.Healthy {
+		t.Fatalf("expected healthy=false, got %+v", doc)
+	}
+
+	var mcpInvalidIssues []doctorIssue
+	foundCommandConflict := false
+	foundPluginInvalid := false
+	for _, issue := range doc.Issues {
+		if issue.Kind == "mcp" && issue.State == "invalid" {
+			mcpInvalidIssues = append(mcpInvalidIssues, issue)
+		}
+		if issue.Kind == "command" && issue.Resource == "shared/build.md" && issue.State == "conflict" {
+			foundCommandConflict = true
+		}
+		if issue.Kind == "plugin" && issue.Resource == "broken-ref" && issue.State == "invalid" {
+			foundPluginInvalid = true
+		}
+	}
+	if len(mcpInvalidIssues) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated mcp invalid issue for malformed ~/.claude.json, got %+v (all issues: %+v)", mcpInvalidIssues, doc.Issues)
+	}
+	got := mcpInvalidIssues[0]
+	if got.Client != "claude" || got.Scope != "global" || got.Path != claudeGlobal || got.Detail == "" {
+		t.Fatalf("unexpected mcp invalid issue: %+v", got)
+	}
+	if !foundCommandConflict {
+		t.Fatalf("doctor stopped before checking user resources; issues=%+v", doc.Issues)
+	}
+	if !foundPluginInvalid {
+		t.Fatalf("doctor stopped before checking plugins; issues=%+v", doc.Issues)
+	}
+}
+
+func TestExplicitNonGitProjectFlagAllowsGlobalQueriesAndRejectsInvalidPaths(t *testing.T) {
+	userHome := t.TempDir()
+	resourceRoot := t.TempDir()
+	nonGitDir := t.TempDir()
+	notADir := filepath.Join(nonGitDir, "plain-file.txt")
+	missingDir := filepath.Join(nonGitDir, "does-not-exist")
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	writeCLISkill(t, filepath.Join(resourceRoot, "skills", "local", "shared", "core", "alpha"), "alpha")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "mcp", "mcp.json"), `{"mcpServers":{"docs":{"url":"https://mcp.example.com/mcp"}}}`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "global-only.yaml"), `version: 1
+id: global-only
+resources:
+  mcp:
+    - server: docs
+      scope: global
+`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "project-only.yaml"), `version: 1
+id: project-only
+resources:
+  skills:
+    - id: local-shared/core/alpha
+      scope: project
+`)
+	writePluginTestFile(t, notADir, "not a directory\n")
+
+	// plugin list --project <valid-non-git-dir> --json succeeds and falls back to no-project mode.
+	out, err := execute(t, "--resources", resourceRoot, "--project", nonGitDir, "plugin", "list", "--json")
+	if err != nil {
+		t.Fatalf("plugin list --project <non-git-dir> --json failed: %v\n%s", err, out)
+	}
+	listed := decodeJSON[pluginListOutput](t, out)
+	if listed.Project != "" || len(listed.Plugins) != 2 {
+		t.Fatalf("unexpected plugin list output: %+v", listed)
+	}
+	if listed.Plugins[0].ID != "global-only" || listed.Plugins[0].RequiresProject {
+		t.Fatalf("global-only item = %+v", listed.Plugins[0])
+	}
+	if listed.Plugins[1].ID != "project-only" || !listed.Plugins[1].RequiresProject {
+		t.Fatalf("project-only item = %+v", listed.Plugins[1])
+	}
+
+	// mcp list --scope global --project <valid-non-git-dir> --json succeeds.
+	out, err = execute(t, "--resources", resourceRoot, "--project", nonGitDir, "mcp", "list", "--scope", "global", "--json")
+	if err != nil {
+		t.Fatalf("mcp list --scope global --project <non-git-dir> --json failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), `"docs"`) {
+		t.Fatalf("mcp list output missing docs:\n%s", out)
+	}
+
+	// Invalid --project paths (non-existent or non-directory) MUST still fail.
+	if _, err := execute(t, "--resources", resourceRoot, "--project", missingDir, "plugin", "list", "--json"); err == nil {
+		t.Fatal("expected error for non-existent --project on plugin list")
+	}
+	if _, err := execute(t, "--resources", resourceRoot, "--project", notADir, "plugin", "list", "--json"); err == nil {
+		t.Fatal("expected error for non-directory --project on plugin list")
+	}
+	if _, err := execute(t, "--resources", resourceRoot, "--project", missingDir, "mcp", "list", "--scope", "global", "--json"); err == nil {
+		t.Fatal("expected error for non-existent --project on mcp list --scope global")
+	}
+
+	// Project-scoped queries MUST still require a Git project root.
+	if _, err := execute(t, "--resources", resourceRoot, "--project", nonGitDir, "mcp", "list", "--scope", "project", "--json"); err == nil {
+		t.Fatal("expected error for non-git --project on mcp list --scope project")
+	}
+}
+
 // Keep unused import check satisfied if hooks.IndexShift is referenced in assertions.
 var _ hooks.IndexShift

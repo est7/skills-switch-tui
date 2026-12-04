@@ -255,3 +255,137 @@ resources:
 		t.Fatalf("notice panel missing shift or shared-kit warning:\n%s", panel)
 	}
 }
+
+func TestTUIUserResourceToggleRefreshesSharedTargetDirPeers(t *testing.T) {
+	resourcesRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(resourcesRoot, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "commands", "shared", "build.md"), "# build\n")
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "agents", "shared", "reviewer.md"), "# reviewer\n")
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "plugins", "shared-kit.yaml"), `version: 1
+id: shared-kit
+description: Shared directory test plugin
+resources:
+  commands:
+    - id: shared/build.md
+      scope: project
+  agents:
+    - id: shared/reviewer.md
+      scope: global
+`)
+
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		"alpha": {
+			ProjectSkillsDir:   ".alpha/skills",
+			ProjectCommandsDir: ".shared/commands",
+			UserAgentsDir:      ".shared/agents",
+		},
+		"beta": {
+			ProjectSkillsDir:   ".beta/skills",
+			ProjectCommandsDir: ".shared/commands",
+			UserAgentsDir:      ".shared/agents",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+
+	loaded, err := catalog.Load(filepath.Join(resourcesRoot, "skills"), registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userResources := make(map[userresource.Kind]UserResourceSet)
+	for _, descriptor := range userresource.Descriptors() {
+		cat, err := userresource.Discover(filepath.Join(resourcesRoot, descriptor.Directory), descriptor.Kind, registry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		userResources[descriptor.Kind] = UserResourceSet{
+			Catalog: cat,
+			Manager: userresource.NewManager(projectRoot, userHome, registry),
+		}
+	}
+
+	model := NewModel(loaded, projectRoot, projection.NewWithUserHome(projectRoot, userHome, loaded), nil, i18n.New(i18n.English), Resources{
+		UserResources: userResources,
+		Plugins: PluginSet{
+			ResourcesRoot: resourcesRoot,
+			PluginsRoot:   filepath.Join(resourcesRoot, "plugins"),
+		},
+		UserHome: userHome,
+	})
+
+	cmdRes, ok := userResources[userresource.KindCommand].Catalog.Resource("shared/build.md")
+	if !ok {
+		t.Fatal("missing shared/build.md command resource")
+	}
+	agentRes, ok := userResources[userresource.KindAgent].Catalog.Resource("shared/reviewer.md")
+	if !ok {
+		t.Fatal("missing shared/reviewer.md agent resource")
+	}
+
+	// Switch to Commands tab, toggle single client "alpha"; peer "beta" shares
+	// .shared/commands and must refresh in lockstep with Plugins tab.
+	model = switchToTab(model, tabCommands)
+	model = selectClient(model, "alpha")
+	if model.currentClient() != "alpha" {
+		t.Fatalf("currentClient = %q, want alpha", model.currentClient())
+	}
+	model.cursor = 0
+	model.toggleUserResourceSelection()
+	if model.err != nil {
+		t.Fatalf("toggle command on alpha failed: %v", model.err)
+	}
+	for _, cid := range []client.ID{"alpha", "beta"} {
+		st, err := model.userResourceState(cmdRes, cid)
+		if err != nil || st != userresource.StateEnabled {
+			t.Fatalf("command state for %s = %q (err=%v), want enabled", cid, st, err)
+		}
+		sum, err := model.pluginSummary("shared-kit", cid)
+		if err != nil || sum.State != plugin.StatePartial {
+			t.Fatalf("plugin summary for %s = %+v (err=%v), want partial", cid, sum, err)
+		}
+	}
+
+	// Switch to Agents tab (default global scope), toggle single client "alpha";
+	// peer "beta" shares ~/.shared/agents and must also become enabled.
+	model = switchToTab(model, tabAgents)
+	model = selectClient(model, "alpha")
+	if model.currentClient() != "alpha" {
+		t.Fatalf("currentClient on Agents = %q, want alpha", model.currentClient())
+	}
+	model.cursor = 0
+	model.toggleUserResourceSelection()
+	if model.err != nil {
+		t.Fatalf("toggle agent on alpha failed: %v", model.err)
+	}
+	for _, cid := range []client.ID{"alpha", "beta"} {
+		st, err := model.userResourceState(agentRes, cid)
+		if err != nil || st != userresource.StateEnabled {
+			t.Fatalf("agent state for %s = %q (err=%v), want enabled", cid, st, err)
+		}
+		sum, err := model.pluginSummary("shared-kit", cid)
+		if err != nil || sum.State != plugin.StateEnabled {
+			t.Fatalf("plugin summary for %s = %+v (err=%v), want enabled", cid, sum, err)
+		}
+	}
+
+	// Disabling command on "alpha" must refresh "beta" back to disabled as well.
+	model = switchToTab(model, tabCommands)
+	model = selectClient(model, "alpha")
+	model.cursor = 0
+	model.toggleUserResourceSelection()
+	if model.err != nil {
+		t.Fatalf("disable command on alpha failed: %v", model.err)
+	}
+	for _, cid := range []client.ID{"alpha", "beta"} {
+		st, err := model.userResourceState(cmdRes, cid)
+		if err != nil || st != userresource.StateDisabled {
+			t.Fatalf("command state after disable for %s = %q (err=%v), want disabled", cid, st, err)
+		}
+	}
+}

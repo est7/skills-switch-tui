@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 
@@ -400,6 +401,46 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 			})
 		}
 	}
+	type mcpErrKey struct {
+		client client.ID
+		scope  mcp.Scope
+	}
+	mcpErrs := make(map[mcpErrKey]string)
+	recordMCPErr := func(clientID client.ID, scope mcp.Scope, stateErr error) {
+		key := mcpErrKey{client: clientID, scope: scope}
+		if _, seen := mcpErrs[key]; seen {
+			return
+		}
+		errMsg := stateErr.Error()
+		// Project-scope StateAt also inspects global config for mutual-exclusion/
+		// duplicate checks; avoid reporting an already-recorded global parse error
+		// a second time under project scope (the server name inside the error text
+		// varies per server, so match on the global config path).
+		if scope == mcp.ScopeProject {
+			if _, globalFailed := mcpErrs[mcpErrKey{client: clientID, scope: mcp.ScopeGlobal}]; globalFailed {
+				globalPath, _, _ := runtime.mcpManager.TargetFile(clientID, mcp.ScopeGlobal)
+				if globalPath != "" && strings.Contains(errMsg, globalPath) {
+					return
+				}
+			}
+		}
+		mcpErrs[key] = errMsg
+		path, _, _ := runtime.mcpManager.TargetFile(clientID, scope)
+		resource := "config"
+		if path != "" {
+			resource = filepath.Base(path)
+		}
+		result.Healthy = false
+		result.Issues = append(result.Issues, doctorIssue{
+			Kind:     "mcp",
+			Resource: resource,
+			Client:   string(clientID),
+			Scope:    string(scope),
+			State:    "invalid",
+			Path:     path,
+			Detail:   errMsg,
+		})
+	}
 	for _, name := range runtime.mcpCatalog.Names() {
 		server, _ := runtime.mcpCatalog.Server(name)
 		if secretIssues := mcp.SecretIssues(server); len(secretIssues) > 0 {
@@ -410,46 +451,48 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 			})
 		}
 		for _, clientID := range runtime.catalog.Clients.IDsFor(client.CapabilityMCP) {
-			if runtime.mcpManager.SupportsScope(clientID, mcp.ScopeProject) {
-				state, err := runtime.mcpManager.StateAt(name, clientID, mcp.ScopeProject)
-				if err != nil {
-					return doctorOutput{}, err
-				}
-				if state == mcp.StateConflict || state == mcp.StateDuplicate {
-					path, _, err := runtime.mcpManager.TargetFile(clientID, mcp.ScopeProject)
+			if runtime.mcpManager.SupportsScope(clientID, mcp.ScopeGlobal) {
+				if _, failed := mcpErrs[mcpErrKey{client: clientID, scope: mcp.ScopeGlobal}]; !failed {
+					state, err := runtime.mcpManager.StateAt(name, clientID, mcp.ScopeGlobal)
 					if err != nil {
-						return doctorOutput{}, err
+						recordMCPErr(clientID, mcp.ScopeGlobal, err)
+					} else if state == mcp.StateConflict {
+						path, _, err := runtime.mcpManager.TargetFile(clientID, mcp.ScopeGlobal)
+						if err != nil {
+							return doctorOutput{}, err
+						}
+						result.Healthy = false
+						result.Issues = append(result.Issues, doctorIssue{
+							Kind:     "mcp",
+							Resource: name,
+							Client:   string(clientID),
+							Scope:    string(mcp.ScopeGlobal),
+							State:    string(state),
+							Path:     path,
+						})
 					}
-					result.Healthy = false
-					result.Issues = append(result.Issues, doctorIssue{
-						Kind:     "mcp",
-						Resource: name,
-						Client:   string(clientID),
-						Scope:    string(mcp.ScopeProject),
-						State:    string(state),
-						Path:     path,
-					})
 				}
 			}
-			if runtime.mcpManager.SupportsScope(clientID, mcp.ScopeGlobal) {
-				state, err := runtime.mcpManager.StateAt(name, clientID, mcp.ScopeGlobal)
-				if err != nil {
-					return doctorOutput{}, err
-				}
-				if state == mcp.StateConflict {
-					path, _, err := runtime.mcpManager.TargetFile(clientID, mcp.ScopeGlobal)
+			if runtime.mcpManager.SupportsScope(clientID, mcp.ScopeProject) {
+				if _, failed := mcpErrs[mcpErrKey{client: clientID, scope: mcp.ScopeProject}]; !failed {
+					state, err := runtime.mcpManager.StateAt(name, clientID, mcp.ScopeProject)
 					if err != nil {
-						return doctorOutput{}, err
+						recordMCPErr(clientID, mcp.ScopeProject, err)
+					} else if state == mcp.StateConflict || state == mcp.StateDuplicate {
+						path, _, err := runtime.mcpManager.TargetFile(clientID, mcp.ScopeProject)
+						if err != nil {
+							return doctorOutput{}, err
+						}
+						result.Healthy = false
+						result.Issues = append(result.Issues, doctorIssue{
+							Kind:     "mcp",
+							Resource: name,
+							Client:   string(clientID),
+							Scope:    string(mcp.ScopeProject),
+							State:    string(state),
+							Path:     path,
+						})
 					}
-					result.Healthy = false
-					result.Issues = append(result.Issues, doctorIssue{
-						Kind:     "mcp",
-						Resource: name,
-						Client:   string(clientID),
-						Scope:    string(mcp.ScopeGlobal),
-						State:    string(state),
-						Path:     path,
-					})
 				}
 			}
 		}

@@ -418,8 +418,8 @@ func loadMCPCatalog(path string) (mcp.Catalog, error) {
 
 // loadMCPRuntime loads MCP catalog and manager for scope. Project scope
 // requires a Git project root; global/catalog operations resolve the project
-// root opportunistically when --project is omitted so they still work outside
-// any repository while enabling auto-promotion inside one.
+// root opportunistically when available so they still work outside any
+// repository while enabling auto-promotion inside one.
 func loadMCPRuntime(options *rootOptions, scope mcp.Scope) (mcpRuntime, error) {
 	base, err := loadCatalogRuntime(options)
 	if err != nil {
@@ -449,7 +449,23 @@ func loadMCPRuntime(options *rootOptions, scope mcp.Scope) (mcpRuntime, error) {
 
 func resolveProjectRoot(configured string, required bool) (string, error) {
 	if configured != "" {
-		return project.FindRoot(configured)
+		if !required {
+			info, err := os.Stat(configured)
+			if err != nil {
+				return "", fmt.Errorf("stat project directory %s: %w", configured, err)
+			}
+			if !info.IsDir() {
+				return "", fmt.Errorf("project path %s is not a directory", configured)
+			}
+		}
+		root, err := project.FindRoot(configured)
+		if err != nil {
+			if !required && errors.Is(err, project.ErrNotGitProject) {
+				return "", nil
+			}
+			return "", err
+		}
+		return root, nil
 	}
 	start, err := os.Getwd()
 	if err != nil {

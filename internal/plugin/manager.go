@@ -59,6 +59,7 @@ type MemberClientView struct {
 	State      ClientState `json:"state"`
 	Target     string      `json:"target,omitempty"`
 	Reason     string      `json:"reason,omitempty"`
+	duplicate  bool
 }
 
 // MemberInspection details one member's catalog presence and per-client status.
@@ -559,7 +560,11 @@ func (m Manager) inspectHookBundlesFor(plugins []Plugin, clientIDs []client.ID) 
 	}
 	hookClients := make([]client.ID, 0, len(clientIDs))
 	for _, cid := range clientIDs {
-		if m.clients.Supports(cid, client.CapabilityUserHooks) {
+		def, ok := m.clients.Definition(cid)
+		if !ok || !def.Supports(client.CapabilityUserHooks) {
+			continue
+		}
+		if anyBundleSupportsAdapter(bundles, def.UserHooksAdapter) {
 			hookClients = append(hookClients, cid)
 		}
 	}
@@ -578,6 +583,15 @@ func (m Manager) inspectHookBundlesFor(plugins []Plugin, clientIDs []client.ID) 
 		return nil, err
 	}
 	return hookStateSnapshot(states), nil
+}
+
+func anyBundleSupportsAdapter(bundles []hooks.Bundle, adapter client.UserHooksAdapter) bool {
+	for _, bundle := range bundles {
+		if bundle.Supports(adapter) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m Manager) inspectWithHookStates(p Plugin, clientIDs []client.ID, hookStates hookStateSnapshot, siblings []Plugin) (Inspection, error) {
@@ -780,6 +794,7 @@ func (m Manager) inspectSkillForClient(skill catalog.Skill, cid client.ID, scope
 	case projection.StateDuplicate:
 		view.State = StateConflict
 		view.Reason = "skill is configured in both global and project scope"
+		view.duplicate = true
 	case projection.StateConflict, projection.StateIncompatibleEnabled:
 		view.State = StateConflict
 		if health, hErr := m.projection.HealthAt(skill, cid, scope); hErr == nil && health.Cause != nil {
@@ -832,6 +847,7 @@ func (m Manager) inspectMCPForClient(serverName string, cid client.ID, scope mcp
 	case mcp.StateDuplicate:
 		view.State = StateConflict
 		view.Reason = "MCP server is configured in both global and project scope"
+		view.duplicate = true
 	case mcp.StateConflict:
 		view.State = StateConflict
 		view.Reason = "MCP server has a conflicting user-owned definition"

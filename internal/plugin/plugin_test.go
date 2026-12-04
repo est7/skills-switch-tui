@@ -900,26 +900,50 @@ resources:
 
 func TestRogueOnDiskProjectionOnIncompatibleTargetIsConflict(t *testing.T) {
 	f := newTestFixture(t)
-	f.writePlugin("claude-bundle", `version: 1
-id: claude-bundle
+	// When agy participates in hook inspection (via guard) and another member
+	// (claude-guard) has no agy fragment, a rogue on-disk agy plugin directory
+	// for claude-guard must still be reported as conflict and refuse Apply.
+	f.writePlugin("mixed-bundles", `version: 1
+id: mixed-bundles
 resources:
   hookBundles:
+    - guard
     - claude-guard
 `)
-	// Plant a rogue agy plugin directory for claude-guard even though claude-guard has no agy fragment.
 	rogueDir := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-claude-guard")
 	f.writeFile(filepath.Join(rogueDir, "plugin.json"), "{}\n", 0o644)
 
 	mgr := f.manager()
-	insp, err := mgr.Inspect("claude-bundle")
+	insp, err := mgr.Inspect("mixed-bundles")
 	if err != nil {
 		t.Fatalf("Inspect error = %v", err)
 	}
 	if insp.Clients[client.Agy] != StateConflict {
 		t.Fatalf("agy state with rogue plugin dir = %q, want conflict", insp.Clients[client.Agy])
 	}
-	if _, err := mgr.Apply(ApplyRequest{PluginID: "claude-bundle", Enabled: true}); err == nil {
-		t.Fatal("expected Apply to refuse when an incompatible client has a rogue on-disk projection")
+	if _, err := mgr.Apply(ApplyRequest{PluginID: "mixed-bundles", Enabled: true}); err == nil {
+		t.Fatal("expected Apply to refuse when an incompatible hook bundle has a rogue on-disk projection")
+	}
+
+	// Incompatible skills with rogue on-disk projections must also report conflict.
+	f.writePlugin("claude-skill-only", `version: 1
+id: claude-skill-only
+resources:
+  skills:
+    - id: local-claude-only/claude-helper/claude-helper
+      scope: project
+`)
+	rogueSkill := filepath.Join(f.project, ".agents", "skills", "claude-helper")
+	f.writeFile(filepath.Join(rogueSkill, "SKILL.md"), "# rogue\n", 0o644)
+	skillInsp, err := mgr.Inspect("claude-skill-only")
+	if err != nil {
+		t.Fatalf("Inspect skill plugin error = %v", err)
+	}
+	if skillInsp.Clients[client.Codex] != StateConflict {
+		t.Fatalf("codex state with rogue incompatible skill = %q, want conflict", skillInsp.Clients[client.Codex])
+	}
+	if _, err := mgr.Apply(ApplyRequest{PluginID: "claude-skill-only", Enabled: true}); err == nil {
+		t.Fatal("expected Apply to refuse when an incompatible skill has a rogue on-disk projection")
 	}
 }
 
@@ -1111,6 +1135,400 @@ resources:
 		t.Fatalf("expected cross-resource config file conflict error, got %v", err)
 	}
 	assertNotExists(t, filepath.Join(f.home, ".custom", "settings.json"))
+}
+
+func isCaseInsensitiveDir(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, "CaseProbeFile")
+	if err := os.WriteFile(probe, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(probe)
+	_, err := os.Stat(filepath.Join(dir, "caseprobefile"))
+	return err == nil
+}
+
+func TestCrossStepConfigFileOverlapAliases(t *testing.T) {
+	t.Run("symlink alias", func(t *testing.T) {
+		f := newTestFixture(t)
+		realDir := filepath.Join(f.home, ".custom-real")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDir, filepath.Join(f.home, ".custom-link")); err != nil {
+			t.Fatal(err)
+		}
+		customReg, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				UserMCPFile:      ".custom-link/settings.json",
+				UserMCPFormat:    client.MCPClaudeJSON,
+				UserHooksTarget:  ".custom-real/settings.json",
+				UserHooksAdapter: client.UserHooksClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		f.writePlugin("overlap-sym", `version: 1
+id: overlap-sym
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  hookBundles:
+    - guard
+`)
+		mgr := f.managerWith(func(c *Config) { c.Clients = customReg })
+		_, err = mgr.Apply(ApplyRequest{PluginID: "overlap-sym", Clients: []client.ID{"custom"}, Enabled: true})
+		if err == nil || !strings.Contains(err.Error(), "cross-resource config file conflict") {
+			t.Fatalf("expected cross-resource config file conflict via symlink alias, got %v", err)
+		}
+		assertNotExists(t, filepath.Join(realDir, "settings.json"))
+	})
+
+	t.Run("case-insensitive alias", func(t *testing.T) {
+		f := newTestFixture(t)
+		if !isCaseInsensitiveDir(t, f.home) {
+			t.Skip("temp directory is on a case-sensitive filesystem")
+		}
+		customReg, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				UserMCPFile:      ".Custom/Settings.JSON",
+				UserMCPFormat:    client.MCPClaudeJSON,
+				UserHooksTarget:  ".custom/settings.json",
+				UserHooksAdapter: client.UserHooksClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		f.writePlugin("overlap-case", `version: 1
+id: overlap-case
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  hookBundles:
+    - guard
+`)
+		mgr := f.managerWith(func(c *Config) { c.Clients = customReg })
+		_, err = mgr.Apply(ApplyRequest{PluginID: "overlap-case", Clients: []client.ID{"custom"}, Enabled: true})
+		if err == nil || !strings.Contains(err.Error(), "cross-resource config file conflict") {
+			t.Fatalf("expected cross-resource config file conflict via case alias, got %v", err)
+		}
+		assertNotExists(t, filepath.Join(f.home, ".custom", "settings.json"))
+	})
+}
+
+func TestMCPAutoPromotionAndDuplicateDisableReportChanged(t *testing.T) {
+	t.Run("global MCP auto-promotion reports changed=true", func(t *testing.T) {
+		f := newTestFixture(t)
+		mcpMgr := mcp.NewManagerWithUserHome(f.project, f.home, f.mcpCatalog, f.clients)
+		// Seed identical catalog-managed entry in both global and project scope
+		// (e.g., promoted from another project), so global StateAt is already enabled.
+		if err := mcpMgr.Apply([]mcp.Operation{{Server: "rtk-mcp", Client: client.Claude, Enabled: true, Scope: mcp.ScopeProject}}); err != nil {
+			t.Fatalf("enable project mcp: %v", err)
+		}
+		// Copy into ~/.claude.json without removing project entry to simulate historical duplicate.
+		projData, err := os.ReadFile(filepath.Join(f.project, ".mcp.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.writeFile(filepath.Join(f.home, ".claude.json"), string(projData), 0o600)
+
+		f.writePlugin("global-mcp", `version: 1
+id: global-mcp
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+`)
+		mgr := f.manager()
+		res, err := mgr.Apply(ApplyRequest{PluginID: "global-mcp", Clients: []client.ID{client.Claude}, Enabled: true})
+		if err != nil {
+			t.Fatalf("enable global-mcp: %v", err)
+		}
+		if !res.Changed {
+			t.Fatalf("expected Changed=true when auto-promoting duplicate project MCP, got %+v", res)
+		}
+		if len(res.Operations) != 1 || !res.Operations[0].Changed {
+			t.Fatalf("expected operation Changed=true, got %+v", res.Operations)
+		}
+		// Project entry must have been retired while global stays enabled.
+		projState, err := mcpMgr.StateAt("rtk-mcp", client.Claude, mcp.ScopeProject)
+		if err != nil || projState != mcp.StateGlobal {
+			t.Fatalf("project state after auto-promotion = %q, err=%v, want global", projState, err)
+		}
+		// Re-running is now a true no-op.
+		noop, err := mgr.Apply(ApplyRequest{PluginID: "global-mcp", Clients: []client.ID{client.Claude}, Enabled: true})
+		if err != nil {
+			t.Fatalf("second enable global-mcp: %v", err)
+		}
+		if noop.Changed {
+			t.Fatalf("expected Changed=false on idempotent re-enable, got %+v", noop)
+		}
+	})
+
+	t.Run("project MCP in StateDuplicate disables cleanly with changed=true", func(t *testing.T) {
+		f := newTestFixture(t)
+		mcpMgr := mcp.NewManagerWithUserHome(f.project, f.home, f.mcpCatalog, f.clients)
+		if err := mcpMgr.Apply([]mcp.Operation{{Server: "proj-mcp", Client: client.Claude, Enabled: true, Scope: mcp.ScopeProject}}); err != nil {
+			t.Fatalf("enable project mcp: %v", err)
+		}
+		projData, err := os.ReadFile(filepath.Join(f.project, ".mcp.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.writeFile(filepath.Join(f.home, ".claude.json"), string(projData), 0o600)
+
+		state, err := mcpMgr.StateAt("proj-mcp", client.Claude, mcp.ScopeProject)
+		if err != nil || state != mcp.StateDuplicate {
+			t.Fatalf("precondition project state = %q, err=%v, want duplicate", state, err)
+		}
+
+		f.writePlugin("proj-mcp-plugin", `version: 1
+id: proj-mcp-plugin
+resources:
+  mcp:
+    - server: proj-mcp
+      scope: project
+`)
+		mgr := f.manager()
+
+		// Enable MUST still refuse because global is active.
+		if _, err := mgr.Apply(ApplyRequest{PluginID: "proj-mcp-plugin", Clients: []client.ID{client.Claude}, Enabled: true}); err == nil {
+			t.Fatal("expected enable on project MCP while globally active to fail with conflict")
+		}
+
+		// Disable MUST succeed, remove only the duplicate project entry, and report changed=true.
+		res, err := mgr.Apply(ApplyRequest{PluginID: "proj-mcp-plugin", Clients: []client.ID{client.Claude}, Enabled: false})
+		if err != nil {
+			t.Fatalf("disable proj-mcp-plugin in StateDuplicate: %v", err)
+		}
+		if !res.Changed {
+			t.Fatalf("expected Changed=true when disabling StateDuplicate project MCP, got %+v", res)
+		}
+		if len(res.Operations) != 1 || !res.Operations[0].Changed {
+			t.Fatalf("expected operation Changed=true, got %+v", res.Operations)
+		}
+		globalState, err := mcpMgr.StateAt("proj-mcp", client.Claude, mcp.ScopeGlobal)
+		if err != nil || globalState != mcp.StateEnabled {
+			t.Fatalf("global state after project disable = %q, err=%v, want enabled", globalState, err)
+		}
+		projState, err := mcpMgr.StateAt("proj-mcp", client.Claude, mcp.ScopeProject)
+		if err != nil || projState != mcp.StateGlobal {
+			t.Fatalf("project state after duplicate disable = %q, err=%v, want global", projState, err)
+		}
+
+		// Disabling again is a no-op with changed=false.
+		noop, err := mgr.Apply(ApplyRequest{PluginID: "proj-mcp-plugin", Clients: []client.ID{client.Claude}, Enabled: false})
+		if err != nil {
+			t.Fatalf("second disable proj-mcp-plugin: %v", err)
+		}
+		if noop.Changed {
+			t.Fatalf("expected Changed=false on second disable, got %+v", noop)
+		}
+	})
+}
+
+func TestIncompatibleHookBundleIgnoresUnparseableClientConfig(t *testing.T) {
+	f := newTestFixture(t)
+	f.writePlugin("claude-hook-codex-skill", `version: 1
+id: claude-hook-codex-skill
+resources:
+  hookBundles:
+    - claude-guard
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+`)
+	// Corrupt Codex's hooks.json; claude-guard has NO codex-json fragment, so
+	// inspecting/enabling Codex must not open or parse ~/.codex/hooks.json.
+	corruptCodexHooks := filepath.Join(f.home, ".codex", "hooks.json")
+	f.writeFile(corruptCodexHooks, "{not valid json\n", 0o600)
+
+	mgr := f.manager()
+	insp, err := mgr.Inspect("claude-hook-codex-skill")
+	if err != nil {
+		t.Fatalf("Inspect failed despite claude-guard being incompatible with codex: %v", err)
+	}
+	foundHookBundle := false
+	for _, mi := range insp.Resources {
+		if mi.Kind == KindHookBundle && mi.ID == "claude-guard" {
+			foundHookBundle = true
+			if mi.Clients[client.Codex].State != StateIncompatible {
+				t.Fatalf("claude-guard codex state = %q, want incompatible", mi.Clients[client.Codex].State)
+			}
+		}
+	}
+	if !foundHookBundle {
+		t.Fatalf("missing claude-guard member in inspection: %+v", insp.Resources)
+	}
+
+	res, err := mgr.Apply(ApplyRequest{
+		PluginID: "claude-hook-codex-skill",
+		Clients:  []client.ID{client.Codex},
+		Enabled:  true,
+	})
+	if err != nil {
+		t.Fatalf("Apply for codex failed due to unrelated corrupt hooks.json: %v", err)
+	}
+	if !res.Changed {
+		t.Fatalf("expected Changed=true enabling codex skill, got %+v", res)
+	}
+	assertExists(t, filepath.Join(f.home, ".agents", "skills", "rtk"))
+
+	// Corrupt file must remain completely untouched.
+	data, err := os.ReadFile(corruptCodexHooks)
+	if err != nil || string(data) != "{not valid json\n" {
+		t.Fatalf("corrupt codex hooks.json was modified: %q, err=%v", string(data), err)
+	}
+}
+
+func TestDisableSkipsRemovedSSOTResourceWithWarning(t *testing.T) {
+	f := newTestFixture(t)
+	f.writePlugin("removable-member", `version: 1
+id: removable-member
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+  commands:
+    - id: shared/check.md
+      scope: project
+  hookBundles:
+    - guard
+`)
+	f.writePlugin("only-removed", `version: 1
+id: only-removed
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+`)
+
+	mgr := f.manager()
+	if _, err := mgr.Apply(ApplyRequest{PluginID: "removable-member", Clients: []client.ID{client.Claude}, Enabled: true}); err != nil {
+		t.Fatalf("enable removable-member: %v", err)
+	}
+	assertExists(t, filepath.Join(f.home, ".claude", "skills", "rtk"))
+	assertExists(t, filepath.Join(f.project, ".claude", "commands", "check.md"))
+
+	// Remove rtk-mcp via the real MCP lifecycle path (retires MCP projections and deletes from catalog).
+	mcpMgr := mcp.NewManagerWithUserHome(f.project, f.home, f.mcpCatalog, f.clients)
+	if err := mcp.RemoveWithProjections(mcpMgr, f.layout.MCPCatalogFile(), "rtk-mcp", f.clients.IDsFor(client.CapabilityMCP)); err != nil {
+		t.Fatalf("RemoveWithProjections: %v", err)
+	}
+	f.reload()
+	mgr = f.manager()
+
+	// Enable MUST still strictly reject missing SSOT references.
+	if _, err := mgr.Apply(ApplyRequest{PluginID: "removable-member", Clients: []client.ID{client.Claude}, Enabled: true}); err == nil || !strings.Contains(err.Error(), "missing SSOT resources") {
+		t.Fatalf("expected strict missing SSOT error on enable, got %v", err)
+	}
+
+	// Disable MUST skip the removed MCP with a clear warning and cleanly disable remaining members.
+	res, err := mgr.Apply(ApplyRequest{PluginID: "removable-member", Clients: []client.ID{client.Claude}, Enabled: false})
+	if err != nil {
+		t.Fatalf("disable removable-member after mcp remove: %v", err)
+	}
+	if !res.Changed {
+		t.Fatalf("expected Changed=true when disabling remaining members, got %+v", res)
+	}
+	foundWarning := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "mcp") && strings.Contains(w, "rtk-mcp") {
+			foundWarning = true
+			break
+		}
+	}
+	if !foundWarning {
+		t.Fatalf("expected warning naming missing mcp rtk-mcp, got %+v", res.Warnings)
+	}
+	assertNotExists(t, filepath.Join(f.home, ".claude", "skills", "rtk"))
+	assertNotExists(t, filepath.Join(f.project, ".claude", "commands", "check.md"))
+	insp, err := mgr.Inspect("removable-member")
+	if err != nil {
+		t.Fatalf("Inspect after disable: %v", err)
+	}
+	for _, mi := range insp.Resources {
+		if mi.Kind == KindMCP && mi.ID == "rtk-mcp" {
+			continue
+		}
+		if mi.Clients[client.Claude].State != StateDisabled {
+			t.Errorf("remaining member %s claude state = %q, want disabled", mi.Key(), mi.Clients[client.Claude].State)
+		}
+	}
+
+	// When ZERO members remain disableable, disable must still return a hard error.
+	if _, err := mgr.Apply(ApplyRequest{PluginID: "only-removed", Clients: []client.ID{client.Claude}, Enabled: false}); err == nil {
+		t.Fatal("expected hard error when disabling plugin with zero remaining SSOT members")
+	}
+}
+
+func TestDryRunCreatesNoLockFiles(t *testing.T) {
+	f := newTestFixture(t)
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	t.Setenv("TEMP", tmpDir)
+	t.Setenv("TMP", tmpDir)
+
+	f.writePlugin("dry-lock-check", `version: 1
+id: dry-lock-check
+resources:
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  hookBundles:
+    - guard
+`)
+	mgr := f.manager()
+	lockDir := filepath.Join(tmpDir, "skills-switch-locks")
+
+	res, err := mgr.Apply(ApplyRequest{
+		PluginID: "dry-lock-check",
+		Clients:  []client.ID{client.Claude},
+		Enabled:  true,
+		DryRun:   true,
+	})
+	if err != nil {
+		t.Fatalf("enable --dry-run: %v", err)
+	}
+	if !res.DryRun || !res.Changed {
+		t.Fatalf("unexpected enable dry-run result: %+v", res)
+	}
+	if entries, err := os.ReadDir(lockDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("enable --dry-run created lock dir %s (entries=%v, err=%v)", lockDir, entries, err)
+	}
+
+	// Enable for real, then wipe lockDir and confirm disable --dry-run creates no lock files either.
+	if _, err := mgr.Apply(ApplyRequest{PluginID: "dry-lock-check", Clients: []client.ID{client.Claude}, Enabled: true}); err != nil {
+		t.Fatalf("real enable: %v", err)
+	}
+	if err := os.RemoveAll(lockDir); err != nil {
+		t.Fatal(err)
+	}
+	res, err = mgr.Apply(ApplyRequest{
+		PluginID: "dry-lock-check",
+		Clients:  []client.ID{client.Claude},
+		Enabled:  false,
+		DryRun:   true,
+	})
+	if err != nil {
+		t.Fatalf("disable --dry-run: %v", err)
+	}
+	if !res.DryRun || !res.Changed {
+		t.Fatalf("unexpected disable dry-run result: %+v", res)
+	}
+	if entries, err := os.ReadDir(lockDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("disable --dry-run created lock dir %s (entries=%v, err=%v)", lockDir, entries, err)
+	}
 }
 
 func assertExists(t *testing.T, path string) {

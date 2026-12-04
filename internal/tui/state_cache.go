@@ -242,8 +242,20 @@ func (m *Model) refreshUserResourceStates(resources []userresource.Resource, cli
 func (m *Model) refreshUserResourceOperationStates(operations []userresource.Operation) {
 	touched := make(map[userResourceClientKey]userresource.Resource, len(operations))
 	for _, operation := range operations {
-		key := userResourceClientKey{kind: operation.Resource.Kind, resource: operation.Resource.ID, client: operation.Client}
-		touched[key] = operation.Resource
+		descriptor, err := userresource.Describe(operation.Resource.Kind)
+		if err != nil {
+			key := userResourceClientKey{kind: operation.Resource.Kind, resource: operation.Resource.ID, client: operation.Client}
+			touched[key] = operation.Resource
+			continue
+		}
+		// Refresh every registered client supporting this resource kind so peers
+		// sharing a physical target directory stay consistent with plugin state.
+		for _, scopeTarget := range descriptor.Scopes {
+			for _, clientID := range m.catalog.Clients.IDsFor(scopeTarget.Capability) {
+				key := userResourceClientKey{kind: operation.Resource.Kind, resource: operation.Resource.ID, client: clientID}
+				touched[key] = operation.Resource
+			}
+		}
 	}
 	m.refreshUserResourceKeys(touched)
 }

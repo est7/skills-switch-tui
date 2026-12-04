@@ -354,7 +354,7 @@ skills-switch hooks disable <client>-only/<path> --client <client>
 
 skills-switch agents list --json
 skills-switch agents enable <client>-only/<path> --client <client>
-skills-switch --project "$PROJECT" agents enable <client>-only/<path> --scope project --client claude --client codex
+skills-switch --project "$PROJECT" agents enable shared/<path> --scope project --client claude --client codex
 skills-switch output-styles enable claude-only/<path> --client claude
 ```
 

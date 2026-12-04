@@ -180,15 +180,15 @@ type deleteFinishedMsg struct {
 }
 
 type Model struct {
-	catalog           catalog.Catalog
-	project           string
-	userHome          string
-	projection        projection.Manager
-	mcpCatalog        mcp.Catalog
-	mcpManager        mcp.Manager
-	prompts           systemprompt.Catalog
-	promptMgr         systemprompt.Manager
-	userResourceSets  map[userresource.Kind]UserResourceSet
+	catalog             catalog.Catalog
+	project             string
+	userHome            string
+	projection          projection.Manager
+	mcpCatalog          mcp.Catalog
+	mcpManager          mcp.Manager
+	prompts             systemprompt.Catalog
+	promptMgr           systemprompt.Manager
+	userResourceSets    map[userresource.Kind]UserResourceSet
 	hookBundlesRoot     string
 	hookBundles         []hooks.Bundle
 	hookBundlesErr      error
@@ -199,42 +199,42 @@ type Model struct {
 	plugins             []plugin.ListItem
 	pluginsErr          error
 	stateCache          stateCache
-	updater           *source.Manager
-	tab                resourceTab
-	skillScope         projection.Scope
-	mcpScope           mcp.Scope
-	hookScope          projection.Scope
-	userResourceScopes map[userresource.Kind]userresource.Scope
-	clientIndex       int
-	cursor            int
-	offset            int
-	width             int
-	height            int
-	expanded          map[string]bool
-	filter            filterMode
-	searching         bool
-	search            textinput.Model
-	help              help.Model
-	spinner           spinner.Model
-	keys              keyMap
-	showHelp          bool
-	showErrorPanel    bool
-	errorPanelOffset  int
-	discovering       bool
-	discoveries       []projection.UnmanagedSkill
-	updating          bool
-	deleting          bool
-	pendingDelete     *deletionPlan
-	pendingAdopt      *adoptionPlan
-	active            *activeForm
-	isDark            bool
-	styles            styles
-	translator        i18n.Translator
-	status            string
-	err               error
-	notices           []string
-	context           context.Context
-	cancel            context.CancelFunc
+	updater             *source.Manager
+	tab                 resourceTab
+	skillScope          projection.Scope
+	mcpScope            mcp.Scope
+	hookScope           projection.Scope
+	userResourceScopes  map[userresource.Kind]userresource.Scope
+	clientIndex         int
+	cursor              int
+	offset              int
+	width               int
+	height              int
+	expanded            map[string]bool
+	filter              filterMode
+	searching           bool
+	search              textinput.Model
+	help                help.Model
+	spinner             spinner.Model
+	keys                keyMap
+	showHelp            bool
+	showErrorPanel      bool
+	errorPanelOffset    int
+	discovering         bool
+	discoveries         []projection.UnmanagedSkill
+	updating            bool
+	deleting            bool
+	pendingDelete       *deletionPlan
+	pendingAdopt        *adoptionPlan
+	active              *activeForm
+	isDark              bool
+	styles              styles
+	translator          i18n.Translator
+	status              string
+	err                 error
+	notices             []string
+	context             context.Context
+	cancel              context.CancelFunc
 }
 
 type Resources struct {

@@ -357,7 +357,7 @@ func buildPlugin(expectedID, path string, manifest pluginManifest) (Plugin, erro
 		if err != nil {
 			return Plugin{}, fmt.Errorf("resources.skills[%d]: %w", index, err)
 		}
-		result.Skills = append(result.Skills, ScopedSkill{ID: item.ID, Scope: item.Scope})
+		result.Skills = append(result.Skills, ScopedSkill(item))
 		result.Members = append(result.Members, member)
 	}
 
@@ -369,7 +369,7 @@ func buildPlugin(expectedID, path string, manifest pluginManifest) (Plugin, erro
 		if err != nil {
 			return Plugin{}, fmt.Errorf("resources.mcp[%d]: %w", index, err)
 		}
-		result.MCP = append(result.MCP, ScopedMCP{Server: item.Server, Scope: item.Scope})
+		result.MCP = append(result.MCP, ScopedMCP(item))
 		result.Members = append(result.Members, member)
 	}
 
@@ -402,7 +402,7 @@ func buildPlugin(expectedID, path string, manifest pluginManifest) (Plugin, erro
 		if err != nil {
 			return Plugin{}, fmt.Errorf("resources.commands[%d]: %w", index, err)
 		}
-		result.Commands = append(result.Commands, ScopedResource{ID: item.ID, Scope: item.Scope})
+		result.Commands = append(result.Commands, ScopedResource(item))
 		result.Members = append(result.Members, member)
 	}
 
@@ -414,7 +414,7 @@ func buildPlugin(expectedID, path string, manifest pluginManifest) (Plugin, erro
 		if err != nil {
 			return Plugin{}, fmt.Errorf("resources.agents[%d]: %w", index, err)
 		}
-		result.Agents = append(result.Agents, ScopedResource{ID: item.ID, Scope: item.Scope})
+		result.Agents = append(result.Agents, ScopedResource(item))
 		result.Members = append(result.Members, member)
 	}
 
