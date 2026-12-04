@@ -46,7 +46,8 @@ func (c Catalog) Resource(id string) (Resource, bool) {
 }
 
 func Discover(root string, kind Kind, clients client.Registry) (Catalog, error) {
-	if _, err := Describe(kind); err != nil {
+	descriptor, err := Describe(kind)
+	if err != nil {
 		return Catalog{}, err
 	}
 	absRoot, err := filepath.Abs(root)
@@ -80,7 +81,7 @@ func Discover(root string, kind Kind, clients client.Registry) (Catalog, error) 
 			if !clients.Has(clientID) {
 				return Catalog{}, fmt.Errorf("%s scope %q names an unregistered client", kind, physicalScope)
 			}
-			if _, err := targetRoot(clients, ".", kind, clientID); err != nil {
+			if err := clients.Require(clientID, descriptor.Capability); err != nil {
 				return Catalog{}, fmt.Errorf("%s scope %q: %w", kind, physicalScope, err)
 			}
 		}
@@ -136,12 +137,4 @@ func discoverScope(catalog *Catalog, scopeRoot, scope string) error {
 		catalog.byID[id] = resource
 		return nil
 	})
-}
-
-func targetRoot(clients client.Registry, userHome string, kind Kind, clientID client.ID) (string, error) {
-	descriptor, err := Describe(kind)
-	if err != nil {
-		return "", err
-	}
-	return descriptor.TargetDir(clients, userHome, clientID)
 }
