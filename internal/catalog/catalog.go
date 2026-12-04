@@ -157,6 +157,8 @@ var skillNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 // it, so a run interrupted mid-move never leaves a phantom source behind.
 const StagingPrefix = ".migrating-"
 
+const deleteStagingPrefix = ".skills-switch-rm-"
+
 // vendorSourceNamePattern accepts the scope-relative path a vendor checkout
 // occupies: owner/repo, or a bare repository name for a remote with no owner
 // segment and for sources registered before the owner level existed.
@@ -433,7 +435,21 @@ func RemoveLocalResource(root, target string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("delete target is not a directory: %s", target)
 	}
-	return os.RemoveAll(absTarget)
+	parentDir := filepath.Dir(absTarget)
+	trashDir, err := os.MkdirTemp(parentDir, deleteStagingPrefix+"*")
+	if err != nil {
+		return fmt.Errorf("stage delete target: %w", err)
+	}
+	stagedTarget := filepath.Join(trashDir, filepath.Base(absTarget))
+	if err := os.Rename(absTarget, stagedTarget); err != nil {
+		_ = os.Remove(trashDir)
+		return fmt.Errorf("remove local resource: %w", err)
+	}
+	// Once absTarget has moved out of its catalog slot, best-effort delete the
+	// staged directory so a partial cleanup failure cannot trigger projection
+	// rollback to an already-vacated SSOT path.
+	_ = os.RemoveAll(trashDir)
+	return nil
 }
 
 type LocalSkillTarget struct {
@@ -601,6 +617,9 @@ func discoverLocalSources(root string, defaults map[Client]bool, overrides map[s
 			return nil, err
 		}
 		for _, group := range groups {
+			if strings.HasPrefix(group.Name(), deleteStagingPrefix) {
+				continue
+			}
 			id := ScopedSourceID(SourceLocal, scope, group.Name())
 			path := filepath.Join(scopeRoot, group.Name())
 			source, discoverErr := discoverManagedSource(id, path, nil, nil, targets, overrides, clients, fallbackAlways)
@@ -885,7 +904,7 @@ func discoverSourceRoots(id, root string, scanRoots []string, defaults map[Clien
 			if walkErr != nil {
 				return walkErr
 			}
-			if entry.IsDir() && entry.Name() == ".git" {
+			if entry.IsDir() && (entry.Name() == ".git" || strings.HasPrefix(entry.Name(), deleteStagingPrefix)) {
 				return filepath.SkipDir
 			}
 			if entry.IsDir() || entry.Name() != "SKILL.md" {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -727,5 +728,72 @@ func TestPreparedApplyMutatesPath(t *testing.T) {
 	aliasTarget := filepath.Join(aliasRoot, ".agents", "skills", "alpha")
 	if !agyDisablePlan.MutatesPath(aliasTarget) {
 		t.Fatalf("MutatesPath(%s) via parent symlink alias = false, want true", aliasTarget)
+	}
+}
+
+func TestRetireAndRemovePreservesSSOTSkillMDWhenParentDirIsReadOnly(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o555 parent enforcement requires non-root POSIX")
+	}
+
+	skillsRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+
+	groupDir := filepath.Join(skillsRoot, "local", "shared", "core")
+	skillDir := filepath.Join(groupDir, "alpha")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	skillMD := filepath.Join(skillDir, "SKILL.md")
+	wantContent := "---\nname: alpha\ndescription: Must survive failed remove\n---\n# alpha\n"
+	if err := os.WriteFile(skillMD, []byte(wantContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := catalog.Load(skillsRoot, client.DefaultRegistry())
+	if err != nil {
+		t.Fatalf("catalog.Load(): %v", err)
+	}
+	manager := NewWithUserHome(projectRoot, userHome, loaded)
+	skill := loaded.Sources[0].Skills[0]
+
+	if err := manager.Apply([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientAgy, Enabled: true, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientPi, Enabled: true, Scope: ScopeGlobal},
+	}); err != nil {
+		t.Fatalf("setup Apply(): %v", err)
+	}
+
+	claudeSlot := filepath.Join(projectRoot, ".claude", "skills", "alpha")
+	agentsSlot := filepath.Join(projectRoot, ".agents", "skills", "alpha")
+	piGlobal := filepath.Join(userHome, ".pi", "agent", "skills", "alpha")
+	originalCopy := readDirTreeBytes(t, agentsSlot)
+
+	if err := os.Chmod(groupDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(groupDir, 0o755) })
+
+	err = manager.RetireAndRemove(manager.DisableEverywhere([]catalog.Skill{skill}), skill.Path, func() error {
+		return catalog.RemoveLocalResource(loaded.Root, skill.Path)
+	})
+	if err == nil {
+		t.Fatal("RetireAndRemove() succeeded despite read-only SSOT parent directory")
+	}
+
+	assertLinkTarget(t, claudeSlot, skill.Path)
+	assertLinkTarget(t, piGlobal, skill.Path)
+	if gotCopy := readDirTreeBytes(t, agentsSlot); !reflect.DeepEqual(gotCopy, originalCopy) {
+		t.Fatalf("rolled back copy differs after failed remove")
+	}
+
+	gotSkillMD, readErr := os.ReadFile(skillMD)
+	if readErr != nil {
+		t.Fatalf("SSOT SKILL.md destroyed during failed RetireAndRemove: %v", readErr)
+	}
+	if string(gotSkillMD) != wantContent {
+		t.Fatalf("SSOT SKILL.md = %q, want %q", gotSkillMD, wantContent)
 	}
 }

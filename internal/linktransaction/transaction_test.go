@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -414,4 +415,290 @@ func assertMissing(t *testing.T, path string) {
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Lstat(%s) error = %v, want not exist", path, err)
 	}
+}
+
+func TestConfinedIntraProjectAbsoluteSymlinkDirAllowedAndEscapesRejected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("intra-project absolute directory symlink works across CheckPath, Create, Replace, Remove, and Restore", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		realDir := filepath.Join(projectRoot, "real-claude")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDir, filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+		src1 := filepath.Join(t.TempDir(), "src1.md")
+		src2 := filepath.Join(t.TempDir(), "src2.md")
+		if err := os.WriteFile(src1, []byte("one\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(src2, []byte("two\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		target := filepath.Join(projectRoot, ".claude", "agents", "bot.md")
+		if err := CheckPathWithinRoot(projectRoot, target); err != nil {
+			t.Fatalf("CheckPathWithinRoot() failed for intra-project absolute symlink: %v", err)
+		}
+
+		applied, err := (Engine{Label: "test"}).Execute([]Change{
+			Create(target, src1).WithRoot(projectRoot),
+		})
+		if err != nil {
+			t.Fatalf("Execute(Create) failed: %v", err)
+		}
+		assertTarget(t, filepath.Join(realDir, "agents", "bot.md"), src1)
+
+		replaced, err := (Engine{Label: "test"}).Execute([]Change{
+			Replace(target, src1, src2).WithRoot(projectRoot),
+		})
+		if err != nil {
+			t.Fatalf("Execute(Replace) failed: %v", err)
+		}
+		assertTarget(t, filepath.Join(realDir, "agents", "bot.md"), src2)
+
+		if err := replaced.Restore(); err != nil {
+			t.Fatalf("Restore(Replace) failed: %v", err)
+		}
+		assertTarget(t, filepath.Join(realDir, "agents", "bot.md"), src1)
+
+		if err := applied.Restore(); err != nil {
+			t.Fatalf("Restore(Create) failed: %v", err)
+		}
+		assertMissing(t, filepath.Join(realDir, "agents", "bot.md"))
+		assertMissing(t, filepath.Join(realDir, "agents"))
+		// .claude and real-claude must remain intact.
+		if _, err := os.Lstat(filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatalf("intra-project .claude symlink unexpectedly removed: %v", err)
+		}
+		if _, err := os.Stat(realDir); err != nil {
+			t.Fatalf("real-claude unexpectedly removed: %v", err)
+		}
+	})
+
+	t.Run("escaping absolute symlink dir is rejected even when chained through intra-project dir", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		outside := t.TempDir()
+		realDir := filepath.Join(projectRoot, "real-claude")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDir, filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(realDir, "agents")); err != nil {
+			t.Fatal(err)
+		}
+		src := filepath.Join(t.TempDir(), "src.md")
+		if err := os.WriteFile(src, []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		target := filepath.Join(projectRoot, ".claude", "agents", "sub", "bot.md")
+		if err := CheckPathWithinRoot(projectRoot, target); err == nil || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("CheckPathWithinRoot() error = %v, want root escape error", err)
+		}
+		_, err := (Engine{Label: "test"}).Execute([]Change{
+			Create(target, src).WithRoot(projectRoot),
+		})
+		if err == nil || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Execute() error = %v, want root escape error", err)
+		}
+		assertMissing(t, filepath.Join(outside, "sub"))
+	})
+
+	t.Run("dangling intra-project absolute symlink is rejected as broken symlink", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		if err := os.Symlink(filepath.Join(projectRoot, "missing-dir"), filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(projectRoot, ".claude", "agents", "bot.md")
+		if err := CheckPathWithinRoot(projectRoot, target); err == nil || !strings.Contains(err.Error(), "broken symlink") {
+			t.Fatalf("CheckPathWithinRoot() error = %v, want broken symlink error", err)
+		}
+	})
+}
+
+func TestReplaceActionIsAtomicWithoutAbsentGap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("concurrent observer never sees link absent during confined or unconfined replace", func(t *testing.T) {
+		for _, confined := range []bool{true, false} {
+			projectRoot := t.TempDir()
+			srcA := filepath.Join(t.TempDir(), "a.md")
+			srcB := filepath.Join(t.TempDir(), "b.md")
+			if err := os.WriteFile(srcA, []byte("a\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(srcB, []byte("b\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			parent := filepath.Join(projectRoot, "links")
+			if err := os.MkdirAll(parent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			linkPath := filepath.Join(parent, "cmd.md")
+			if err := os.Symlink(srcA, linkPath); err != nil {
+				t.Fatal(err)
+			}
+
+			stop := make(chan struct{})
+			errCh := make(chan error, 1)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					target, err := os.Readlink(linkPath)
+					if err != nil {
+						select {
+						case errCh <- err:
+						default:
+						}
+						return
+					}
+					if target != srcA && target != srcB {
+						select {
+						case errCh <- errors.New("unexpected link target: " + target):
+						default:
+						}
+						return
+					}
+				}
+			}()
+
+			cur, next := srcA, srcB
+			for range 50 {
+				ch := Replace(linkPath, cur, next)
+				if confined {
+					ch = ch.WithRoot(projectRoot)
+				}
+				if _, err := (Engine{Label: "test"}).Execute([]Change{ch}); err != nil {
+					close(stop)
+					wg.Wait()
+					t.Fatalf("Replace(confined=%v) failed: %v", confined, err)
+				}
+				cur, next = next, cur
+			}
+			close(stop)
+			wg.Wait()
+
+			select {
+			case obsErr := <-errCh:
+				t.Fatalf("concurrent reader observed gap/bad target (confined=%v): %v", confined, obsErr)
+			default:
+			}
+			entries, err := os.ReadDir(parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != "cmd.md" {
+				t.Fatalf("stray files left in parent dir: %v", entries)
+			}
+		}
+	})
+
+	t.Run("failed replace in read-only parent leaves original symlink untouched", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0o555 parent enforcement requires non-root")
+		}
+		projectRoot := t.TempDir()
+		parent := filepath.Join(projectRoot, "links")
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srcA := filepath.Join(t.TempDir(), "a.md")
+		srcB := filepath.Join(t.TempDir(), "b.md")
+		if err := os.WriteFile(srcA, []byte("a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(srcB, []byte("b\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(parent, "cmd.md")
+		if err := os.Symlink(srcA, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(parent, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+
+		if _, err := (Engine{Label: "test"}).Execute([]Change{
+			Replace(linkPath, srcA, srcB).WithRoot(projectRoot),
+		}); err == nil {
+			t.Fatal("Replace succeeded in read-only parent dir")
+		}
+		assertTarget(t, linkPath, srcA)
+	})
+}
+
+func TestMultiChangeNestedDirectoryRollbackRemovesAllCreatedDirs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("confined mid-transaction failure cleans up a/b before a", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		src := filepath.Join(t.TempDir(), "src.md")
+		if err := os.WriteFile(src, []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		p1 := filepath.Join(projectRoot, "a", "one.md")
+		p2 := filepath.Join(projectRoot, "a", "b", "two.md")
+		p3 := filepath.Join(projectRoot, "blocker.md")
+		if err := os.WriteFile(p3, []byte("conflict\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := (Engine{Label: "test"}).Execute([]Change{
+			Create(p1, src).WithRoot(projectRoot),
+			Create(p2, src).WithRoot(projectRoot),
+			Create(p3, src).WithRoot(projectRoot),
+		}); err == nil {
+			t.Fatal("Execute() succeeded despite Change 3 conflict")
+		}
+		assertMissing(t, p1)
+		assertMissing(t, p2)
+		assertMissing(t, filepath.Join(projectRoot, "a", "b"))
+		assertMissing(t, filepath.Join(projectRoot, "a"))
+	})
+
+	t.Run("Applied.Restore across multi-change nested dirs removes a/b and a", func(t *testing.T) {
+		for _, confined := range []bool{true, false} {
+			projectRoot := t.TempDir()
+			src := filepath.Join(t.TempDir(), "src.md")
+			if err := os.WriteFile(src, []byte("ok\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			c1 := Create(filepath.Join(projectRoot, "a", "one.md"), src)
+			c2 := Create(filepath.Join(projectRoot, "a", "b", "two.md"), src)
+			if confined {
+				c1 = c1.WithRoot(projectRoot)
+				c2 = c2.WithRoot(projectRoot)
+			}
+			applied, err := (Engine{Label: "test"}).Execute([]Change{c1, c2})
+			if err != nil {
+				t.Fatalf("Execute(confined=%v) failed: %v", confined, err)
+			}
+			if err := applied.Restore(); err != nil {
+				t.Fatalf("Restore(confined=%v) failed: %v", confined, err)
+			}
+			assertMissing(t, filepath.Join(projectRoot, "a", "b"))
+			assertMissing(t, filepath.Join(projectRoot, "a"))
+		}
+	})
 }

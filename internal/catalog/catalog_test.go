@@ -3,6 +3,7 @@ package catalog
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -1421,5 +1422,53 @@ description: An upstream skill whose name cannot be a projection path.
 	}
 	if _, ok := loaded.Skill("vendor-shared/acme/broken/skills/bad"); ok {
 		t.Fatal("skill from a failed source entered the catalog")
+	}
+}
+
+func TestRemoveLocalResourcePreservesSSOTContentsWhenParentIsReadOnly(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o555 parent enforcement requires non-root POSIX")
+	}
+
+	sourcesRoot := t.TempDir()
+	groupDir := filepath.Join(sourcesRoot, "local", "shared", "core")
+	skillDir := filepath.Join(groupDir, "alpha")
+	skillContent := "---\nname: alpha\ndescription: Preserved on delete error.\n---\n# alpha\n"
+	writeSkill(t, skillDir, skillContent)
+	siblingDir := filepath.Join(groupDir, "beta")
+	writeSkill(t, siblingDir, "---\nname: beta\ndescription: Sibling.\n---\n")
+
+	if err := os.Chmod(groupDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(groupDir, 0o755) })
+
+	if err := RemoveLocalResource(sourcesRoot, skillDir); err == nil {
+		t.Fatal("RemoveLocalResource() succeeded despite read-only parent directory")
+	}
+
+	got, readErr := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+	if readErr != nil {
+		t.Fatalf("SKILL.md inside SSOT was damaged when RemoveLocalResource failed: %v", readErr)
+	}
+	if string(got) != skillContent {
+		t.Fatalf("SKILL.md content = %q, want %q", got, skillContent)
+	}
+
+	if err := os.Chmod(groupDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveLocalResource(sourcesRoot, skillDir); err != nil {
+		t.Fatalf("RemoveLocalResource() after restoring write permission: %v", err)
+	}
+	if _, err := os.Lstat(skillDir); !os.IsNotExist(err) {
+		t.Fatalf("skillDir still exists after removal: %v", err)
+	}
+	entries, err := os.ReadDir(groupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "beta" {
+		t.Fatalf("groupDir entries after removal = %v, want only [beta]", entries)
 	}
 }
