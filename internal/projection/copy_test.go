@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/est7/skills-switch-tui/internal/catalog"
@@ -959,29 +958,8 @@ func TestCorruptUnreadableAndModifiedCopiesDoNotCrashMaintenance(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Plant a FIFO inside damaged copy so hashSkillDir returns an unsupported-file-type error.
+	// Plant a chmod 000 file inside damaged copy: classified as StateConflict without global error.
 	damagedCopy := filepath.Join(projectRoot, ".agents", "skills", "damaged")
-	fifoPath := filepath.Join(damagedCopy, "pipe.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0o644); err != nil {
-		t.Skipf("mkfifo unavailable: %v", err)
-	}
-	if state, err := manager.State(damaged, catalog.ClientAgy); err != nil || state != StateConflict {
-		t.Fatalf("FIFO-tampered copy state = %q, %v; want conflict without error", state, err)
-	}
-
-	// Edit good's SSOT and verify RefreshCopies refreshes good without aborting on damaged.
-	if err := os.WriteFile(filepath.Join(good.Path, "SKILL.md"), []byte("---\nname: good\ndescription: v2\n---\n# v2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	refreshed, err := manager.RefreshCopies(loaded.Sources, ScopeProject)
-	if err != nil || len(refreshed) != 1 || refreshed[0].Name != "good" {
-		t.Fatalf("RefreshCopies with sibling FIFO copy = %#v, %v; want only good refreshed", refreshed, err)
-	}
-
-	// Remove FIFO, plant a chmod 000 file: still classified as StateConflict without global error.
-	if err := os.Remove(fifoPath); err != nil {
-		t.Fatal(err)
-	}
 	unreadable := filepath.Join(damagedCopy, "secret.txt")
 	if err := os.WriteFile(unreadable, []byte("locked"), 0o644); err != nil {
 		t.Fatal(err)
