@@ -2,12 +2,16 @@ package userresource
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/filelock"
 	"github.com/est7/skills-switch-tui/internal/linkprojection"
 )
 
@@ -416,6 +420,244 @@ func TestDiscoverRejectsBareClientScope(t *testing.T) {
 	writeResource(t, filepath.Join(root, "claude", "hook.sh"))
 	if _, err := Discover(root, KindHook, client.DefaultRegistry()); err == nil {
 		t.Fatal("bare client scope was accepted")
+	}
+}
+
+func TestProjectScopeRejectsParentSymlinkEscapesOutsideProjectRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	registry := client.DefaultRegistry()
+
+	agentRoot := t.TempDir()
+	cmdRoot := t.TempDir()
+	hookRoot := t.TempDir()
+	writeResource(t, filepath.Join(agentRoot, "shared", "reviewer.md"))
+	writeResource(t, filepath.Join(cmdRoot, "shared", "deploy.md"))
+	writeResource(t, filepath.Join(hookRoot, "shared", "check.sh"))
+
+	agents, err := Discover(agentRoot, KindAgent, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmds, err := Discover(cmdRoot, KindCommand, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooksCat, err := Discover(hookRoot, KindHook, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentRes, _ := agents.Resource("shared/reviewer.md")
+	cmdRes, _ := cmds.Resource("shared/deploy.md")
+	hookRes, _ := hooksCat.Resource("shared/check.sh")
+
+	cases := []struct {
+		name     string
+		resource Resource
+		subDir   string
+		fileName string
+	}{
+		{name: "agent", resource: agentRes, subDir: "agents", fileName: "reviewer.md"},
+		{name: "command", resource: cmdRes, subDir: "commands", fileName: "deploy.md"},
+		{name: "hook", resource: hookRes, subDir: "hooks", fileName: "check.sh"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+" .claude -> outside", func(t *testing.T) {
+			projectRoot := t.TempDir()
+			userHome := t.TempDir()
+			outside := t.TempDir()
+			if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude")); err != nil {
+				t.Fatal(err)
+			}
+
+			manager := NewManager(projectRoot, userHome, registry)
+			if _, err := manager.StateAt(tc.resource, client.Claude, ScopeProject); err == nil || !strings.Contains(err.Error(), "escapes root") {
+				t.Fatalf("StateAt() = %v, want root escape error", err)
+			}
+			op := []Operation{{Resource: tc.resource, Client: client.Claude, Scope: ScopeProject, Enabled: true}}
+			if _, err := manager.Prepare(op); err == nil || !strings.Contains(err.Error(), "escapes root") {
+				t.Fatalf("Prepare() = %v, want root escape error", err)
+			}
+			if err := manager.Apply(op); err == nil || !strings.Contains(err.Error(), "escapes root") {
+				t.Fatalf("Apply() = %v, want root escape error", err)
+			}
+			if _, err := os.Lstat(filepath.Join(outside, tc.subDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("escape wrote outside projectRoot: %v", err)
+			}
+		})
+
+		t.Run(tc.name+" .claude/"+tc.subDir+" -> outside", func(t *testing.T) {
+			projectRoot := t.TempDir()
+			userHome := t.TempDir()
+			outside := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(projectRoot, ".claude"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude", tc.subDir)); err != nil {
+				t.Fatal(err)
+			}
+
+			manager := NewManager(projectRoot, userHome, registry)
+			op := []Operation{{Resource: tc.resource, Client: client.Claude, Scope: ScopeProject, Enabled: true}}
+			if err := manager.Apply(op); err == nil || !strings.Contains(err.Error(), "escapes root") {
+				t.Fatalf("Apply() = %v, want root escape error", err)
+			}
+			if _, err := os.Lstat(filepath.Join(outside, tc.fileName)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("escape wrote outside projectRoot: %v", err)
+			}
+		})
+
+		t.Run(tc.name+" post-prepare symlink swap before Verify/Apply", func(t *testing.T) {
+			projectRoot := t.TempDir()
+			userHome := t.TempDir()
+			outside := t.TempDir()
+			manager := NewManager(projectRoot, userHome, registry)
+			op := []Operation{{Resource: tc.resource, Client: client.Claude, Scope: ScopeProject, Enabled: true}}
+
+			prepared, err := manager.Prepare(op)
+			if err != nil {
+				t.Fatalf("Prepare(): %v", err)
+			}
+			if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude")); err != nil {
+				t.Fatal(err)
+			}
+
+			var conflictErr *linkprojection.ConflictError
+			if err := prepared.Verify(); !errors.As(err, &conflictErr) || !strings.Contains(err.Error(), "escapes root") {
+				t.Fatalf("Verify() after swap = %v, want root escape *ConflictError", err)
+			}
+			if err := prepared.Apply(); !errors.As(err, &conflictErr) || !strings.Contains(err.Error(), "escapes root") {
+				t.Fatalf("Apply() after swap = %v, want root escape *ConflictError", err)
+			}
+			if _, err := os.Lstat(filepath.Join(outside, tc.subDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("swap wrote outside projectRoot: %v", err)
+			}
+		})
+	}
+}
+
+func TestGlobalScopeAllowsDotfileParentSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	registry := client.DefaultRegistry()
+	cmdRoot := t.TempDir()
+	writeResource(t, filepath.Join(cmdRoot, "shared", "remember.md"))
+	cmds, err := Discover(cmdRoot, KindCommand, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, _ := cmds.Resource("shared/remember.md")
+
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+	dotfilesCommands := filepath.Join(t.TempDir(), "dotfiles", "claude", "commands")
+	if err := os.MkdirAll(dotfilesCommands, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(userHome, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dotfilesCommands, filepath.Join(userHome, ".claude", "commands")); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := NewManager(projectRoot, userHome, registry)
+	if err := manager.Apply([]Operation{{Resource: cmd, Client: client.Claude, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatalf("global Apply through dotfile symlink: %v", err)
+	}
+	if state, err := manager.StateAt(cmd, client.Claude, ScopeGlobal); err != nil || state != StateEnabled {
+		t.Fatalf("global StateAt through dotfile symlink = %q, %v; want enabled", state, err)
+	}
+	if _, err := os.Readlink(filepath.Join(dotfilesCommands, "remember.md")); err != nil {
+		t.Fatalf("expected symlink inside dotfiles target dir: %v", err)
+	}
+	if err := manager.Apply([]Operation{{Resource: cmd, Client: client.Claude, Scope: ScopeGlobal, Enabled: false}}); err != nil {
+		t.Fatalf("global disable through dotfile symlink: %v", err)
+	}
+	if state, err := manager.StateAt(cmd, client.Claude, ScopeGlobal); err != nil || state != StateDisabled {
+		t.Fatalf("global StateAt after disable = %q, %v; want disabled", state, err)
+	}
+}
+
+func TestConcurrentStandaloneApplySerializesWithoutClobber(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	registry := client.DefaultRegistry()
+	cmdRoot := t.TempDir()
+	const count = 8
+	for i := range count {
+		writeResource(t, filepath.Join(cmdRoot, "shared", fmt.Sprintf("cmd-%02d.md", i)))
+	}
+	cmds, err := Discover(cmdRoot, KindCommand, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+	manager := NewManager(projectRoot, userHome, registry)
+
+	// Concurrently enable distinct commands targeting the same project and global directories.
+	start := make(chan struct{})
+	errCh := make(chan error, count*2)
+	var wg sync.WaitGroup
+	for i := range count {
+		res, ok := cmds.Resource(fmt.Sprintf("shared/cmd-%02d.md", i))
+		if !ok {
+			t.Fatalf("missing resource cmd-%02d", i)
+		}
+		for _, scope := range []Scope{ScopeProject, ScopeGlobal} {
+			wg.Add(1)
+			go func(r Resource, s Scope) {
+				defer wg.Done()
+				<-start
+				errCh <- manager.Apply([]Operation{{Resource: r, Client: client.Claude, Scope: s, Enabled: true}})
+			}(res, scope)
+		}
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for applyErr := range errCh {
+		if applyErr != nil {
+			t.Fatalf("concurrent Apply() error = %v", applyErr)
+		}
+	}
+	for i := range count {
+		res, _ := cmds.Resource(fmt.Sprintf("shared/cmd-%02d.md", i))
+		for _, scope := range []Scope{ScopeProject, ScopeGlobal} {
+			if state, stateErr := manager.StateAt(res, client.Claude, scope); stateErr != nil || state != StateEnabled {
+				t.Fatalf("state(%s, %s) = %q, %v; want enabled", res.ID, scope, state, stateErr)
+			}
+		}
+	}
+
+	// Verify PreparedApply stays lock-free when composed under an outer filelock
+	// (matching plugin.Manager.Apply's lock invariant without self-deadlock).
+	firstRes, _ := cmds.Resource("shared/cmd-00.md")
+	lockDir := filepath.Join(projectRoot, ".claude", "commands")
+	if err := filelock.WithExclusiveSet([]string{lockDir}, func() error {
+		prepared, prepErr := manager.Prepare([]Operation{{Resource: firstRes, Client: client.Claude, Scope: ScopeProject, Enabled: false}})
+		if prepErr != nil {
+			return prepErr
+		}
+		if err := prepared.Verify(); err != nil {
+			return err
+		}
+		if err := prepared.Apply(); err != nil {
+			return err
+		}
+		return prepared.Rollback()
+	}); err != nil {
+		t.Fatalf("lock-free PreparedApply under outer filelock failed: %v", err)
 	}
 }
 

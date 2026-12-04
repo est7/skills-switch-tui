@@ -5,7 +5,9 @@ import (
 	"path/filepath"
 
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/filelock"
 	"github.com/est7/skills-switch-tui/internal/linkprojection"
+	"github.com/est7/skills-switch-tui/internal/linktransaction"
 )
 
 type State string
@@ -148,17 +150,69 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 }
 
 func (m Manager) Apply(operations []Operation) error {
-	prepared, err := m.Prepare(operations)
+	lockPaths, err := m.lockPaths(operations)
 	if err != nil {
 		return err
 	}
-	return prepared.Apply()
+	return filelock.WithExclusiveSet(lockPaths, func() error {
+		prepared, prepErr := m.Prepare(operations)
+		if prepErr != nil {
+			return prepErr
+		}
+		if verifyErr := prepared.Verify(); verifyErr != nil {
+			return verifyErr
+		}
+		return prepared.Apply()
+	})
+}
+
+type resolvedTarget struct {
+	dir  string
+	file linkprojection.File
+}
+
+// lockPaths returns the conservative target directories for operations,
+// matching plugin.Manager's lock granularity so standalone userresource
+// mutations serialize cleanly with composite plugin transactions.
+func (m Manager) lockPaths(operations []Operation) ([]string, error) {
+	paths := make([]string, 0, len(operations))
+	label := "user resource"
+	for index, operation := range operations {
+		if index == 0 {
+			label = string(operation.Resource.Kind)
+		} else if label != string(operation.Resource.Kind) {
+			label = "user resource"
+		}
+		resolved, supported, err := m.resolveTarget(operation.Resource, operation.Client, operation.Scope)
+		if err != nil {
+			return nil, err
+		}
+		if !supported {
+			return nil, fmt.Errorf("%s %s is incompatible with client %s", operation.Resource.Kind, operation.Resource.ID, operation.Client)
+		}
+		if err := linktransaction.CheckPathWithinRoot(resolved.file.Root, resolved.file.TargetPath); err != nil {
+			return nil, &linkprojection.ConflictError{
+				Label:     label,
+				Conflicts: []linkprojection.Conflict{{Path: resolved.file.TargetPath, Reason: err.Error()}},
+			}
+		}
+		paths = append(paths, resolved.dir)
+	}
+	return paths, nil
 }
 
 func (m Manager) fileAt(resource Resource, clientID client.ID, rawScope Scope) (linkprojection.File, bool, error) {
+	resolved, supported, err := m.resolveTarget(resource, clientID, rawScope)
+	if err != nil || !supported {
+		return linkprojection.File{}, supported, err
+	}
+	return resolved.file, true, nil
+}
+
+func (m Manager) resolveTarget(resource Resource, clientID client.ID, rawScope Scope) (resolvedTarget, bool, error) {
 	descriptor, err := Describe(resource.Kind)
 	if err != nil {
-		return linkprojection.File{}, false, err
+		return resolvedTarget{}, false, err
 	}
 	scope := rawScope
 	if scope == "" {
@@ -166,22 +220,30 @@ func (m Manager) fileAt(resource Resource, clientID client.ID, rawScope Scope) (
 	}
 	capability, err := descriptor.CapabilityFor(scope)
 	if err != nil {
-		return linkprojection.File{}, false, err
+		return resolvedTarget{}, false, err
 	}
 	if !resource.Supports(clientID) || !m.clients.Supports(clientID, capability) {
-		return linkprojection.File{}, false, nil
+		return resolvedTarget{}, false, nil
 	}
 	base, err := m.baseDir(scope)
 	if err != nil {
-		return linkprojection.File{}, false, err
+		return resolvedTarget{}, false, err
 	}
 	target, err := descriptor.TargetDirAt(m.clients, base, clientID, scope)
 	if err != nil {
-		return linkprojection.File{}, false, err
+		return resolvedTarget{}, false, err
 	}
-	return linkprojection.File{
-		SourcePath: resource.SourcePath,
-		TargetPath: filepath.Join(target, resource.RelativePath),
+	var confineRoot string
+	if scope == ScopeProject {
+		confineRoot = base
+	}
+	return resolvedTarget{
+		dir: target,
+		file: linkprojection.File{
+			SourcePath: resource.SourcePath,
+			TargetPath: filepath.Join(target, resource.RelativePath),
+			Root:       confineRoot,
+		},
 	}, true, nil
 }
 

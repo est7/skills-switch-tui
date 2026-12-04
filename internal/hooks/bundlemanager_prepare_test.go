@@ -3,14 +3,17 @@ package hooks
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/filelock"
 )
 
 func readFileBytes(t *testing.T, path string) []byte {
@@ -347,5 +350,150 @@ func TestBundleManagerPrepareStateMachineAndFinalizeWarnings(t *testing.T) {
 	// Clean up retained test quarantine backup so TempDir stays spotless.
 	for _, backup := range findAgyDisableBackups(t, f.agyRoot, "guard") {
 		_ = removeTreeWritable(backup)
+	}
+}
+
+func TestConcurrentStandaloneApplyWithNoticeSerializesWithoutClobber(t *testing.T) {
+	f := newFourClientFixture(t)
+	bundleIDs := []string{"alpha", "beta", "gamma", "delta"}
+	for _, id := range bundleIDs {
+		dir := filepath.Join(BundlesRoot(f.resources), id)
+		writeFile(t, filepath.Join(dir, BundleFile), fmt.Sprintf(`id: %s
+description: concurrent bundle %s
+handlers:
+  - id: run
+    argv: ["./run.sh"]
+    fallback: run
+fragments:
+  claude-json: claude.json
+`, id, id))
+		writeFile(t, filepath.Join(dir, "claude.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "./run.sh"}]}]}}`)
+	}
+
+	manager := f.manager()
+	start := make(chan struct{})
+	errCh := make(chan error, len(bundleIDs))
+	var wg sync.WaitGroup
+	for _, id := range bundleIDs {
+		wg.Add(1)
+		go func(bundleID string) {
+			defer wg.Done()
+			<-start
+			_, err := manager.ApplyWithNotice([]BundleOperation{
+				{Bundle: bundleID, Client: client.Claude, Enabled: true},
+			}, func(ApplyResult) error {
+				return nil
+			})
+			errCh <- err
+		}(id)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent ApplyWithNotice() error = %v", err)
+		}
+	}
+	for _, id := range bundleIDs {
+		if state, err := manager.State(id, client.Claude); err != nil || state != BundleEnabled {
+			t.Fatalf("bundle %s state after concurrent ApplyWithNotice = %q, %v; want enabled", id, state, err)
+		}
+	}
+
+	// Verify PreparedApply stays lock-free under an outer filelock.WithExclusiveSet
+	// (preserving plugin.Manager.Apply's composition invariant without self-deadlock).
+	lockPaths, err := manager.lockPaths([]BundleOperation{{Bundle: "alpha", Client: client.Claude, Enabled: false}})
+	if err != nil {
+		t.Fatalf("lockPaths(): %v", err)
+	}
+	if err := filelock.WithExclusiveSet(lockPaths, func() error {
+		prepared, _, prepErr := manager.Prepare([]BundleOperation{{Bundle: "alpha", Client: client.Claude, Enabled: false}})
+		if prepErr != nil {
+			return prepErr
+		}
+		if err := prepared.Verify(); err != nil {
+			return err
+		}
+		if err := prepared.Apply(); err != nil {
+			return err
+		}
+		return prepared.Rollback()
+	}); err != nil {
+		t.Fatalf("lock-free PreparedApply under outer filelock failed: %v", err)
+	}
+}
+
+func TestInspectStatesSkipsUnparseableConfigForIncompatibleClients(t *testing.T) {
+	f := newFourClientFixture(t)
+	claudeOnlyDir := filepath.Join(BundlesRoot(f.resources), "claude-only")
+	writeFile(t, filepath.Join(claudeOnlyDir, BundleFile), `id: claude-only
+description: claude-only bundle
+handlers:
+  - id: check
+    argv: ["./check.sh"]
+    fallback: run
+fragments:
+  claude-json: claude.json
+`)
+	writeFile(t, filepath.Join(claudeOnlyDir, "claude.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "./check.sh"}]}]}}`)
+
+	claudeOnly, err := LoadBundle(f.resources, "claude-only")
+	if err != nil {
+		t.Fatalf("LoadBundle(claude-only): %v", err)
+	}
+	guardBundle, err := LoadBundle(f.resources, "guard")
+	if err != nil {
+		t.Fatalf("LoadBundle(guard): %v", err)
+	}
+
+	// Corrupt Codex hooks.json and turn Agy's plugins path into a regular file.
+	writeFile(t, f.codex, "{broken json")
+	if err := os.RemoveAll(f.agyRoot); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, f.agyRoot, "not-a-directory")
+
+	allClients := []client.ID{client.Claude, client.Codex, client.Agy, client.Pi}
+	states, err := InspectStates(f.home, f.resources, client.DefaultRegistry(), testProgram, []Bundle{claudeOnly}, allClients)
+	if err != nil {
+		t.Fatalf("InspectStates(claude-only) with corrupt incompatible configs error = %v", err)
+	}
+	want := map[client.ID]BundleState{
+		client.Claude: BundleDisabled,
+		client.Codex:  BundleIncompatible,
+		client.Agy:    BundleIncompatible,
+		client.Pi:     BundleIncompatible,
+	}
+	for id, wantState := range want {
+		if got := states["claude-only"][id]; got != wantState {
+			t.Fatalf("states[claude-only][%s] = %q, want %q", id, got, wantState)
+		}
+	}
+
+	// When an incompatible client's target opens cleanly and holds a rogue
+	// on-disk projection for the bundle, InspectStates MUST still surface BundleConflict.
+	if err := os.Remove(f.agyRoot); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(f.agyRoot, "skills-switch-claude-only", "plugin.json"), "{}\n")
+	statesWithRogue, err := InspectStates(f.home, f.resources, client.DefaultRegistry(), testProgram, []Bundle{claudeOnly}, allClients)
+	if err != nil {
+		t.Fatalf("InspectStates(claude-only) with rogue agy dir error = %v", err)
+	}
+	if got := statesWithRogue["claude-only"][client.Agy]; got != BundleConflict {
+		t.Fatalf("statesWithRogue[claude-only][agy] = %q, want conflict", got)
+	}
+
+	// When a bundle IS applicable to Codex, the corrupt Codex config MUST still fail inspection.
+	if _, err := InspectStates(f.home, f.resources, client.DefaultRegistry(), testProgram, []Bundle{claudeOnly, guardBundle}, []client.ID{client.Claude, client.Codex}); err == nil {
+		t.Fatal("InspectStates with applicable bundle on corrupt Codex config = nil, want parse error")
+	}
+
+	// Corrupting Claude's settings.json (where claude-only IS applicable) MUST still fail inspection.
+	writeFile(t, f.claude, "{broken claude")
+	if _, err := InspectStates(f.home, f.resources, client.DefaultRegistry(), testProgram, []Bundle{claudeOnly}, allClients); err == nil {
+		t.Fatal("InspectStates on corrupt applicable Claude config = nil, want parse error")
 	}
 }

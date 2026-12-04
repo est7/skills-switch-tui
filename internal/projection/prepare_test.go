@@ -8,10 +8,12 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/est7/skills-switch-tui/internal/catalog"
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/filelock"
 )
 
 func readDirTreeBytes(t *testing.T, root string) map[string][]byte {
@@ -387,5 +389,96 @@ func TestPreparedApplyStateMachineGuardsAndEmptyPlan(t *testing.T) {
 	}
 	if globalOnly.SupportsScope(client.Claude, ScopeProject) {
 		t.Fatal("SupportsScope(Claude, ScopeProject) = true with empty projectRoot, want false")
+	}
+}
+
+func TestConcurrentStandaloneApplySerializesWithoutClobber(t *testing.T) {
+	_, _, _, loaded, manager := setupCopyTestCatalog(t, "s1", "s2", "s3", "s4", "s5", "s6")
+	var skills []catalog.Skill
+	for _, src := range loaded.Sources {
+		skills = append(skills, src.Skills...)
+	}
+	if len(skills) != 6 {
+		t.Fatalf("expected 6 skills, got %d", len(skills))
+	}
+
+	// Launch concurrent goroutines enabling distinct skills into both symlink-mode
+	// (Claude) and copy-mode (Agy) project directories simultaneously, plus global
+	// auto-promotion on one skill to exercise cross-scope lock sets.
+	start := make(chan struct{})
+	errCh := make(chan error, len(skills)*2)
+	var wg sync.WaitGroup
+	for _, skill := range skills {
+		wg.Add(2)
+		go func(s catalog.Skill) {
+			defer wg.Done()
+			<-start
+			errCh <- manager.Apply([]Operation{{
+				Skills:  []catalog.Skill{s},
+				Client:  catalog.ClientClaude,
+				Enabled: true,
+				Scope:   ScopeProject,
+			}})
+		}(skill)
+		go func(s catalog.Skill) {
+			defer wg.Done()
+			<-start
+			errCh <- manager.Apply([]Operation{{
+				Skills:  []catalog.Skill{s},
+				Client:  catalog.ClientAgy,
+				Enabled: true,
+				Scope:   ScopeProject,
+			}})
+		}(skill)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for applyErr := range errCh {
+		if applyErr != nil {
+			t.Fatalf("concurrent Apply() error = %v", applyErr)
+		}
+	}
+
+	for _, skill := range skills {
+		if state, err := manager.StateAt(skill, catalog.ClientClaude, ScopeProject); err != nil || state != StateEnabled {
+			t.Fatalf("Claude state(%s) = %q, %v; want enabled", skill.Name, state, err)
+		}
+		if state, err := manager.StateAt(skill, catalog.ClientAgy, ScopeProject); err != nil || state != StateEnabled {
+			t.Fatalf("Agy state(%s) = %q, %v; want enabled", skill.Name, state, err)
+		}
+	}
+
+	// Verify Plan/Verify/Apply/Rollback/Finalize stay lock-free when composed
+	// under an outer filelock.WithExclusiveSet (matching plugin.Manager.Apply).
+	lockDirs, err := manager.lockPaths([]Operation{{
+		Skills:  []catalog.Skill{skills[0]},
+		Client:  catalog.ClientClaude,
+		Enabled: true,
+		Scope:   ScopeGlobal,
+	}})
+	if err != nil {
+		t.Fatalf("lockPaths(): %v", err)
+	}
+	if err := filelock.WithExclusiveSet(lockDirs, func() error {
+		prepared, planErr := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skills[0]},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}})
+		if planErr != nil {
+			return planErr
+		}
+		if err := prepared.Verify(); err != nil {
+			return err
+		}
+		if err := prepared.Apply(); err != nil {
+			return err
+		}
+		return prepared.Rollback()
+	}); err != nil {
+		t.Fatalf("lock-free PreparedApply under outer filelock failed: %v", err)
 	}
 }

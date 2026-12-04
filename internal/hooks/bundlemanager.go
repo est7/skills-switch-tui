@@ -9,6 +9,7 @@ import (
 
 	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/filelock"
 )
 
 // BundleState is a bundle's projection state on one client (spec §8).
@@ -197,11 +198,31 @@ func InspectStates(userHome, resourcesRoot string, clients client.Registry, prog
 			return nil, err
 		}
 	}
-	manager := BundleManager{userHome: userHome, resourcesRoot: resourcesRoot, clients: clients, program: program}
 	targets := make(map[client.ID]projectionTarget, len(clientIDs))
+	checked := make(map[client.ID]bool, len(clientIDs))
 	for _, clientID := range clientIDs {
-		target, err := manager.open(clientID)
+		if checked[clientID] {
+			continue
+		}
+		checked[clientID] = true
+		path, adapter, err := clients.UserHooks(userHome, clientID)
 		if err != nil {
+			return nil, err
+		}
+		open, ok := targetOpeners[adapter]
+		if !ok {
+			return nil, fmt.Errorf("client %s: hook bundles cannot be projected through the %s adapter yet", clientID, adapter)
+		}
+		target, err := open(path, adapter)
+		if err != nil {
+			// When none of the requested bundles target this client's adapter,
+			// an unreadable or unparseable hook config must not abort inspection
+			// of compatible resources on the same client. When the target opens
+			// cleanly, we still inspect it so rogue on-disk projections for an
+			// incompatible bundle surface as BundleConflict.
+			if !anyBundleSupports(bundles, adapter) {
+				continue
+			}
 			return nil, err
 		}
 		targets[clientID] = target
@@ -210,7 +231,12 @@ func InspectStates(userHome, resourcesRoot string, clients client.Registry, prog
 	for _, bundle := range bundles {
 		perClient := make(map[client.ID]BundleState, len(clientIDs))
 		for _, clientID := range clientIDs {
-			state, _, err := targets[clientID].inspect(projectionRequest{bundle: bundle, clientID: clientID, program: program})
+			target, ok := targets[clientID]
+			if !ok {
+				perClient[clientID] = BundleIncompatible
+				continue
+			}
+			state, _, err := target.inspect(projectionRequest{bundle: bundle, clientID: clientID, program: program})
 			if err != nil {
 				return nil, err
 			}
@@ -219,6 +245,15 @@ func InspectStates(userHome, resourcesRoot string, clients client.Registry, prog
 		states[bundle.ID] = perClient
 	}
 	return states, nil
+}
+
+func anyBundleSupports(bundles []Bundle, adapter client.UserHooksAdapter) bool {
+	for _, bundle := range bundles {
+		if bundle.Supports(adapter) {
+			return true
+		}
+	}
+	return false
 }
 
 // Apply plans every operation against every target before it writes
@@ -360,27 +395,70 @@ func (p *PreparedApply) Finalize() []string {
 	return cleanupTargets(p.committed, p.plan.manager.removeBackup)
 }
 
-// ApplyWithNotice plans operations once, verifies every changed target,
-// invokes beforeCommit with the exact planned result (including Codex index
-// shifts), and then commits that same plan. Returning an error from
-// beforeCommit aborts before any target is written, and commit re-verifies
-// every target so a concurrent edit during beforeCommit is refused rather
-// than silently committing unannounced shifts.
+// ApplyWithNotice acquires exclusive locks over every target implied by
+// operations (matching PreparedApply.TargetLockPaths and plugin.Manager's lock
+// set), plans operations once, verifies every changed target, invokes
+// beforeCommit with the exact planned result (including Codex index shifts),
+// and then re-verifies, commits, and finalizes that same plan under the lock.
+// Returning an error from beforeCommit aborts before any target is written, and
+// commit re-verifies every target so a concurrent external edit during
+// beforeCommit is refused rather than silently committing unannounced shifts.
 func (m BundleManager) ApplyWithNotice(operations []BundleOperation, beforeCommit func(ApplyResult) error) (ApplyResult, error) {
-	prepared, result, err := m.Prepare(operations)
+	lockPaths, err := m.lockPaths(operations)
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	if beforeCommit != nil {
-		if err := beforeCommit(result); err != nil {
-			return ApplyResult{}, err
+	var result ApplyResult
+	err = filelock.WithExclusiveSet(lockPaths, func() error {
+		prepared, planned, prepErr := m.Prepare(operations)
+		if prepErr != nil {
+			return prepErr
 		}
-	}
-	if err := prepared.Apply(); err != nil {
+		if beforeCommit != nil {
+			if noticeErr := beforeCommit(planned); noticeErr != nil {
+				return noticeErr
+			}
+		}
+		if verifyErr := prepared.Verify(); verifyErr != nil {
+			return verifyErr
+		}
+		if applyErr := prepared.Apply(); applyErr != nil {
+			return applyErr
+		}
+		planned.Warnings = prepared.Finalize()
+		result = planned
+		return nil
+	})
+	if err != nil {
 		return ApplyResult{}, err
 	}
-	result.Warnings = prepared.Finalize()
 	return result, nil
+}
+
+// lockPaths computes the conservative native hook target paths for operations
+// without opening or mutating any files, matching PreparedApply.TargetLockPaths
+// and plugin.Manager's lock set.
+func (m BundleManager) lockPaths(operations []BundleOperation) ([]string, error) {
+	ordered, err := orderOperations(operations)
+	if err != nil {
+		return nil, err
+	}
+	seenClients := make(map[client.ID]bool, len(ordered))
+	paths := make([]string, 0, len(ordered))
+	for _, operation := range ordered {
+		if seenClients[operation.Client] {
+			continue
+		}
+		seenClients[operation.Client] = true
+		path, _, pathErr := m.clients.UserHooks(m.userHome, operation.Client)
+		if pathErr != nil {
+			// Defer client/adapter error reporting to Prepare so error ordering
+			// (such as missing bundle vs unsupported client) stays identical.
+			continue
+		}
+		paths = append(paths, path)
+	}
+	return paths, nil
 }
 
 // Preview plans operations exactly as Apply does and returns the result

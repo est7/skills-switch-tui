@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -162,6 +163,168 @@ func TestExecuteRejectsIncompleteConstructedChanges(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfinedExecuteAndRollbackRefuseSymlinkEscape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("parent symlink escaping root blocks Execute with zero writes outside", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		outside := t.TempDir()
+		source := filepath.Join(t.TempDir(), "src.md")
+		if err := os.WriteFile(source, []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+
+		target := filepath.Join(projectRoot, ".claude", "agents", "bot.md")
+		_, err := (Engine{Label: "test"}).Execute([]Change{
+			Create(target, source).WithRoot(projectRoot),
+		})
+		if err == nil || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Execute() error = %v, want root escape error", err)
+		}
+		assertMissing(t, filepath.Join(outside, "agents"))
+		assertMissing(t, filepath.Join(outside, "agents", "bot.md"))
+	})
+
+	t.Run("dangling parent symlink escaping root is rejected", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		outsideMissing := filepath.Join(t.TempDir(), "does-not-exist")
+		source := filepath.Join(t.TempDir(), "src.md")
+		if err := os.WriteFile(source, []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideMissing, filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+
+		target := filepath.Join(projectRoot, ".claude", "agents", "bot.md")
+		_, err := (Engine{Label: "test"}).Execute([]Change{
+			Create(target, source).WithRoot(projectRoot),
+		})
+		if err == nil || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Execute() error = %v, want root escape error", err)
+		}
+		assertMissing(t, outsideMissing)
+	})
+
+	t.Run("mid-apply symlink swap before create is rejected", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		outside := t.TempDir()
+		source := filepath.Join(t.TempDir(), "src.md")
+		if err := os.WriteFile(source, []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(projectRoot, ".claude", "agents", "bot.md")
+		engine := Engine{
+			Label: "test",
+			beforeApply: func(Change) {
+				if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		}
+		_, err := engine.Execute([]Change{
+			Create(target, source).WithRoot(projectRoot),
+		})
+		if err == nil || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Execute() error = %v, want root escape error", err)
+		}
+		assertMissing(t, filepath.Join(outside, "agents"))
+	})
+
+	t.Run("rollback refuses to remove target or dirs when parent symlink escapes root", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		outside := t.TempDir()
+		source := filepath.Join(t.TempDir(), "src.md")
+		if err := os.WriteFile(source, []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(projectRoot, ".claude", "agents", "bot.md")
+		applied, err := (Engine{Label: "test"}).Execute([]Change{
+			Create(target, source).WithRoot(projectRoot),
+		})
+		if err != nil {
+			t.Fatalf("Execute(): %v", err)
+		}
+		assertTarget(t, target, source)
+
+		// Plant an identical symlink outside projectRoot and swap .claude -> outside.
+		outsideAgents := filepath.Join(outside, "agents")
+		if err := os.MkdirAll(outsideAgents, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideTarget := filepath.Join(outsideAgents, "bot.md")
+		if err := os.Symlink(source, outsideTarget); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+
+		err = applied.Restore()
+		if err == nil || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Restore() error = %v, want root escape refusal", err)
+		}
+		// Outside symlink and directory MUST remain untouched.
+		assertTarget(t, outsideTarget, source)
+		if info, statErr := os.Stat(outsideAgents); statErr != nil || !info.IsDir() {
+			t.Fatalf("outside agents dir damaged: %v, %v", info, statErr)
+		}
+	})
+
+	t.Run("internal symlink inside root is allowed and unconfined allows outside parent", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		realDir := filepath.Join(projectRoot, "real-claude")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDir, filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+		source := filepath.Join(t.TempDir(), "src.md")
+		if err := os.WriteFile(source, []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(projectRoot, ".claude", "agents", "bot.md")
+		applied, err := (Engine{Label: "test"}).Execute([]Change{
+			Create(target, source).WithRoot(projectRoot),
+		})
+		if err != nil {
+			t.Fatalf("confined internal symlink Execute(): %v", err)
+		}
+		assertTarget(t, target, source)
+		if err := applied.Restore(); err != nil {
+			t.Fatalf("confined internal symlink Restore(): %v", err)
+		}
+		assertMissing(t, target)
+
+		// Unconfined change (empty root) allows parent symlinks outside base dir.
+		homeDir := t.TempDir()
+		dotfiles := t.TempDir()
+		if err := os.Symlink(dotfiles, filepath.Join(homeDir, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+		globalTarget := filepath.Join(homeDir, ".claude", "commands", "cmd.md")
+		globalApplied, err := (Engine{Label: "test"}).Execute([]Change{
+			Create(globalTarget, source),
+		})
+		if err != nil {
+			t.Fatalf("unconfined Execute(): %v", err)
+		}
+		assertTarget(t, filepath.Join(dotfiles, "commands", "cmd.md"), source)
+		if err := globalApplied.Restore(); err != nil {
+			t.Fatalf("unconfined Restore(): %v", err)
+		}
+	})
 }
 
 func assertTarget(t *testing.T, path, want string) {

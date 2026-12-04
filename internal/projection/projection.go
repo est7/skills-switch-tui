@@ -10,6 +10,7 @@ import (
 
 	"github.com/est7/skills-switch-tui/internal/catalog"
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/filelock"
 )
 
 type Manager struct {
@@ -638,15 +639,72 @@ func formatClientFlags(clients []catalog.Client) string {
 }
 
 func (m Manager) Apply(operations []Operation) error {
-	prepared, err := m.Plan(operations)
+	lockPaths, err := m.lockPaths(operations)
 	if err != nil {
 		return err
 	}
-	if err := prepared.Apply(); err != nil {
-		return err
+	return filelock.WithExclusiveSet(lockPaths, func() error {
+		prepared, planErr := m.Plan(operations)
+		if planErr != nil {
+			return planErr
+		}
+		if verifyErr := prepared.Verify(); verifyErr != nil {
+			return verifyErr
+		}
+		if applyErr := prepared.Apply(); applyErr != nil {
+			return applyErr
+		}
+		_ = prepared.Finalize()
+		return nil
+	})
+}
+
+// lockPaths computes the conservative set of skill target directories touched
+// or checked by operations (matching PreparedApply.TargetPaths and
+// plugin.Manager's lock set) without inspecting or mutating disk slots.
+func (m Manager) lockPaths(operations []Operation) ([]string, error) {
+	paths := make([]string, 0, len(operations))
+	for _, operation := range operations {
+		scope := operation.Scope
+		if scope == "" {
+			scope = ScopeProject
+		}
+		targetDir, err := m.targetDirAt(operation.Client, scope)
+		if err != nil {
+			return nil, err
+		}
+		paths = append(paths, targetDir)
+
+		if scope == ScopeProject && operation.Enabled && m.SupportsScope(operation.Client, ScopeGlobal) {
+			globalDir, globalErr := m.clients.UserSkillsTargetDir(m.userHome, operation.Client)
+			if globalErr != nil {
+				return nil, globalErr
+			}
+			paths = append(paths, globalDir)
+		}
+
+		if scope == ScopeGlobal && operation.Enabled && m.SupportsScope(operation.Client, ScopeProject) {
+			projectDir, projectErr := m.clients.TargetDir(m.projectRoot, operation.Client)
+			if projectErr != nil {
+				return nil, projectErr
+			}
+			paths = append(paths, projectDir)
+		}
+
+		if scope == ScopeProject && operation.Enabled && m.skillModeAt(operation.Client, scope) == client.SkillModeCopy {
+			for _, peer := range m.projectPeersSharingDir(targetDir) {
+				if peer == operation.Client || !m.SupportsScope(peer, ScopeGlobal) {
+					continue
+				}
+				peerGlobalDir, peerErr := m.clients.UserSkillsTargetDir(m.userHome, peer)
+				if peerErr != nil {
+					return nil, peerErr
+				}
+				paths = append(paths, peerGlobalDir)
+			}
+		}
 	}
-	_ = prepared.Finalize()
-	return nil
+	return paths, nil
 }
 
 // Plan preflights operations without mutating disk and returns a lock-free

@@ -24,6 +24,10 @@ type File struct {
 	SourcePath        string
 	TargetPath        string
 	LegacySourcePaths []string
+	// Root optionally confines TargetPath so every existing ancestor between
+	// Root and TargetPath's leaf must resolve inside canonical Root. Leave
+	// empty for unconfined scopes such as user-global dotfile symlinks.
+	Root string
 }
 
 type Conflict struct {
@@ -50,6 +54,7 @@ type Manager struct {
 
 type slotExpectation struct {
 	targetPath        string
+	root              string
 	expectedAbsent    bool
 	expectedTarget    string
 	validateNewSource string
@@ -92,6 +97,10 @@ func (p *Prepared) Verify() error {
 	}
 	conflicts := make([]Conflict, 0)
 	for _, check := range p.expectations {
+		if err := linktransaction.CheckPathWithinRoot(check.root, check.targetPath); err != nil {
+			conflicts = append(conflicts, Conflict{Path: check.targetPath, Reason: err.Error()})
+			continue
+		}
 		if check.validateNewSource != "" {
 			info, err := os.Stat(check.validateNewSource)
 			if err != nil || !info.Mode().IsRegular() {
@@ -163,6 +172,9 @@ func (p *Prepared) Rollback() error {
 func (m Manager) State(files []File) (State, error) {
 	enabled := 0
 	for _, file := range files {
+		if err := linktransaction.CheckPathWithinRoot(file.Root, file.TargetPath); err != nil {
+			return "", err
+		}
 		if info, err := os.Stat(file.SourcePath); err != nil || !info.Mode().IsRegular() {
 			return StateBroken, nil
 		}
@@ -306,6 +318,9 @@ func (m Manager) PrepareChanges(disableFiles, enableFiles []File) (*Prepared, er
 }
 
 func planEnableTarget(file File) (*linktransaction.Change, slotExpectation, *Conflict) {
+	if err := linktransaction.CheckPathWithinRoot(file.Root, file.TargetPath); err != nil {
+		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: err.Error()}
+	}
 	matches, exists, conflict, err := inspectLink(file.TargetPath, file.SourcePath)
 	if err != nil {
 		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: err.Error()}
@@ -322,17 +337,19 @@ func planEnableTarget(file File) (*linktransaction.Change, slotExpectation, *Con
 		if readErr != nil {
 			return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: "read managed legacy link: " + readErr.Error()}
 		}
-		change := linktransaction.Replace(file.TargetPath, originalTarget, file.SourcePath)
+		change := linktransaction.Replace(file.TargetPath, originalTarget, file.SourcePath).WithRoot(file.Root)
 		return &change, slotExpectation{
 			targetPath:        file.TargetPath,
+			root:              file.Root,
 			expectedTarget:    resolveLinkTarget(file.TargetPath, originalTarget),
 			validateNewSource: file.SourcePath,
 		}, nil
 	}
 	if !exists {
-		change := linktransaction.Create(file.TargetPath, file.SourcePath)
+		change := linktransaction.Create(file.TargetPath, file.SourcePath).WithRoot(file.Root)
 		return &change, slotExpectation{
 			targetPath:        file.TargetPath,
+			root:              file.Root,
 			expectedAbsent:    true,
 			validateNewSource: file.SourcePath,
 		}, nil
@@ -340,6 +357,7 @@ func planEnableTarget(file File) (*linktransaction.Change, slotExpectation, *Con
 	if matches {
 		return nil, slotExpectation{
 			targetPath:        file.TargetPath,
+			root:              file.Root,
 			expectedTarget:    file.SourcePath,
 			validateNewSource: file.SourcePath,
 		}, nil
@@ -348,6 +366,9 @@ func planEnableTarget(file File) (*linktransaction.Change, slotExpectation, *Con
 }
 
 func planDisableTarget(file File) (*linktransaction.Change, slotExpectation, *Conflict) {
+	if err := linktransaction.CheckPathWithinRoot(file.Root, file.TargetPath); err != nil {
+		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: err.Error()}
+	}
 	matches, exists, conflict, err := inspectLink(file.TargetPath, file.SourcePath)
 	if err != nil {
 		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: err.Error()}
@@ -364,9 +385,10 @@ func planDisableTarget(file File) (*linktransaction.Change, slotExpectation, *Co
 		if readErr != nil {
 			return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: "read managed legacy link: " + readErr.Error()}
 		}
-		change := linktransaction.Remove(file.TargetPath, originalTarget)
+		change := linktransaction.Remove(file.TargetPath, originalTarget).WithRoot(file.Root)
 		return &change, slotExpectation{
 			targetPath:     file.TargetPath,
+			root:           file.Root,
 			expectedTarget: resolveLinkTarget(file.TargetPath, originalTarget),
 		}, nil
 	}
@@ -375,30 +397,45 @@ func planDisableTarget(file File) (*linktransaction.Change, slotExpectation, *Co
 		if readErr != nil {
 			return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: "read managed link: " + readErr.Error()}
 		}
-		change := linktransaction.Remove(file.TargetPath, originalTarget)
+		change := linktransaction.Remove(file.TargetPath, originalTarget).WithRoot(file.Root)
 		return &change, slotExpectation{
 			targetPath:     file.TargetPath,
+			root:           file.Root,
 			expectedTarget: resolveLinkTarget(file.TargetPath, originalTarget),
 		}, nil
 	}
 	return nil, slotExpectation{
 		targetPath:     file.TargetPath,
+		root:           file.Root,
 		expectedAbsent: true,
 	}, nil
 }
 
 func planSwitchTarget(disableFile, enableFile File) (*linktransaction.Change, slotExpectation, *Conflict) {
+	if err := linktransaction.CheckPathWithinRoot(disableFile.Root, disableFile.TargetPath); err != nil {
+		return nil, slotExpectation{}, &Conflict{Path: disableFile.TargetPath, Reason: err.Error()}
+	}
+	if err := linktransaction.CheckPathWithinRoot(enableFile.Root, enableFile.TargetPath); err != nil {
+		return nil, slotExpectation{}, &Conflict{Path: enableFile.TargetPath, Reason: err.Error()}
+	}
+	root := enableFile.Root
+	if root == "" {
+		root = disableFile.Root
+	}
 	if filepath.Clean(disableFile.SourcePath) == filepath.Clean(enableFile.SourcePath) {
-		return planEnableTarget(enableFile)
+		merged := enableFile
+		merged.Root = root
+		return planEnableTarget(merged)
 	}
 	matchesEnable, exists, _, err := inspectLink(enableFile.TargetPath, enableFile.SourcePath)
 	if err != nil {
 		return nil, slotExpectation{}, &Conflict{Path: enableFile.TargetPath, Reason: err.Error()}
 	}
 	if !exists {
-		change := linktransaction.Create(enableFile.TargetPath, enableFile.SourcePath)
+		change := linktransaction.Create(enableFile.TargetPath, enableFile.SourcePath).WithRoot(root)
 		return &change, slotExpectation{
 			targetPath:        enableFile.TargetPath,
+			root:              root,
 			expectedAbsent:    true,
 			validateNewSource: enableFile.SourcePath,
 		}, nil
@@ -406,6 +443,7 @@ func planSwitchTarget(disableFile, enableFile File) (*linktransaction.Change, sl
 	if matchesEnable {
 		return nil, slotExpectation{
 			targetPath:        enableFile.TargetPath,
+			root:              root,
 			expectedTarget:    enableFile.SourcePath,
 			validateNewSource: enableFile.SourcePath,
 		}, nil
@@ -429,9 +467,10 @@ func planSwitchTarget(disableFile, enableFile File) (*linktransaction.Change, sl
 	if readErr != nil {
 		return nil, slotExpectation{}, &Conflict{Path: enableFile.TargetPath, Reason: "read managed link: " + readErr.Error()}
 	}
-	change := linktransaction.Replace(enableFile.TargetPath, originalTarget, enableFile.SourcePath)
+	change := linktransaction.Replace(enableFile.TargetPath, originalTarget, enableFile.SourcePath).WithRoot(root)
 	return &change, slotExpectation{
 		targetPath:        enableFile.TargetPath,
+		root:              root,
 		expectedTarget:    resolveLinkTarget(enableFile.TargetPath, originalTarget),
 		validateNewSource: enableFile.SourcePath,
 	}, nil

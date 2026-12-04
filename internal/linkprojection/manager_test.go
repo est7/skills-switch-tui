@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -214,6 +215,160 @@ func TestPreparedRollbackPreservesConcurrentlyModifiedTarget(t *testing.T) {
 	if readErr != nil || string(data) != "external edit\n" {
 		t.Fatalf("targetA = (%q, %v), want external edit preserved", data, readErr)
 	}
+}
+
+func TestRootConfinementRejectsParentSymlinkEscapes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("preflight and State reject .claude -> outside", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		outside := t.TempDir()
+		src := filepath.Join(t.TempDir(), "src", "bot.md")
+		writeRegular(t, src, "agent\n")
+		if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+
+		file := File{
+			SourcePath: src,
+			TargetPath: filepath.Join(projectRoot, ".claude", "agents", "bot.md"),
+			Root:       projectRoot,
+		}
+		manager := Manager{Label: "agent"}
+		if _, err := manager.State([]File{file}); err == nil || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("State() error = %v, want root escape error", err)
+		}
+		_, err := manager.Prepare([]File{file}, true)
+		var conflictErr *ConflictError
+		if !errors.As(err, &conflictErr) || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Prepare() error = %v, want root escape *ConflictError", err)
+		}
+		assertAbsent(t, filepath.Join(outside, "agents"))
+	})
+
+	t.Run("preflight rejects .claude/agents -> outside and double-bounce escape", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		outside := t.TempDir()
+		src := filepath.Join(t.TempDir(), "src", "bot.md")
+		writeRegular(t, src, "agent\n")
+		if err := os.MkdirAll(filepath.Join(projectRoot, ".claude"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude", "agents")); err != nil {
+			t.Fatal(err)
+		}
+
+		file := File{
+			SourcePath: src,
+			TargetPath: filepath.Join(projectRoot, ".claude", "agents", "bot.md"),
+			Root:       projectRoot,
+		}
+		_, err := (Manager{Label: "agent"}).Prepare([]File{file}, true)
+		var conflictErr *ConflictError
+		if !errors.As(err, &conflictErr) || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Prepare() error = %v, want root escape *ConflictError", err)
+		}
+		assertAbsent(t, filepath.Join(outside, "bot.md"))
+
+		// Double-bounce: .claude -> outside, outside/agents -> projectRoot/safe
+		projectRoot2 := t.TempDir()
+		outside2 := t.TempDir()
+		safeInside := filepath.Join(projectRoot2, "safe")
+		if err := os.MkdirAll(safeInside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside2, filepath.Join(projectRoot2, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(safeInside, filepath.Join(outside2, "agents")); err != nil {
+			t.Fatal(err)
+		}
+		file2 := File{
+			SourcePath: src,
+			TargetPath: filepath.Join(projectRoot2, ".claude", "agents", "bot.md"),
+			Root:       projectRoot2,
+		}
+		_, err = (Manager{Label: "agent"}).Prepare([]File{file2}, true)
+		if !errors.As(err, &conflictErr) || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Prepare(double-bounce) error = %v, want root escape *ConflictError", err)
+		}
+		assertAbsent(t, filepath.Join(safeInside, "bot.md"))
+	})
+
+	t.Run("post-prepare symlink swap fails Verify and Apply closed with zero writes", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		outside := t.TempDir()
+		src := filepath.Join(t.TempDir(), "src", "bot.md")
+		writeRegular(t, src, "agent\n")
+
+		file := File{
+			SourcePath: src,
+			TargetPath: filepath.Join(projectRoot, ".claude", "agents", "bot.md"),
+			Root:       projectRoot,
+		}
+		prepared, err := (Manager{Label: "agent"}).Prepare([]File{file}, true)
+		if err != nil {
+			t.Fatalf("Prepare(): %v", err)
+		}
+
+		// Swap .claude to point outside projectRoot after Prepare.
+		if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+
+		var conflictErr *ConflictError
+		if err := prepared.Verify(); !errors.As(err, &conflictErr) || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Verify() after symlink swap = %v, want root escape *ConflictError", err)
+		}
+		if err := prepared.Apply(); !errors.As(err, &conflictErr) || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Apply() after symlink swap = %v, want root escape *ConflictError", err)
+		}
+		assertAbsent(t, filepath.Join(outside, "agents"))
+		assertAbsent(t, filepath.Join(outside, "agents", "bot.md"))
+	})
+
+	t.Run("post-apply symlink swap fails Rollback without deleting outside target", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		outside := t.TempDir()
+		src := filepath.Join(t.TempDir(), "src", "bot.md")
+		writeRegular(t, src, "agent\n")
+
+		file := File{
+			SourcePath: src,
+			TargetPath: filepath.Join(projectRoot, ".claude", "agents", "bot.md"),
+			Root:       projectRoot,
+		}
+		prepared, err := (Manager{Label: "agent"}).Prepare([]File{file}, true)
+		if err != nil {
+			t.Fatalf("Prepare(): %v", err)
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatalf("Apply(): %v", err)
+		}
+		assertSymlinkTarget(t, file.TargetPath, src)
+
+		outsideAgents := filepath.Join(outside, "agents")
+		if err := os.MkdirAll(outsideAgents, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideLink := filepath.Join(outsideAgents, "bot.md")
+		if err := os.Symlink(src, outsideLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := prepared.Rollback(); err == nil || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("Rollback() after symlink swap = %v, want root escape error", err)
+		}
+		assertSymlinkTarget(t, outsideLink, src)
+	})
 }
 
 func writeRegular(t *testing.T, path, content string) {
