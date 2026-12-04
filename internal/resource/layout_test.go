@@ -18,6 +18,7 @@ func TestLayoutOwnsResourceTopology(t *testing.T) {
 		layout.MCPCatalogFile():             filepath.Join(root, "mcp", "mcp.json"),
 		layout.SystemPromptsRoot():          filepath.Join(root, "system-prompts"),
 		layout.UserResourceRoot("commands"): filepath.Join(root, "commands"),
+		layout.PluginsRoot():                filepath.Join(root, "plugins"),
 	}
 	for got, want := range tests {
 		if got != want {

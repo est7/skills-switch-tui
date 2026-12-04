@@ -36,3 +36,7 @@ func (l Layout) SystemPromptsRoot() string {
 func (l Layout) UserResourceRoot(directory string) string {
 	return filepath.Join(l.Root, directory)
 }
+
+func (l Layout) PluginsRoot() string {
+	return filepath.Join(l.Root, "plugins")
+}

@@ -125,6 +125,7 @@ func initializeResourceFiles(layout resource.Layout) error {
 		filepath.Join(layout.SkillsRoot(), "vendor", "shared"),
 		filepath.Dir(layout.MCPCatalogFile()),
 		layout.SystemPromptsRoot(),
+		layout.PluginsRoot(),
 	}
 	for _, descriptor := range userresource.Descriptors() {
 		directories = append(directories, filepath.Join(layout.UserResourceRoot(descriptor.Directory), descriptor.BootstrapScope))

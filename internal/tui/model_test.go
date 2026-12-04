@@ -1127,6 +1127,7 @@ func TestToggleAllClientsRespectsSharedDirGlobalLock(t *testing.T) {
 		if err := manager.Apply([]projection.Operation{
 			{Skills: []catalog.Skill{skill}, Client: catalog.ClientCodex, Enabled: true, Scope: projection.ScopeGlobal},
 			{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: projection.ScopeGlobal},
+			{Skills: []catalog.Skill{skill}, Client: catalog.ClientPi, Enabled: true, Scope: projection.ScopeGlobal},
 		}); err != nil {
 			t.Fatal(err)
 		}

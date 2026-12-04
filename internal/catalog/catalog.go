@@ -34,6 +34,7 @@ const (
 	ClientCodex  = client.Codex
 	ClientClaude = client.Claude
 	ClientAgy    = client.Agy
+	ClientPi     = client.Pi
 )
 
 type Skill struct {

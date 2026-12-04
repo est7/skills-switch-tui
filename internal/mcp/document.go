@@ -20,7 +20,7 @@ type configDocument interface {
 
 func parseDocument(format client.MCPFormat, data []byte) (configDocument, error) {
 	switch format {
-	case client.MCPClaudeJSON, client.MCPAgyJSON:
+	case client.MCPClaudeJSON, client.MCPAgyJSON, client.MCPPiJSON:
 		return parseJSONDocument(data)
 	case client.MCPCodexTOML:
 		return parseTOMLDocument(data)
@@ -290,6 +290,20 @@ func definitionsEqual(format client.MCPFormat, existing, expected map[string]any
 			if rawURL, hasURL := existing["url"]; hasURL {
 				existing["serverUrl"] = rawURL
 				delete(existing, "url")
+			}
+		}
+	}
+	if format == client.MCPPiJSON {
+		// Pi's `/mcp` toggle writes a boolean `enabled` flag beside the managed
+		// entry; ignore it so runtime toggles do not report a conflict.
+		if _, isBool := existing["enabled"].(bool); isBool {
+			delete(existing, "enabled")
+		}
+		if rawType, ok := existing["type"].(string); ok {
+			if (rawType == "http" || rawType == "streamable-http") && existing["url"] != nil {
+				delete(existing, "type")
+			} else if rawType == "stdio" && existing["command"] != nil {
+				delete(existing, "type")
 			}
 		}
 	}

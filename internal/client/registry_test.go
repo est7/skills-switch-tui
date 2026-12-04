@@ -10,32 +10,32 @@ import (
 
 func TestRegistryExtendsBuiltinsWithConfiguredClient(t *testing.T) {
 	registry, err := NewRegistry(map[ID]Definition{
-		"pi": {ProjectSkillsDir: ".pi/skills", UserPromptDir: ".pi"},
+		"cursor": {ProjectSkillsDir: ".cursor/skills", UserPromptDir: ".cursor"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	wantIDs := []ID{Codex, Claude, Agy, "pi"}
+	wantIDs := []ID{Codex, Claude, Agy, Pi, "cursor"}
 	if got := registry.IDs(); !reflect.DeepEqual(got, wantIDs) {
 		t.Fatalf("IDs() = %v, want %v", got, wantIDs)
 	}
-	got, err := registry.TargetDir("/tmp/project", "pi")
+	got, err := registry.TargetDir("/tmp/project", "cursor")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := filepath.Join("/tmp/project", ".pi", "skills"); got != want {
+	if want := filepath.Join("/tmp/project", ".cursor", "skills"); got != want {
 		t.Fatalf("TargetDir() = %q, want %q", got, want)
 	}
-	promptDir, err := registry.UserPromptTargetDir("/tmp/home", "pi")
+	promptDir, err := registry.UserPromptTargetDir("/tmp/home", "cursor")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := filepath.Join("/tmp/home", ".pi"); promptDir != want {
+	if want := filepath.Join("/tmp/home", ".cursor"); promptDir != want {
 		t.Fatalf("UserPromptTargetDir() = %q, want %q", promptDir, want)
 	}
-	if _, _, err := registry.MCPProjectFile("/tmp/project", "pi"); err == nil {
-		t.Fatal("Pi unexpectedly has an MCP adapter")
+	if _, _, err := registry.MCPProjectFile("/tmp/project", "cursor"); err == nil {
+		t.Fatal("cursor unexpectedly has an MCP adapter")
 	}
 }
 
@@ -47,10 +47,10 @@ func TestRegistryFiltersClientsByResourceCapability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := registry.IDsFor(CapabilityProjectSkills); !reflect.DeepEqual(got, []ID{Codex, Claude, Agy, "skill-only"}) {
+	if got := registry.IDsFor(CapabilityProjectSkills); !reflect.DeepEqual(got, []ID{Codex, Claude, Agy, Pi, "skill-only"}) {
 		t.Fatalf("project Skill clients = %v", got)
 	}
-	if got := registry.IDsFor(CapabilityMCP); !reflect.DeepEqual(got, []ID{Codex, Claude, Agy, "mcp-only"}) {
+	if got := registry.IDsFor(CapabilityMCP); !reflect.DeepEqual(got, []ID{Codex, Claude, Agy, Pi, "mcp-only"}) {
 		t.Fatalf("MCP clients = %v", got)
 	}
 	if err := registry.Require("mcp-only", CapabilitySkills); err == nil {
@@ -143,18 +143,18 @@ func TestRegistryExposesBuiltinPromptAndMCPAdapters(t *testing.T) {
 }
 
 func TestRegistryValidatesConcatPromptAdapter(t *testing.T) {
-	if _, err := NewRegistry(map[ID]Definition{"pi": {UserPromptDir: ".pi", UserPromptMode: PromptConcat}}); err == nil {
+	if _, err := NewRegistry(map[ID]Definition{"custom": {UserPromptDir: ".custom", UserPromptMode: PromptConcat}}); err == nil {
 		t.Fatal("concat prompt adapter without an entry was accepted")
 	}
-	registry, err := NewRegistry(map[ID]Definition{"pi": {
-		UserPromptDir: ".pi", UserPromptMode: PromptConcat, UserPromptEntry: "AGENTS.md",
+	registry, err := NewRegistry(map[ID]Definition{"custom": {
+		UserPromptDir: ".custom", UserPromptMode: PromptConcat, UserPromptEntry: "AGENTS.md",
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mode, entry, err := registry.UserPromptAdapter("pi")
+	mode, entry, err := registry.UserPromptAdapter("custom")
 	if err != nil || mode != PromptConcat || entry != "AGENTS.md" {
-		t.Fatalf("Pi prompt adapter = %q %q, %v", mode, entry, err)
+		t.Fatalf("custom prompt adapter = %q %q, %v", mode, entry, err)
 	}
 }
 
@@ -203,14 +203,27 @@ func TestRegistryValidatesProjectSkillsModeAndCanonicalizesRelativePaths(t *test
 	}
 }
 
-func TestRegistryBuiltinPiDeclaresOnlyUserHooks(t *testing.T) {
+func TestRegistryBuiltinPiFirstClassCapabilities(t *testing.T) {
 	registry := DefaultRegistry()
 	if got, want := registry.IDs(), []ID{Codex, Claude, Agy, Pi}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("IDs() = %v, want %v", got, want)
 	}
 	for _, capability := range []Capability{
-		CapabilitySkills, CapabilityProjectSkills, CapabilityGlobalSkills, CapabilitySystemPrompts,
-		CapabilityCommands, CapabilityHooks, CapabilityAgents, CapabilityOutputStyles, CapabilityMCP,
+		CapabilitySkills, CapabilityProjectSkills, CapabilityGlobalSkills,
+		CapabilitySystemPrompts,
+		CapabilityCommands, CapabilityProjectCommands, CapabilityGlobalCommands,
+		CapabilityMCP, CapabilityProjectMCP, CapabilityGlobalMCP,
+		CapabilityUserHooks,
+	} {
+		if !registry.Supports(Pi, capability) {
+			t.Fatalf("built-in Pi should support %s", capability)
+		}
+		if got := registry.IDsFor(capability); !slices.Contains(got, Pi) {
+			t.Fatalf("IDsFor(%s) = %v missing Pi", capability, got)
+		}
+	}
+	for _, capability := range []Capability{
+		CapabilityHooks, CapabilityAgents, CapabilityProjectAgents, CapabilityGlobalAgents, CapabilityOutputStyles,
 	} {
 		if registry.Supports(Pi, capability) {
 			t.Fatalf("built-in Pi unexpectedly supports %s", capability)
@@ -219,8 +232,155 @@ func TestRegistryBuiltinPiDeclaresOnlyUserHooks(t *testing.T) {
 			t.Fatalf("IDsFor(%s) = %v includes Pi", capability, got)
 		}
 	}
-	if got, want := registry.IDsFor(CapabilityUserHooks), []ID{Codex, Claude, Agy, Pi}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("IDsFor(user-hooks) = %v, want %v", got, want)
+
+	if got, err := registry.TargetDir("/tmp/project", Pi); err != nil || got != filepath.Join("/tmp/project", ".pi", "skills") {
+		t.Fatalf("Pi project skills = %q, %v", got, err)
+	}
+	if mode, err := registry.ProjectSkillsMode(Pi); err != nil || mode != SkillModeSymlink {
+		t.Fatalf("Pi project skills mode = %q, %v", mode, err)
+	}
+	if got, err := registry.UserSkillsTargetDir("/tmp/home", Pi); err != nil || got != filepath.Join("/tmp/home", ".pi", "agent", "skills") {
+		t.Fatalf("Pi user skills = %q, %v", got, err)
+	}
+	if got, err := registry.UserPromptTargetDir("/tmp/home", Pi); err != nil || got != filepath.Join("/tmp/home", ".pi", "agent") {
+		t.Fatalf("Pi prompt dir = %q, %v", got, err)
+	}
+	if mode, entry, err := registry.UserPromptAdapter(Pi); err != nil || mode != PromptConcat || entry != "AGENTS.md" {
+		t.Fatalf("Pi prompt adapter = %q %q, %v", mode, entry, err)
+	}
+	if got, err := registry.ProjectCommandsTargetDir("/tmp/project", Pi); err != nil || got != filepath.Join("/tmp/project", ".pi", "prompts") {
+		t.Fatalf("Pi project commands = %q, %v", got, err)
+	}
+	if got, err := registry.UserCommandsTargetDir("/tmp/home", Pi); err != nil || got != filepath.Join("/tmp/home", ".pi", "agent", "prompts") {
+		t.Fatalf("Pi user commands = %q, %v", got, err)
+	}
+	if got, format, err := registry.MCPProjectFile("/tmp/project", Pi); err != nil || got != filepath.Join("/tmp/project", ".pi", "mcp.json") || format != MCPPiJSON {
+		t.Fatalf("Pi project MCP = %q %q, %v", got, format, err)
+	}
+	if got, format, err := registry.MCPUserFile("/tmp/home", Pi); err != nil || got != filepath.Join("/tmp/home", ".pi", "agent", "mcp.json") || format != MCPPiJSON {
+		t.Fatalf("Pi user MCP = %q %q, %v", got, format, err)
+	}
+}
+
+func TestRegistryExposesBuiltinGlobalMCPAndScopeSymmetryAdapters(t *testing.T) {
+	registry := DefaultRegistry()
+
+	if got, want := registry.IDsFor(CapabilityProjectMCP), []ID{Codex, Claude, Agy, Pi}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("IDsFor(project-mcp) = %v, want %v", got, want)
+	}
+	if got, want := registry.IDsFor(CapabilityGlobalMCP), []ID{Codex, Claude, Agy, Pi}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("IDsFor(global-mcp) = %v, want %v", got, want)
+	}
+	if got, want := registry.IDsFor(CapabilityProjectCommands), []ID{Codex, Claude, Pi}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("IDsFor(project-commands) = %v, want %v", got, want)
+	}
+	if got, want := registry.IDsFor(CapabilityGlobalCommands), []ID{Codex, Claude, Pi}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("IDsFor(global-commands) = %v, want %v", got, want)
+	}
+	if got, want := registry.IDsFor(CapabilityProjectAgents), []ID{Codex, Claude}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("IDsFor(project-agents) = %v, want %v", got, want)
+	}
+	if got, want := registry.IDsFor(CapabilityGlobalAgents), []ID{Codex, Claude, Agy}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("IDsFor(global-agents) = %v, want %v", got, want)
+	}
+
+	for id, want := range map[ID]struct {
+		file   string
+		format MCPFormat
+	}{
+		Codex:  {filepath.Join(".codex", "config.toml"), MCPCodexTOML},
+		Claude: {".claude.json", MCPClaudeJSON},
+		Agy:    {filepath.Join(".gemini", "config", "mcp_config.json"), MCPAgyJSON},
+		Pi:     {filepath.Join(".pi", "agent", "mcp.json"), MCPPiJSON},
+	} {
+		gotFile, gotFormat, err := registry.MCPUserFile("/tmp/home", id)
+		if err != nil {
+			t.Fatalf("MCPUserFile(%s): %v", id, err)
+		}
+		if gotFile != filepath.Join("/tmp/home", want.file) || gotFormat != want.format {
+			t.Fatalf("MCPUserFile(%s) = %q %q, want %q %q", id, gotFile, gotFormat, filepath.Join("/tmp/home", want.file), want.format)
+		}
+	}
+
+	for id, rel := range map[ID]string{
+		Codex:  filepath.Join(".codex", "prompts"),
+		Claude: filepath.Join(".claude", "commands"),
+		Pi:     filepath.Join(".pi", "agent", "prompts"),
+	} {
+		got, err := registry.UserCommandsTargetDir("/tmp/home", id)
+		if err != nil || got != filepath.Join("/tmp/home", rel) {
+			t.Fatalf("UserCommandsTargetDir(%s) = %q, %v", id, got, err)
+		}
+	}
+	if _, err := registry.UserCommandsTargetDir("/tmp/home", Agy); err == nil {
+		t.Fatal("Agy unexpectedly supports global commands")
+	}
+
+	for id, rel := range map[ID]string{
+		Codex:  filepath.Join(".codex", "agents"),
+		Claude: filepath.Join(".claude", "agents"),
+	} {
+		got, err := registry.ProjectAgentsTargetDir("/tmp/project", id)
+		if err != nil || got != filepath.Join("/tmp/project", rel) {
+			t.Fatalf("ProjectAgentsTargetDir(%s) = %q, %v", id, got, err)
+		}
+	}
+	if _, err := registry.ProjectAgentsTargetDir("/tmp/project", Agy); err == nil {
+		t.Fatal("Agy unexpectedly supports project agents by default")
+	}
+}
+
+func TestRegistryValidatesUserMCPAndScopeSymmetryFields(t *testing.T) {
+	tests := []struct {
+		name       string
+		definition Definition
+		want       string
+	}{
+		{"escaping userCommandsDir", Definition{UserCommandsDir: "../commands"}, "userCommandsDir must stay inside the user home"},
+		{"escaping projectAgentsDir", Definition{ProjectAgentsDir: "../agents"}, "projectAgentsDir must stay inside the project"},
+		{"escaping userMCPFile", Definition{UserMCPFile: "../mcp.json", UserMCPFormat: MCPClaudeJSON}, "userMCPFile must stay inside the user home"},
+		{"userMCPFile without format", Definition{UserMCPFile: ".x/mcp.json"}, "userMCPFormat is required"},
+		{"userMCPFormat without file", Definition{ProjectSkillsDir: ".x/skills", UserMCPFormat: MCPPiJSON}, "userMCPFile is required"},
+		{"unknown userMCPFormat", Definition{UserMCPFile: ".x/mcp.json", UserMCPFormat: "yaml-mcp"}, `unknown userMCPFormat "yaml-mcp"`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := NewRegistry(map[ID]Definition{"custom": test.definition})
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("NewRegistry() error = %v, want %q", err, test.want)
+			}
+		})
+	}
+
+	registry, err := NewRegistry(map[ID]Definition{
+		"global-mcp-only":  {UserMCPFile: "./.gmcp//mcp.json", UserMCPFormat: MCPPiJSON},
+		"global-cmd-only":  {UserCommandsDir: "./.gcmd//prompts/"},
+		"proj-agent-only":  {ProjectAgentsDir: "./.pagent//agents/"},
+		Pi:                 {ProjectSkillsDir: ".pi/custom-skills"},
+		Agy:                {ProjectAgentsDir: ".agents/agents"},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry() rejected valid single-scope/override definitions: %v", err)
+	}
+	if !registry.Supports("global-mcp-only", CapabilityMCP) || !registry.Supports("global-mcp-only", CapabilityGlobalMCP) || registry.Supports("global-mcp-only", CapabilityProjectMCP) {
+		t.Fatal("global-mcp-only capabilities mismatch")
+	}
+	if !registry.Supports("global-cmd-only", CapabilityCommands) || !registry.Supports("global-cmd-only", CapabilityGlobalCommands) || registry.Supports("global-cmd-only", CapabilityProjectCommands) {
+		t.Fatal("global-cmd-only capabilities mismatch")
+	}
+	if !registry.Supports("proj-agent-only", CapabilityAgents) || !registry.Supports("proj-agent-only", CapabilityProjectAgents) || registry.Supports("proj-agent-only", CapabilityGlobalAgents) {
+		t.Fatal("proj-agent-only capabilities mismatch")
+	}
+	// Partial Pi override preserves all other built-in defaults.
+	if got, err := registry.UserCommandsTargetDir("/tmp/home", Pi); err != nil || got != filepath.Join("/tmp/home", ".pi", "agent", "prompts") {
+		t.Fatalf("partial Pi override lost UserCommandsDir: %q, %v", got, err)
+	}
+	if got, format, err := registry.MCPUserFile("/tmp/home", Pi); err != nil || got != filepath.Join("/tmp/home", ".pi", "agent", "mcp.json") || format != MCPPiJSON {
+		t.Fatalf("partial Pi override lost UserMCPFile: %q %q, %v", got, format, err)
+	}
+	// Opt-in Agy projectAgentsDir override works when explicitly configured.
+	if got, err := registry.ProjectAgentsTargetDir("/tmp/project", Agy); err != nil || got != filepath.Join("/tmp/project", ".agents", "agents") {
+		t.Fatalf("Agy opt-in ProjectAgentsDir = %q, %v", got, err)
 	}
 }
 

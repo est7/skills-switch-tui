@@ -27,6 +27,7 @@ const (
 	MCPClaudeJSON MCPFormat = "claude-json"
 	MCPCodexTOML  MCPFormat = "codex-toml"
 	MCPAgyJSON    MCPFormat = "agy-json"
+	MCPPiJSON     MCPFormat = "pi-json"
 )
 
 // UserHooksAdapter names the reader that understands a client's native
@@ -49,16 +50,22 @@ const (
 )
 
 const (
-	CapabilitySkills        Capability = "skills"
-	CapabilityProjectSkills Capability = "project-skills"
-	CapabilityGlobalSkills  Capability = "global-skills"
-	CapabilitySystemPrompts Capability = "system-prompts"
-	CapabilityCommands      Capability = "commands"
-	CapabilityHooks         Capability = "hooks"
-	CapabilityAgents        Capability = "agents"
-	CapabilityOutputStyles  Capability = "output-styles"
-	CapabilityMCP           Capability = "mcp"
-	CapabilityUserHooks     Capability = "user-hooks"
+	CapabilitySkills          Capability = "skills"
+	CapabilityProjectSkills   Capability = "project-skills"
+	CapabilityGlobalSkills    Capability = "global-skills"
+	CapabilitySystemPrompts   Capability = "system-prompts"
+	CapabilityCommands        Capability = "commands"
+	CapabilityProjectCommands Capability = "project-commands"
+	CapabilityGlobalCommands  Capability = "global-commands"
+	CapabilityHooks           Capability = "hooks"
+	CapabilityAgents          Capability = "agents"
+	CapabilityProjectAgents   Capability = "project-agents"
+	CapabilityGlobalAgents    Capability = "global-agents"
+	CapabilityOutputStyles    Capability = "output-styles"
+	CapabilityMCP             Capability = "mcp"
+	CapabilityProjectMCP      Capability = "project-mcp"
+	CapabilityGlobalMCP       Capability = "global-mcp"
+	CapabilityUserHooks       Capability = "user-hooks"
 )
 
 type Definition struct {
@@ -70,11 +77,15 @@ type Definition struct {
 	UserPromptMode      PromptMode
 	UserPromptEntry     string
 	ProjectCommandsDir  string
+	UserCommandsDir     string
 	ProjectHooksDir     string
+	ProjectAgentsDir    string
 	UserAgentsDir       string
 	UserOutputStylesDir string
 	ProjectMCPFile      string
 	ProjectMCPFormat    MCPFormat
+	UserMCPFile         string
+	UserMCPFormat       MCPFormat
 	UserHooksTarget     string
 	UserHooksAdapter    UserHooksAdapter
 }
@@ -87,17 +98,91 @@ type Registry struct {
 var clientIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 
 var builtins = []Definition{
-	{ID: Codex, ProjectSkillsDir: ".agents/skills", ProjectSkillsMode: SkillModeSymlink, UserSkillsDir: ".agents/skills", UserPromptDir: ".codex", UserPromptMode: PromptConcat, UserPromptEntry: "AGENTS.md", ProjectCommandsDir: ".codex/prompts", ProjectHooksDir: ".codex/hooks", UserAgentsDir: ".codex/agents", ProjectMCPFile: ".codex/config.toml", ProjectMCPFormat: MCPCodexTOML, UserHooksTarget: ".codex/hooks.json", UserHooksAdapter: UserHooksCodexJSON},
-	{ID: Claude, ProjectSkillsDir: ".claude/skills", ProjectSkillsMode: SkillModeSymlink, UserSkillsDir: ".claude/skills", UserPromptDir: ".claude", UserPromptMode: PromptTree, ProjectCommandsDir: ".claude/commands", ProjectHooksDir: ".claude/hooks", UserAgentsDir: ".claude/agents", UserOutputStylesDir: ".claude/output-styles", ProjectMCPFile: ".mcp.json", ProjectMCPFormat: MCPClaudeJSON, UserHooksTarget: ".claude/settings.json", UserHooksAdapter: UserHooksClaudeJSON},
+	{
+		ID:                 Codex,
+		ProjectSkillsDir:   ".agents/skills",
+		ProjectSkillsMode:  SkillModeSymlink,
+		UserSkillsDir:      ".agents/skills",
+		UserPromptDir:      ".codex",
+		UserPromptMode:     PromptConcat,
+		UserPromptEntry:    "AGENTS.md",
+		ProjectCommandsDir: ".codex/prompts",
+		UserCommandsDir:    ".codex/prompts",
+		ProjectHooksDir:    ".codex/hooks",
+		ProjectAgentsDir:   ".codex/agents",
+		UserAgentsDir:      ".codex/agents",
+		ProjectMCPFile:     ".codex/config.toml",
+		ProjectMCPFormat:   MCPCodexTOML,
+		UserMCPFile:        ".codex/config.toml",
+		UserMCPFormat:      MCPCodexTOML,
+		UserHooksTarget:    ".codex/hooks.json",
+		UserHooksAdapter:   UserHooksCodexJSON,
+	},
+	{
+		ID:                  Claude,
+		ProjectSkillsDir:    ".claude/skills",
+		ProjectSkillsMode:   SkillModeSymlink,
+		UserSkillsDir:       ".claude/skills",
+		UserPromptDir:       ".claude",
+		UserPromptMode:      PromptTree,
+		ProjectCommandsDir:  ".claude/commands",
+		UserCommandsDir:     ".claude/commands",
+		ProjectHooksDir:     ".claude/hooks",
+		ProjectAgentsDir:    ".claude/agents",
+		UserAgentsDir:       ".claude/agents",
+		UserOutputStylesDir: ".claude/output-styles",
+		ProjectMCPFile:      ".mcp.json",
+		ProjectMCPFormat:    MCPClaudeJSON,
+		UserMCPFile:         ".claude.json",
+		UserMCPFormat:       MCPClaudeJSON,
+		UserHooksTarget:     ".claude/settings.json",
+		UserHooksAdapter:    UserHooksClaudeJSON,
+	},
 	// Antigravity (agy) ignores project-scope symlinks that resolve outside the
 	// workspace root, so project Skills must be materialized as managed copies
-	// under its native .agents/skills directory; global Skills, agents, and
+	// under its native .agents/skills directory; global Skills, agents, MCP, and
 	// concat prompts live under ~/.gemini/config where symlinks work natively.
-	{ID: Agy, ProjectSkillsDir: ".agents/skills", ProjectSkillsMode: SkillModeCopy, UserSkillsDir: ".gemini/config/skills", UserPromptDir: ".gemini/config", UserPromptMode: PromptConcat, UserPromptEntry: "AGENTS.md", UserAgentsDir: ".gemini/config/agents", ProjectMCPFile: ".agents/mcp_config.json", ProjectMCPFormat: MCPAgyJSON, UserHooksTarget: ".gemini/config/plugins", UserHooksAdapter: UserHooksAgyPluginDir},
-	// Pi is built in only for user-global hooks; its Skill, prompt, and MCP
-	// adapters stay opt-in through registry.yaml so existing capability lists
-	// do not change.
-	{ID: Pi, UserHooksTarget: ".pi/agent/extensions", UserHooksAdapter: UserHooksPiExtension},
+	// ProjectAgentsDir is intentionally left empty: a live probe against agy 1.5.24
+	// confirmed .agents/agents/ loads in-workspace files but silently ignores
+	// symlinks resolving outside the workspace root.
+	{
+		ID:                Agy,
+		ProjectSkillsDir:  ".agents/skills",
+		ProjectSkillsMode: SkillModeCopy,
+		UserSkillsDir:     ".gemini/config/skills",
+		UserPromptDir:     ".gemini/config",
+		UserPromptMode:    PromptConcat,
+		UserPromptEntry:   "AGENTS.md",
+		UserAgentsDir:     ".gemini/config/agents",
+		ProjectMCPFile:    ".agents/mcp_config.json",
+		ProjectMCPFormat:  MCPAgyJSON,
+		UserMCPFile:       ".gemini/config/mcp_config.json",
+		UserMCPFormat:     MCPAgyJSON,
+		UserHooksTarget:   ".gemini/config/plugins",
+		UserHooksAdapter:  UserHooksAgyPluginDir,
+	},
+	// Pi uses its native .pi/ and ~/.pi/agent/ directories for independent
+	// per-client toggling (Pi deduplicates identical symlink targets across
+	// .pi/skills and .agents/skills by canonical realpath). Pi has no built-in
+	// sub-agents and uses .pi/extensions for TS/JS modules rather than legacy
+	// project hook scripts.
+	{
+		ID:                 Pi,
+		ProjectSkillsDir:   ".pi/skills",
+		ProjectSkillsMode:  SkillModeSymlink,
+		UserSkillsDir:      ".pi/agent/skills",
+		UserPromptDir:      ".pi/agent",
+		UserPromptMode:     PromptConcat,
+		UserPromptEntry:    "AGENTS.md",
+		ProjectCommandsDir: ".pi/prompts",
+		UserCommandsDir:    ".pi/agent/prompts",
+		ProjectMCPFile:     ".pi/mcp.json",
+		ProjectMCPFormat:   MCPPiJSON,
+		UserMCPFile:        ".pi/agent/mcp.json",
+		UserMCPFormat:      MCPPiJSON,
+		UserHooksTarget:    ".pi/agent/extensions",
+		UserHooksAdapter:   UserHooksPiExtension,
+	},
 }
 
 func NewRegistry(configured map[ID]Definition) (Registry, error) {
@@ -170,8 +255,14 @@ func mergeDefinition(base, override Definition) Definition {
 	if override.ProjectCommandsDir != "" {
 		base.ProjectCommandsDir = override.ProjectCommandsDir
 	}
+	if override.UserCommandsDir != "" {
+		base.UserCommandsDir = override.UserCommandsDir
+	}
 	if override.ProjectHooksDir != "" {
 		base.ProjectHooksDir = override.ProjectHooksDir
+	}
+	if override.ProjectAgentsDir != "" {
+		base.ProjectAgentsDir = override.ProjectAgentsDir
 	}
 	if override.UserAgentsDir != "" {
 		base.UserAgentsDir = override.UserAgentsDir
@@ -184,6 +275,12 @@ func mergeDefinition(base, override Definition) Definition {
 	}
 	if override.ProjectMCPFormat != "" {
 		base.ProjectMCPFormat = override.ProjectMCPFormat
+	}
+	if override.UserMCPFile != "" {
+		base.UserMCPFile = override.UserMCPFile
+	}
+	if override.UserMCPFormat != "" {
+		base.UserMCPFormat = override.UserMCPFormat
 	}
 	if override.UserHooksTarget != "" {
 		base.UserHooksTarget = override.UserHooksTarget
@@ -200,10 +297,13 @@ func normalizeDefinition(definition Definition) Definition {
 	definition.UserPromptDir = cleanRelativePath(definition.UserPromptDir)
 	definition.UserPromptEntry = cleanRelativePath(definition.UserPromptEntry)
 	definition.ProjectCommandsDir = cleanRelativePath(definition.ProjectCommandsDir)
+	definition.UserCommandsDir = cleanRelativePath(definition.UserCommandsDir)
 	definition.ProjectHooksDir = cleanRelativePath(definition.ProjectHooksDir)
+	definition.ProjectAgentsDir = cleanRelativePath(definition.ProjectAgentsDir)
 	definition.UserAgentsDir = cleanRelativePath(definition.UserAgentsDir)
 	definition.UserOutputStylesDir = cleanRelativePath(definition.UserOutputStylesDir)
 	definition.ProjectMCPFile = cleanRelativePath(definition.ProjectMCPFile)
+	definition.UserMCPFile = cleanRelativePath(definition.UserMCPFile)
 	definition.UserHooksTarget = cleanRelativePath(definition.UserHooksTarget)
 	if definition.ProjectSkillsDir != "" && definition.ProjectSkillsMode == "" {
 		definition.ProjectSkillsMode = SkillModeSymlink
@@ -273,15 +373,27 @@ func (d Definition) Supports(capability Capability) bool {
 	case CapabilitySystemPrompts:
 		return d.UserPromptDir != ""
 	case CapabilityCommands:
+		return d.ProjectCommandsDir != "" || d.UserCommandsDir != ""
+	case CapabilityProjectCommands:
 		return d.ProjectCommandsDir != ""
+	case CapabilityGlobalCommands:
+		return d.UserCommandsDir != ""
 	case CapabilityHooks:
 		return d.ProjectHooksDir != ""
 	case CapabilityAgents:
+		return d.ProjectAgentsDir != "" || d.UserAgentsDir != ""
+	case CapabilityProjectAgents:
+		return d.ProjectAgentsDir != ""
+	case CapabilityGlobalAgents:
 		return d.UserAgentsDir != ""
 	case CapabilityOutputStyles:
 		return d.UserOutputStylesDir != ""
 	case CapabilityMCP:
+		return (d.ProjectMCPFile != "" && d.ProjectMCPFormat != "") || (d.UserMCPFile != "" && d.UserMCPFormat != "")
+	case CapabilityProjectMCP:
 		return d.ProjectMCPFile != "" && d.ProjectMCPFormat != ""
+	case CapabilityGlobalMCP:
+		return d.UserMCPFile != "" && d.UserMCPFormat != ""
 	case CapabilityUserHooks:
 		return d.UserHooksTarget != "" && d.UserHooksAdapter != ""
 	default:
@@ -367,9 +479,20 @@ func (r Registry) ProjectCommandsTargetDir(projectRoot string, id ID) (string, e
 		return "", fmt.Errorf("unknown client %q", id)
 	}
 	if definition.ProjectCommandsDir == "" {
-		return "", fmt.Errorf("client %s does not support commands", id)
+		return "", fmt.Errorf("client %s does not support project commands", id)
 	}
 	return filepath.Join(projectRoot, filepath.FromSlash(definition.ProjectCommandsDir)), nil
+}
+
+func (r Registry) UserCommandsTargetDir(userHome string, id ID) (string, error) {
+	definition, ok := r.byID[id]
+	if !ok {
+		return "", fmt.Errorf("unknown client %q", id)
+	}
+	if definition.UserCommandsDir == "" {
+		return "", fmt.Errorf("client %s does not support global commands", id)
+	}
+	return filepath.Join(userHome, filepath.FromSlash(definition.UserCommandsDir)), nil
 }
 
 func (r Registry) ProjectHooksTargetDir(projectRoot string, id ID) (string, error) {
@@ -383,13 +506,24 @@ func (r Registry) ProjectHooksTargetDir(projectRoot string, id ID) (string, erro
 	return filepath.Join(projectRoot, filepath.FromSlash(definition.ProjectHooksDir)), nil
 }
 
+func (r Registry) ProjectAgentsTargetDir(projectRoot string, id ID) (string, error) {
+	definition, ok := r.byID[id]
+	if !ok {
+		return "", fmt.Errorf("unknown client %q", id)
+	}
+	if definition.ProjectAgentsDir == "" {
+		return "", fmt.Errorf("client %s does not support project agents", id)
+	}
+	return filepath.Join(projectRoot, filepath.FromSlash(definition.ProjectAgentsDir)), nil
+}
+
 func (r Registry) UserAgentsTargetDir(userHome string, id ID) (string, error) {
 	definition, ok := r.byID[id]
 	if !ok {
 		return "", fmt.Errorf("unknown client %q", id)
 	}
 	if definition.UserAgentsDir == "" {
-		return "", fmt.Errorf("client %s does not support agents", id)
+		return "", fmt.Errorf("client %s does not support global agents", id)
 	}
 	return filepath.Join(userHome, filepath.FromSlash(definition.UserAgentsDir)), nil
 }
@@ -411,9 +545,20 @@ func (r Registry) MCPProjectFile(projectRoot string, id ID) (string, MCPFormat, 
 		return "", "", fmt.Errorf("unknown client %q", id)
 	}
 	if definition.ProjectMCPFile == "" || definition.ProjectMCPFormat == "" {
-		return "", "", fmt.Errorf("client %s does not support MCP", id)
+		return "", "", fmt.Errorf("client %s does not support project MCP", id)
 	}
 	return filepath.Join(projectRoot, filepath.FromSlash(definition.ProjectMCPFile)), definition.ProjectMCPFormat, nil
+}
+
+func (r Registry) MCPUserFile(userHome string, id ID) (string, MCPFormat, error) {
+	definition, ok := r.byID[id]
+	if !ok {
+		return "", "", fmt.Errorf("unknown client %q", id)
+	}
+	if definition.UserMCPFile == "" || definition.UserMCPFormat == "" {
+		return "", "", fmt.Errorf("client %s does not support global MCP", id)
+	}
+	return filepath.Join(userHome, filepath.FromSlash(definition.UserMCPFile)), definition.UserMCPFormat, nil
 }
 
 // UserHooks returns the absolute root of a client's native user-global hook
@@ -476,8 +621,14 @@ func validateDefinition(definition Definition) error {
 	if err := validateRelativePath(definition.ProjectCommandsDir, false); err != nil {
 		return fmt.Errorf("client %s projectCommandsDir must stay inside the project: %q", definition.ID, definition.ProjectCommandsDir)
 	}
+	if err := validateRelativePath(definition.UserCommandsDir, false); err != nil {
+		return fmt.Errorf("client %s userCommandsDir must stay inside the user home: %q", definition.ID, definition.UserCommandsDir)
+	}
 	if err := validateRelativePath(definition.ProjectHooksDir, false); err != nil {
 		return fmt.Errorf("client %s projectHooksDir must stay inside the project: %q", definition.ID, definition.ProjectHooksDir)
+	}
+	if err := validateRelativePath(definition.ProjectAgentsDir, false); err != nil {
+		return fmt.Errorf("client %s projectAgentsDir must stay inside the project: %q", definition.ID, definition.ProjectAgentsDir)
 	}
 	if err := validateRelativePath(definition.UserAgentsDir, false); err != nil {
 		return fmt.Errorf("client %s userAgentsDir must stay inside the user home: %q", definition.ID, definition.UserAgentsDir)
@@ -485,7 +636,18 @@ func validateDefinition(definition Definition) error {
 	if err := validateRelativePath(definition.UserOutputStylesDir, false); err != nil {
 		return fmt.Errorf("client %s userOutputStylesDir must stay inside the user home: %q", definition.ID, definition.UserOutputStylesDir)
 	}
-	if definition.ProjectSkillsDir == "" && definition.UserSkillsDir == "" && definition.UserPromptDir == "" && definition.ProjectCommandsDir == "" && definition.ProjectHooksDir == "" && definition.UserAgentsDir == "" && definition.UserOutputStylesDir == "" && definition.ProjectMCPFile == "" && definition.UserHooksTarget == "" {
+	if definition.ProjectSkillsDir == "" &&
+		definition.UserSkillsDir == "" &&
+		definition.UserPromptDir == "" &&
+		definition.ProjectCommandsDir == "" &&
+		definition.UserCommandsDir == "" &&
+		definition.ProjectHooksDir == "" &&
+		definition.ProjectAgentsDir == "" &&
+		definition.UserAgentsDir == "" &&
+		definition.UserOutputStylesDir == "" &&
+		definition.ProjectMCPFile == "" &&
+		definition.UserMCPFile == "" &&
+		definition.UserHooksTarget == "" {
 		return fmt.Errorf("client %s must declare at least one resource adapter", definition.ID)
 	}
 	if definition.ProjectMCPFile != "" {
@@ -500,9 +662,25 @@ func validateDefinition(definition Definition) error {
 		return fmt.Errorf("client %s projectMCPFile is required when projectMCPFormat is set", definition.ID)
 	}
 	switch definition.ProjectMCPFormat {
-	case "", MCPClaudeJSON, MCPCodexTOML, MCPAgyJSON:
+	case "", MCPClaudeJSON, MCPCodexTOML, MCPAgyJSON, MCPPiJSON:
 	default:
 		return fmt.Errorf("client %s has unknown projectMCPFormat %q", definition.ID, definition.ProjectMCPFormat)
+	}
+	if definition.UserMCPFile != "" {
+		if err := validateRelativePath(definition.UserMCPFile, false); err != nil {
+			return fmt.Errorf("client %s userMCPFile must stay inside the user home: %q", definition.ID, definition.UserMCPFile)
+		}
+		if definition.UserMCPFormat == "" {
+			return fmt.Errorf("client %s userMCPFormat is required when userMCPFile is set", definition.ID)
+		}
+	}
+	if definition.UserMCPFile == "" && definition.UserMCPFormat != "" {
+		return fmt.Errorf("client %s userMCPFile is required when userMCPFormat is set", definition.ID)
+	}
+	switch definition.UserMCPFormat {
+	case "", MCPClaudeJSON, MCPCodexTOML, MCPAgyJSON, MCPPiJSON:
+	default:
+		return fmt.Errorf("client %s has unknown userMCPFormat %q", definition.ID, definition.UserMCPFormat)
 	}
 	if definition.UserHooksTarget != "" {
 		if err := validateRelativePath(definition.UserHooksTarget, false); err != nil {

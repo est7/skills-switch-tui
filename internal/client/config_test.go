@@ -114,3 +114,52 @@ clients:
 		t.Fatalf("LoadRegistry() error = %v, want unknown adapter rejection", err)
 	}
 }
+
+func TestLoadRegistryParsesScopeSymmetryAndUserMCPFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.yaml")
+	contents := `version: 1
+clients:
+  custom:
+    userCommandsDir: .custom/prompts
+    projectAgentsDir: .custom/agents
+    userMCPFile: .custom/mcp.json
+    userMCPFormat: pi-json
+`
+	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := LoadRegistry(path)
+	if err != nil {
+		t.Fatalf("LoadRegistry(): %v", err)
+	}
+	if got, err := registry.UserCommandsTargetDir("/tmp/home", "custom"); err != nil || got != filepath.Join("/tmp/home", ".custom", "prompts") {
+		t.Fatalf("custom UserCommandsTargetDir = %q, %v", got, err)
+	}
+	if got, err := registry.ProjectAgentsTargetDir("/tmp/project", "custom"); err != nil || got != filepath.Join("/tmp/project", ".custom", "agents") {
+		t.Fatalf("custom ProjectAgentsTargetDir = %q, %v", got, err)
+	}
+	if got, format, err := registry.MCPUserFile("/tmp/home", "custom"); err != nil || got != filepath.Join("/tmp/home", ".custom", "mcp.json") || format != MCPPiJSON {
+		t.Fatalf("custom MCPUserFile = %q %q, %v", got, format, err)
+	}
+
+	// Legacy registry.yaml without the new fields still loads and inherits built-in defaults.
+	legacy := `version: 1
+clients:
+  claude-code-fiction-ai:
+    userPromptDir: .cache/skills-switch/system-prompts/claude-code-fiction-ai
+    userPromptMode: tree
+`
+	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	registry, err = LoadRegistry(path)
+	if err != nil {
+		t.Fatalf("LoadRegistry(legacy): %v", err)
+	}
+	if got, format, err := registry.MCPUserFile("/tmp/home", Claude); err != nil || got != filepath.Join("/tmp/home", ".claude.json") || format != MCPClaudeJSON {
+		t.Fatalf("legacy Claude MCPUserFile = %q %q, %v", got, format, err)
+	}
+	if got, err := registry.UserCommandsTargetDir("/tmp/home", Pi); err != nil || got != filepath.Join("/tmp/home", ".pi", "agent", "prompts") {
+		t.Fatalf("legacy Pi UserCommandsTargetDir = %q, %v", got, err)
+	}
+}

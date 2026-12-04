@@ -2,7 +2,9 @@ package filelock
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -108,5 +110,197 @@ func TestWithExclusivePropagatesOperationErrorAndReleasesLock(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("lock was not released after a failed operation")
+	}
+}
+
+func TestWithExclusiveSetEmptyAndInvalidTargets(t *testing.T) {
+	ran := false
+	if err := WithExclusiveSet(nil, func() error {
+		ran = true
+		return nil
+	}); err != nil {
+		t.Fatalf("WithExclusiveSet(nil): %v", err)
+	}
+	if !ran {
+		t.Fatal("WithExclusiveSet(nil) did not run operation")
+	}
+
+	if err := WithExclusiveSet([]string{""}, func() error { return nil }); err == nil {
+		t.Fatal("WithExclusiveSet accepted an empty target path")
+	}
+}
+
+func TestWithExclusiveSetDeduplicatesAndCanonicalizesSymlinkAliases(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realFile := filepath.Join(realDir, "config.json")
+	if err := os.WriteFile(realFile, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkFile := filepath.Join(root, "link.json")
+	if err := os.Symlink(realFile, linkFile); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(root, "dirlink")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	nonexistentViaReal := filepath.Join(realDir, "future", "mcp.json")
+	nonexistentViaLink := filepath.Join(linkDir, "future", "mcp.json")
+
+	// Passing duplicate aliases of both existing and not-yet-created paths in one
+	// call must deduplicate to the canonical paths instead of self-deadlocking.
+	holderIn := make(chan struct{})
+	holderRelease := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- WithExclusiveSet([]string{
+			realFile,
+			linkFile,
+			filepath.Join(linkDir, "config.json"),
+			nonexistentViaReal,
+			nonexistentViaLink,
+		}, func() error {
+			close(holderIn)
+			<-holderRelease
+			return nil
+		})
+	}()
+	select {
+	case <-holderIn:
+	case err := <-holderDone:
+		t.Fatalf("WithExclusiveSet failed before entering critical section: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("WithExclusiveSet self-deadlocked on symlink aliases")
+	}
+
+	// A concurrent caller locking through the symlink alias must block until released.
+	waiterIn := make(chan struct{})
+	waiterDone := make(chan error, 1)
+	go func() {
+		waiterDone <- WithExclusive(linkFile, func() error {
+			close(waiterIn)
+			return nil
+		})
+	}()
+	select {
+	case <-waiterIn:
+		t.Fatal("WithExclusive via symlink alias did not contend with canonical WithExclusiveSet")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(holderRelease)
+	for _, done := range []chan error{holderDone, waiterDone} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("lock call failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("lock call did not finish after release")
+		}
+	}
+}
+
+func TestWithExclusiveSetDanglingSymlinkSharesLockWithDestination(t *testing.T) {
+	root := t.TempDir()
+	destination := filepath.Join(root, "dotfiles", "claude.json")
+	danglingLink := filepath.Join(root, ".claude.json")
+	if err := os.Symlink(destination, danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	holderIn := make(chan struct{})
+	holderRelease := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- WithExclusiveSet([]string{danglingLink, destination}, func() error {
+			close(holderIn)
+			<-holderRelease
+			return nil
+		})
+	}()
+	select {
+	case <-holderIn:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WithExclusiveSet self-deadlocked on dangling symlink + destination")
+	}
+
+	waiterIn := make(chan struct{})
+	waiterDone := make(chan error, 1)
+	go func() {
+		waiterDone <- WithExclusive(destination, func() error {
+			close(waiterIn)
+			return nil
+		})
+	}()
+	select {
+	case <-waiterIn:
+		t.Fatal("destination lock did not contend with dangling symlink lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(holderRelease)
+	for _, done := range []chan error{holderDone, waiterDone} {
+		if err := <-done; err != nil {
+			t.Fatalf("lock failed: %v", err)
+		}
+	}
+}
+
+func TestWithExclusiveSetOrdersLocksToPreventDeadlock(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "a.json")
+	second := filepath.Join(dir, "b.json")
+	third := filepath.Join(dir, "c.json")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	run := func(order []string) {
+		defer wg.Done()
+		for range 25 {
+			if err := WithExclusiveSet(order, func() error {
+				time.Sleep(time.Millisecond)
+				return nil
+			}); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}
+	wg.Add(2)
+	go run([]string{first, second, third})
+	go run([]string{third, second, first})
+
+	finished := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("concurrent WithExclusiveSet calls deadlocked")
+	}
+	close(errs)
+	for err := range errs {
+		t.Fatalf("WithExclusiveSet error: %v", err)
+	}
+}
+
+func TestWithExclusiveSetReleasesAllLocksOnOperationError(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.json")
+	b := filepath.Join(dir, "b.json")
+	sentinel := errors.New("boom")
+
+	if err := WithExclusiveSet([]string{b, a}, func() error { return sentinel }); !errors.Is(err, sentinel) {
+		t.Fatalf("WithExclusiveSet error = %v, want %v", err, sentinel)
+	}
+	if err := WithExclusiveSet([]string{a, b}, func() error { return nil }); err != nil {
+		t.Fatalf("relock after failure: %v", err)
 	}
 }

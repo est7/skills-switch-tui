@@ -23,6 +23,8 @@ func projectDefinition(format client.MCPFormat, server Server) (map[string]any, 
 		return codexDefinition(server)
 	case client.MCPAgyJSON:
 		return agyDefinition(server), nil
+	case client.MCPPiJSON:
+		return piDefinition(server), nil
 	default:
 		return nil, fmt.Errorf("unsupported MCP format %q", format)
 	}
@@ -31,6 +33,19 @@ func projectDefinition(format client.MCPFormat, server Server) (map[string]any, 
 func agyDefinition(server Server) map[string]any {
 	if server.Transport == TransportHTTP {
 		result := map[string]any{"serverUrl": server.URL}
+		putStringMap(result, "headers", server.Headers)
+		return result
+	}
+	result := map[string]any{"command": server.Command}
+	putStrings(result, "args", server.Args)
+	putStringMap(result, "env", server.Env)
+	putString(result, "cwd", server.CWD)
+	return result
+}
+
+func piDefinition(server Server) map[string]any {
+	if server.Transport == TransportHTTP {
+		result := map[string]any{"url": server.URL}
 		putStringMap(result, "headers", server.Headers)
 		return result
 	}

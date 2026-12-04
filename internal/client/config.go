@@ -22,11 +22,15 @@ type registryClientFile struct {
 	UserPromptMode      PromptMode       `yaml:"userPromptMode,omitempty"`
 	UserPromptEntry     string           `yaml:"userPromptEntry,omitempty"`
 	ProjectCommandsDir  string           `yaml:"projectCommandsDir,omitempty"`
+	UserCommandsDir     string           `yaml:"userCommandsDir,omitempty"`
 	ProjectHooksDir     string           `yaml:"projectHooksDir,omitempty"`
+	ProjectAgentsDir    string           `yaml:"projectAgentsDir,omitempty"`
 	UserAgentsDir       string           `yaml:"userAgentsDir,omitempty"`
 	UserOutputStylesDir string           `yaml:"userOutputStylesDir,omitempty"`
 	ProjectMCPFile      string           `yaml:"projectMCPFile,omitempty"`
 	ProjectMCPFormat    MCPFormat        `yaml:"projectMCPFormat,omitempty"`
+	UserMCPFile         string           `yaml:"userMCPFile,omitempty"`
+	UserMCPFormat       MCPFormat        `yaml:"userMCPFormat,omitempty"`
 	UserHooksTarget     string           `yaml:"userHooksTarget,omitempty"`
 	UserHooksAdapter    UserHooksAdapter `yaml:"userHooksAdapter,omitempty"`
 }
@@ -68,11 +72,15 @@ func LoadRegistry(path string) (Registry, error) {
 			UserPromptMode:      entry.UserPromptMode,
 			UserPromptEntry:     entry.UserPromptEntry,
 			ProjectCommandsDir:  entry.ProjectCommandsDir,
+			UserCommandsDir:     entry.UserCommandsDir,
 			ProjectHooksDir:     entry.ProjectHooksDir,
+			ProjectAgentsDir:    entry.ProjectAgentsDir,
 			UserAgentsDir:       entry.UserAgentsDir,
 			UserOutputStylesDir: entry.UserOutputStylesDir,
 			ProjectMCPFile:      entry.ProjectMCPFile,
 			ProjectMCPFormat:    entry.ProjectMCPFormat,
+			UserMCPFile:         entry.UserMCPFile,
+			UserMCPFormat:       entry.UserMCPFormat,
 			UserHooksTarget:     entry.UserHooksTarget,
 			UserHooksAdapter:    entry.UserHooksAdapter,
 		}
