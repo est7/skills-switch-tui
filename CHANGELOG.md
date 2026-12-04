@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.22.0] - 2026-12-04
+
+### Features
+
+- **mcp:** Add user-global MCP scope and surgical JSONC/TOML config splicers that preserve comments and sibling entries
+- **client:** Add scope symmetry (`project` and `global`) for commands and agents, and extend the built-in `pi` adapter with skills, prompts, commands, and `pi-json` MCP support
+- **plugin:** Add composite plugin manifests and a cross-resource two-phase transaction engine (`plugin list|show|validate|enable|disable`) with sorted exclusive locking and rollback
+- **cli,tui:** Add `plugin` subcommands, `--scope` support on `mcp`/`commands`/`agents`, `doctor` diagnostics for plugins, MCP, and symlinks, and a Plugins tab with scope toggles in the TUI
+
+### Bug Fixes
+
+- **tx,mcp,projection:** Enforce project-root confinement (`os.Root`), canonicalize symlink and case-insensitive paths, and preflight cross-step and aliased writable-plan slots across projections, MCP, and hooks
+- **atomicfile,linktransaction:** Pin rollback parent handles, support Windows directory symlinks, preserve symlink traversal order, and surface cleanup and metadata errors cleanly
+- **projection:** Isolate the Unix-only `syscall.Mkfifo` copy test behind `!windows` so Windows `go vet` succeeds
+
+### Documentation
+
+- **docs:** Sync `CLAUDE.md`, `README.md`, the operator skill, and generated `docs/cli/` reference for `plugin`, global MCP, scope symmetry, and `pi`
+- **skills:** Add the `.agents/skills/verify-plugin-tx` TLA+ formal verification skill for composite plugin transactions and sorted locking
+
 ## [v0.21.0] - 2026-12-02
 
 ### Features
