@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -792,5 +793,105 @@ func TestRemoveDirectoriesStrict(t *testing.T) {
 
 	if err := RemoveDirectoriesStrict([]string{childDir}); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("RemoveDirectoriesStrict(0555 parent) = %v, want permission error", err)
+	}
+}
+
+func TestResolveTraceRecordsTraversedDirsAcrossDotDotR10B2(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+	root, err := EvalPath(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalPath(TempDir): %v", err)
+	}
+
+	projDir := filepath.Join(root, "proj")
+	skillSlot := filepath.Join(projDir, ".claude", "skills", "copy-skill")
+	outsideDir := filepath.Join(root, "outside")
+	for _, dir := range []string{skillSlot, outsideDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	outsideCustomMCP := filepath.Join(outsideDir, "custom-mcp.json")
+	if err := os.WriteFile(outsideCustomMCP, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// customCfg -> <skillSlot>/../../../../outside/custom-mcp.json where <skillSlot>
+	// is an ordinary non-symlink directory popped by "..".
+	// Build with strings.Join so filepath.Join does not pre-clean "..".
+	customCfg := filepath.Join(projDir, "custom-cfg.json")
+	sep := string(filepath.Separator)
+	relTarget := strings.Join([]string{".claude", "skills", "copy-skill", "..", "..", "..", "..", "outside", "custom-mcp.json"}, sep)
+	if err := os.Symlink(relTarget, customCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	trace, err := ResolveTrace(customCfg)
+	if err != nil {
+		t.Fatalf("ResolveTrace(customCfg): %v", err)
+	}
+	if trace.Resolved != outsideCustomMCP {
+		t.Fatalf("ResolveTrace(customCfg).Resolved = %q, want %q", trace.Resolved, outsideCustomMCP)
+	}
+	if !reflect.DeepEqual(trace.Hops, []string{customCfg}) {
+		t.Fatalf("ResolveTrace(customCfg).Hops = %v, want [%q]", trace.Hops, customCfg)
+	}
+	for _, wantDir := range []string{
+		projDir,
+		filepath.Join(projDir, ".claude"),
+		filepath.Join(projDir, ".claude", "skills"),
+		skillSlot,
+		outsideDir,
+	} {
+		if !slices.Contains(trace.TraversedDirs, wantDir) {
+			t.Fatalf("ResolveTrace(customCfg).TraversedDirs = %v, missing %q", trace.TraversedDirs, wantDir)
+		}
+	}
+	if slices.Contains(trace.TraversedDirs, outsideCustomMCP) {
+		t.Fatalf("ResolveTrace(customCfg).TraversedDirs = %v, must not contain regular file %q", trace.TraversedDirs, outsideCustomMCP)
+	}
+
+	// Re-entering a popped directory preserves first-seen order and deduplicates.
+	reenterCfg := filepath.Join(projDir, "reenter.json")
+	reenterTarget := strings.Join([]string{".claude", "skills", "copy-skill", "..", "copy-skill", "..", "..", "..", "..", "outside", "custom-mcp.json"}, sep)
+	if err := os.Symlink(reenterTarget, reenterCfg); err != nil {
+		t.Fatal(err)
+	}
+	reenterTrace, err := ResolveTrace(reenterCfg)
+	if err != nil {
+		t.Fatalf("ResolveTrace(reenterCfg): %v", err)
+	}
+	count := 0
+	for _, d := range reenterTrace.TraversedDirs {
+		if d == skillSlot {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("ResolveTrace(reenterCfg).TraversedDirs has %d occurrences of %q, want 1: %v", count, skillSlot, reenterTrace.TraversedDirs)
+	}
+	if idxSlot, idxOutside := slices.Index(reenterTrace.TraversedDirs, skillSlot), slices.Index(reenterTrace.TraversedDirs, outsideDir); idxSlot < 0 || idxOutside < 0 || idxSlot >= idxOutside {
+		t.Fatalf("ResolveTrace(reenterCfg).TraversedDirs order unexpected: %v", reenterTrace.TraversedDirs)
+	}
+
+	// Non-existent final target still records traversed non-symlink directories.
+	missingTarget := filepath.Join(outsideDir, "missing.json")
+	missingCfg := filepath.Join(projDir, "missing-cfg.json")
+	missingRelTarget := strings.Join([]string{".claude", "skills", "copy-skill", "..", "..", "..", "..", "outside", "missing.json"}, sep)
+	if err := os.Symlink(missingRelTarget, missingCfg); err != nil {
+		t.Fatal(err)
+	}
+	missingTrace, err := ResolveTrace(missingCfg)
+	if err != nil {
+		t.Fatalf("ResolveTrace(missingCfg): %v", err)
+	}
+	if missingTrace.Resolved != missingTarget {
+		t.Fatalf("ResolveTrace(missingCfg).Resolved = %q, want %q", missingTrace.Resolved, missingTarget)
+	}
+	if !slices.Contains(missingTrace.TraversedDirs, skillSlot) {
+		t.Fatalf("ResolveTrace(missingCfg).TraversedDirs = %v, missing %q", missingTrace.TraversedDirs, skillSlot)
 	}
 }

@@ -6,11 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	burnttoml "github.com/BurntSushi/toml"
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/client"
 )
 
@@ -2928,6 +2930,165 @@ func TestMCPRollbackSurfacesDirectoryRemovalErrorR9S5(t *testing.T) {
 		err := manager.Apply([]Operation{{Server: "srv", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}})
 		if !errors.Is(err, writeSentinel) || !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("Apply() error = %v, want both writeSentinel and permission error", err)
+		}
+	})
+}
+
+// R10-B1: ReadOnlyTargetPaths must expose deduplicated requestedPaths and
+// resolvedPath of non-targeted, unmodified sentinel plans (such as the
+// opposite-scope global config checked during ScopeProject enable) without
+// changing TargetPaths.
+func TestReadOnlyTargetPathsExposesOppositeScopeSentinelR10B1(t *testing.T) {
+	var nilPrepared *PreparedApply
+	if got := nilPrepared.ReadOnlyTargetPaths(); got != nil {
+		t.Fatalf("(*PreparedApply)(nil).ReadOnlyTargetPaths() = %v, want nil", got)
+	}
+
+	t.Run("enabling ScopeProject exposes global sentinel path", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		})
+
+		prepared, err := manager.Prepare([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeProject,
+			Enabled: true,
+		}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeProject enable): %v", err)
+		}
+
+		projectPath, _, err := manager.TargetFile(client.Claude, ScopeProject)
+		if err != nil {
+			t.Fatalf("TargetFile(project): %v", err)
+		}
+		wantProjectResolved, err := atomicfile.Resolve(projectPath)
+		if err != nil {
+			t.Fatalf("Resolve(project): %v", err)
+		}
+		globalPath, _, err := manager.TargetFile(client.Claude, ScopeGlobal)
+		if err != nil {
+			t.Fatalf("TargetFile(global): %v", err)
+		}
+		wantGlobalResolved, err := atomicfile.Resolve(globalPath)
+		if err != nil {
+			t.Fatalf("Resolve(global): %v", err)
+		}
+
+		if got := prepared.TargetPaths(); len(got) != 1 || got[0] != wantProjectResolved {
+			t.Fatalf("TargetPaths() = %v, want [%q]", got, wantProjectResolved)
+		}
+		gotReadOnly := prepared.ReadOnlyTargetPaths()
+		if !slices.Contains(gotReadOnly, globalPath) || !slices.Contains(gotReadOnly, wantGlobalResolved) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, want global paths %q and %q", gotReadOnly, globalPath, wantGlobalResolved)
+		}
+	})
+
+	t.Run("symlinked opposite-scope global config exposes both requested and resolved paths", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require privileges on Windows")
+		}
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		outside := filepath.Join(root, "outside")
+		for _, dir := range []string{project, home, outside} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		outsideClaude := filepath.Join(outside, "claude.json")
+		writeTestFile(t, outsideClaude, "{}\n")
+		globalClaude := filepath.Join(home, ".claude.json")
+		if err := os.Symlink(outsideClaude, globalClaude); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		})
+		prepared, err := manager.Prepare([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeProject,
+			Enabled: true,
+		}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeProject enable with symlinked global): %v", err)
+		}
+
+		projectPath, _, err := manager.TargetFile(client.Claude, ScopeProject)
+		if err != nil {
+			t.Fatalf("TargetFile(project): %v", err)
+		}
+		wantProjectResolved, err := atomicfile.Resolve(projectPath)
+		if err != nil {
+			t.Fatalf("Resolve(project): %v", err)
+		}
+		wantResolvedOutside, err := atomicfile.Resolve(outsideClaude)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := prepared.TargetPaths(); len(got) != 1 || got[0] != wantProjectResolved {
+			t.Fatalf("TargetPaths() = %v, want [%q]", got, wantProjectResolved)
+		}
+		gotReadOnly := prepared.ReadOnlyTargetPaths()
+		if len(gotReadOnly) != 2 || !slices.Contains(gotReadOnly, globalClaude) || !slices.Contains(gotReadOnly, wantResolvedOutside) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, want [%q %q]", gotReadOnly, globalClaude, wantResolvedOutside)
+		}
+		if slices.Contains(gotReadOnly, wantProjectResolved) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, must not overlap TargetPaths() %q", gotReadOnly, wantProjectResolved)
+		}
+	})
+
+	t.Run("disabling ScopeProject and auto-promoting ScopeGlobal leave ReadOnlyTargetPaths empty", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		})
+
+		disableProj, err := manager.Prepare([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeProject,
+			Enabled: false,
+		}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeProject disable): %v", err)
+		}
+		if got := disableProj.ReadOnlyTargetPaths(); len(got) != 0 {
+			t.Fatalf("disable ScopeProject ReadOnlyTargetPaths() = %v, want empty", got)
+		}
+
+		// Enable in project first so ScopeGlobal enable auto-promotes (modifies project plan).
+		if err := manager.Apply([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeProject,
+			Enabled: true,
+		}}); err != nil {
+			t.Fatalf("Apply(ScopeProject enable): %v", err)
+		}
+		promoteGlobal, err := manager.Prepare([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeGlobal,
+			Enabled: true,
+		}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeGlobal auto-promotion): %v", err)
+		}
+		if got := promoteGlobal.TargetPaths(); len(got) != 2 {
+			t.Fatalf("auto-promotion TargetPaths() = %v, want 2 paths", got)
+		}
+		if got := promoteGlobal.ReadOnlyTargetPaths(); len(got) != 0 {
+			t.Fatalf("auto-promotion ReadOnlyTargetPaths() = %v, want empty", got)
 		}
 	})
 }

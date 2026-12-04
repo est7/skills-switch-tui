@@ -20,8 +20,11 @@ import (
 // input path or resolved final symlink target) or existing non-regular file is
 // an error.
 func Resolve(path string) (string, error) {
-	resolved, _, err := ResolveChain(path)
-	return resolved, err
+	trace, err := ResolveTrace(path)
+	if err != nil {
+		return "", err
+	}
+	return trace.Resolved, nil
 }
 
 // Read returns path's bytes, whether it exists, and its permission bits. A

@@ -11,11 +11,20 @@ import (
 const maxSymlinkHops = 64
 
 type resolvedPath struct {
-	real        string
-	canonical   string
-	hops        []string
-	existed     bool
-	trailingSep bool
+	real          string
+	canonical     string
+	hops          []string
+	traversedDirs []string
+	existed       bool
+	trailingSep   bool
+}
+
+// ChainTrace describes the resolved regular-file path together with every
+// deduplicated symlink hop and intermediate directory traversed along the chain.
+type ChainTrace struct {
+	Resolved      string
+	Hops          []string
+	TraversedDirs []string
 }
 
 // EvalPath resolves symlinks in both parent directories and the final path
@@ -46,27 +55,53 @@ func EvalChain(path string) (resolved string, hops []string, err error) {
 // the chain. Like Resolve, ResolveChain rejects trailing path separators and
 // existing non-regular files.
 func ResolveChain(path string) (resolved string, hops []string, err error) {
-	r, err := resolvePath(path)
+	trace, err := ResolveTrace(path)
 	if err != nil {
 		return "", nil, err
 	}
+	return trace.Resolved, trace.Hops, nil
+}
+
+// ResolveTrace follows symlinks in both parent directories and the final path
+// component to the regular file a write must replace, returning the final
+// resolved path together with every deduplicated symlink hop and intermediate
+// directory pushed onto the resolved prefix along the chain (including ordinary
+// directories popped by ".."). Like Resolve, ResolveTrace rejects trailing path
+// separators and existing non-regular files.
+func ResolveTrace(path string) (ChainTrace, error) {
+	r, err := resolvePath(path)
+	if err != nil {
+		return ChainTrace{}, err
+	}
 	if r.trailingSep {
-		return "", nil, fmt.Errorf("config path is not a regular file: %s", r.real)
+		return ChainTrace{}, fmt.Errorf("config path is not a regular file: %s", r.real)
 	}
 	if !r.existed {
-		return r.real, r.hops, nil
+		return ChainTrace{
+			Resolved:      r.real,
+			Hops:          r.hops,
+			TraversedDirs: r.traversedDirs,
+		}, nil
 	}
 	info, err := os.Lstat(r.real)
 	if errors.Is(err, os.ErrNotExist) {
-		return r.real, r.hops, nil
+		return ChainTrace{
+			Resolved:      r.real,
+			Hops:          r.hops,
+			TraversedDirs: r.traversedDirs,
+		}, nil
 	}
 	if err != nil {
-		return "", nil, err
+		return ChainTrace{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return "", nil, fmt.Errorf("config path is not a regular file: %s", r.real)
+		return ChainTrace{}, fmt.Errorf("config path is not a regular file: %s", r.real)
 	}
-	return r.real, r.hops, nil
+	return ChainTrace{
+		Resolved:      r.real,
+		Hops:          r.hops,
+		TraversedDirs: r.traversedDirs,
+	}, nil
 }
 
 // CanonicalPath resolves path to a stable canonical identity suitable for
@@ -102,6 +137,8 @@ func resolvePath(path string) (resolvedPath, error) {
 	var tail []string
 	var hops []string
 	hopSeen := make(map[string]bool)
+	var traversedDirs []string
+	dirSeen := make(map[string]bool)
 	hopCount := 0
 	seen := make(map[string]bool)
 
@@ -187,8 +224,13 @@ func resolvePath(path string) (resolvedPath, error) {
 			continue
 		}
 
-		if !info.IsDir() && i+1 < len(parts) {
-			return resolvedPath{}, fmt.Errorf("%s exists and is not a directory", nextDest)
+		if !info.IsDir() {
+			if i+1 < len(parts) {
+				return resolvedPath{}, fmt.Errorf("%s exists and is not a directory", nextDest)
+			}
+		} else if !dirSeen[nextDest] {
+			dirSeen[nextDest] = true
+			traversedDirs = append(traversedDirs, nextDest)
 		}
 		dest = nextDest
 		i++
@@ -199,11 +241,12 @@ func resolvePath(path string) (resolvedPath, error) {
 		if errors.Is(err, os.ErrNotExist) && len(dest) == volLen {
 			realFull := joinForwardTail(dest, tail)
 			return resolvedPath{
-				real:        realFull,
-				canonical:   foldMissingRoot(realFull),
-				hops:        hops,
-				existed:     false,
-				trailingSep: trailingSep,
+				real:          realFull,
+				canonical:     foldMissingRoot(realFull),
+				hops:          hops,
+				traversedDirs: traversedDirs,
+				existed:       false,
+				trailingSep:   trailingSep,
 			}, nil
 		}
 		return resolvedPath{}, err
@@ -223,11 +266,12 @@ func resolvePath(path string) (resolvedPath, error) {
 		canonicalFull = foldPathCase(realFull, foldPrefix)
 	}
 	return resolvedPath{
-		real:        realFull,
-		canonical:   canonicalFull,
-		hops:        hops,
-		existed:     len(tail) == 0,
-		trailingSep: trailingSep,
+		real:          realFull,
+		canonical:     canonicalFull,
+		hops:          hops,
+		traversedDirs: traversedDirs,
+		existed:       len(tail) == 0,
+		trailingSep:   trailingSep,
 	}, nil
 }
 

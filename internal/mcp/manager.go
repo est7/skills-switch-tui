@@ -444,6 +444,42 @@ func (p *PreparedApply) TargetPaths() []string {
 	return paths
 }
 
+// ReadOnlyTargetPaths returns the deduplicated requested and resolved paths of
+// participating read-only plans (such as verifyOnly opposite-scope sentinel
+// plans) that are not included in TargetPaths.
+func (p *PreparedApply) ReadOnlyTargetPaths() []string {
+	if p == nil || len(p.plans) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(p.plans)*2)
+	for _, plan := range p.plans {
+		if plan.targeted || plan.changed {
+			seen[plan.resolvedPath] = struct{}{}
+		}
+	}
+	var paths []string
+	addPath := func(path string) {
+		if path == "" {
+			return
+		}
+		if _, ok := seen[path]; ok {
+			return
+		}
+		seen[path] = struct{}{}
+		paths = append(paths, path)
+	}
+	for _, plan := range p.plans {
+		if plan.targeted || plan.changed {
+			continue
+		}
+		for _, reqPath := range plan.requestedPaths {
+			addPath(reqPath)
+		}
+		addPath(plan.resolvedPath)
+	}
+	return paths
+}
+
 // Changed reports whether Apply will write at least one modified MCP config file.
 func (p *PreparedApply) Changed() bool {
 	if p == nil {
@@ -636,7 +672,9 @@ func (p *PreparedApply) verifyAliases() error {
 // Verify checks that every file participating in this prepared transaction
 // still has the exact target, bytes, and permissions observed during Prepare,
 // that aliased project/global scopes remain pointed at the same canonical file,
-// and that every enabled server still exists in the live catalog on disk.
+// that no participating config path aliases the catalog, and that both enabled
+// and disabled servers in the batch still match their full Server definitions
+// in the live catalog on disk.
 func (p *PreparedApply) Verify() error {
 	if p == nil {
 		return nil
