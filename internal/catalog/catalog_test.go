@@ -1472,3 +1472,44 @@ func TestRemoveLocalResourcePreservesSSOTContentsWhenParentIsReadOnly(t *testing
 		t.Fatalf("groupDir entries after removal = %v, want only [beta]", entries)
 	}
 }
+
+func TestRemoveLocalResourceRestoresAndErrorsWhenTrashCleanupFails(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o555 enforcement requires non-root POSIX")
+	}
+
+	sourcesRoot := t.TempDir()
+	scopeRoot := filepath.Join(sourcesRoot, "local", "shared")
+	groupDir := filepath.Join(scopeRoot, "core")
+	skillDir := filepath.Join(groupDir, "alpha")
+	skillContent := "---\nname: alpha\ndescription: Preserved when trash cleanup fails.\n---\n# alpha\n"
+	writeSkill(t, skillDir, skillContent)
+
+	// Make a nested directory read-only while keeping the deleted target
+	// (groupDir) writable so os.Rename into the staging directory succeeds and
+	// os.RemoveAll(trashDir) is the step that fails.
+	if err := os.Chmod(skillDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(skillDir, 0o755) })
+
+	if err := RemoveLocalResource(sourcesRoot, groupDir); err == nil {
+		t.Fatal("RemoveLocalResource() succeeded despite unremovable 0o555 child directory")
+	}
+
+	got, readErr := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+	if readErr != nil {
+		t.Fatalf("SKILL.md was not restored after failed trash cleanup: %v", readErr)
+	}
+	if string(got) != skillContent {
+		t.Fatalf("SKILL.md content = %q, want %q", got, skillContent)
+	}
+
+	entries, err := os.ReadDir(scopeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "core" {
+		t.Fatalf("scopeRoot entries = %v, want only [core] without staging dir", entries)
+	}
+}

@@ -445,10 +445,21 @@ func RemoveLocalResource(root, target string) error {
 		_ = os.Remove(trashDir)
 		return fmt.Errorf("remove local resource: %w", err)
 	}
-	// Once absTarget has moved out of its catalog slot, best-effort delete the
-	// staged directory so a partial cleanup failure cannot trigger projection
-	// rollback to an already-vacated SSOT path.
-	_ = os.RemoveAll(trashDir)
+	if err := os.RemoveAll(trashDir); err != nil {
+		if restoreErr := os.Rename(stagedTarget, absTarget); restoreErr != nil {
+			return errors.Join(
+				fmt.Errorf("remove local resource: %w", err),
+				fmt.Errorf("restore staged local resource %s to %s: %w", stagedTarget, absTarget, restoreErr),
+			)
+		}
+		if cleanupErr := os.Remove(trashDir); cleanupErr != nil {
+			return errors.Join(
+				fmt.Errorf("remove local resource: %w", err),
+				fmt.Errorf("remove staging directory %s: %w", trashDir, cleanupErr),
+			)
+		}
+		return fmt.Errorf("remove local resource: %w", err)
+	}
 	return nil
 }
 
