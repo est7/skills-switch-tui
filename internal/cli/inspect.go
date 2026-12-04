@@ -629,7 +629,15 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 	}
 	pluginReport, err := pluginManagerFromRuntime(runtime).ValidateAll()
 	if err != nil {
-		return doctorOutput{}, err
+		result.Healthy = false
+		result.Issues = append(result.Issues, doctorIssue{
+			Kind:     "plugin",
+			Resource: "catalog",
+			State:    "invalid",
+			Path:     runtime.resources.PluginsRoot(),
+			Detail:   err.Error(),
+		})
+		return result, nil
 	}
 	for _, issue := range pluginReport.Issues {
 		result.Healthy = false

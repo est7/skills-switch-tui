@@ -684,5 +684,56 @@ resources:
 	}
 }
 
+func TestDoctorJSONCapturesCorruptPluginsRootAlongsideOtherIssues(t *testing.T) {
+	userHome := t.TempDir()
+	projectRoot := t.TempDir()
+	resourceRoot := t.TempDir()
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	if err := os.MkdirAll(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(resourceRoot, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant other diagnostic issues alongside a corrupt (non-directory) plugins root.
+	writePluginTestFile(t, filepath.Join(resourceRoot, "commands", "stray.md"), "# stray root file\n")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "mcp", "mcp.json"), `{"mcpServers":{}}`)
+	writePluginTestFile(t, filepath.Join(projectRoot, ".mcp.json"), `{"mcpServers": null}`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins"), "not a directory\n")
+
+	out, err := execute(t, "--resources", resourceRoot, "--project", projectRoot, "doctor", "--json")
+	if err == nil {
+		t.Fatal("expected doctor --json to fail when plugins root is a regular file")
+	}
+	if code := ExitCode(err); code != 1 {
+		t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
+	}
+
+	doc := decodeJSON[doctorOutput](t, out)
+	if doc.Healthy {
+		t.Fatalf("expected healthy=false, got %+v", doc)
+	}
+
+	pluginsRoot := filepath.Join(resourceRoot, "plugins")
+	var foundCommandInvalid, foundMCPInvalid, foundPluginsRootInvalid bool
+	for _, issue := range doc.Issues {
+		switch {
+		case issue.Kind == "command" && issue.State == "invalid":
+			foundCommandInvalid = true
+		case issue.Kind == "mcp" && issue.State == "invalid" && issue.Client == "claude":
+			foundMCPInvalid = true
+		case issue.Kind == "plugin" && issue.State == "invalid" && issue.Path == pluginsRoot && strings.Contains(issue.Detail, "not a directory"):
+			foundPluginsRootInvalid = true
+		}
+	}
+	if !foundCommandInvalid || !foundMCPInvalid || !foundPluginsRootInvalid {
+		t.Fatalf("doctor --json missing expected diagnostic issues (cmd=%v mcp=%v pluginsRoot=%v): %+v",
+			foundCommandInvalid, foundMCPInvalid, foundPluginsRootInvalid, doc.Issues)
+	}
+}
+
 // Keep unused import check satisfied if hooks.IndexShift is referenced in assertions.
 var _ hooks.IndexShift

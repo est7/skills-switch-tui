@@ -1940,3 +1940,167 @@ resources:
 		t.Fatalf("expected sharedWith warning naming dup-skill-b, got %+v", res.Warnings)
 	}
 }
+
+func TestPreflightRejectsCrossKindUserResourceSlotCollision(t *testing.T) {
+	t.Run("shared directory between command and agent", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				ProjectCommandsDir: ".custom/items",
+				ProjectAgentsDir:   ".custom/items",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.writeFile(filepath.Join(f.layout.UserResourceRoot("agents"), "shared", "check.md"), "# Agent check\n", 0o644)
+		f.reload()
+
+		f.writePlugin("slot-collide", `version: 1
+id: slot-collide
+resources:
+  commands:
+    - id: shared/check.md
+      scope: project
+  agents:
+    - id: shared/check.md
+      scope: project
+`)
+
+		mgr := f.manager()
+		applyEntered := false
+		mgr.beforeStepApply = func(step string) error {
+			applyEntered = true
+			return nil
+		}
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "slot-collide",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+			DryRun:   true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("dry-run err = %v, want cross-resource target slot conflict", err)
+		}
+		assertNotExists(t, filepath.Join(f.project, ".custom", "items"))
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "slot-collide",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("enable err = %v, want cross-resource target slot conflict", err)
+		}
+		if applyEntered {
+			t.Fatal("expected preflight to reject collision before Phase 2 step.Apply")
+		}
+		assertNotExists(t, filepath.Join(f.project, ".custom", "items"))
+	})
+
+	t.Run("symlinked parent directory and case-normalized base", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				ProjectCommandsDir: ".custom/commands",
+				ProjectAgentsDir:   ".custom/agents-link",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		commandsDir := filepath.Join(f.project, ".custom", "commands")
+		if err := os.MkdirAll(commandsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("commands", filepath.Join(f.project, ".custom", "agents-link")); err != nil {
+			t.Fatal(err)
+		}
+		f.writeFile(filepath.Join(f.layout.UserResourceRoot("agents"), "shared", "CHECK.md"), "# Agent CHECK\n", 0o644)
+		f.reload()
+
+		f.writePlugin("symlink-collide", `version: 1
+id: symlink-collide
+resources:
+  commands:
+    - id: shared/check.md
+      scope: project
+  agents:
+    - id: shared/CHECK.md
+      scope: project
+`)
+
+		mgr := f.manager()
+		applyEntered := false
+		mgr.beforeStepApply = func(step string) error {
+			applyEntered = true
+			return nil
+		}
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "symlink-collide",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+			DryRun:   true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("dry-run err = %v, want cross-resource target slot conflict", err)
+		}
+		assertNotExists(t, filepath.Join(commandsDir, "check.md"))
+		assertNotExists(t, filepath.Join(commandsDir, "CHECK.md"))
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "symlink-collide",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("enable err = %v, want cross-resource target slot conflict", err)
+		}
+		if applyEntered {
+			t.Fatal("expected preflight to reject symlinked slot collision before Phase 2 step.Apply")
+		}
+		assertNotExists(t, filepath.Join(commandsDir, "check.md"))
+		assertNotExists(t, filepath.Join(commandsDir, "CHECK.md"))
+	})
+
+	t.Run("same resource projected across clients sharing a directory still succeeds", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"alpha": {ProjectCommandsDir: ".shared/commands"},
+			"beta":  {ProjectCommandsDir: ".shared/commands"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.reload()
+
+		f.writePlugin("shared-cmd", `version: 1
+id: shared-cmd
+resources:
+  commands:
+    - id: shared/check.md
+      scope: project
+`)
+
+		mgr := f.manager()
+		dry, err := mgr.Apply(ApplyRequest{
+			PluginID: "shared-cmd",
+			Clients:  []client.ID{"alpha", "beta"},
+			Enabled:  true,
+			DryRun:   true,
+		})
+		if err != nil || !dry.Changed {
+			t.Fatalf("dry-run err=%v res=%+v", err, dry)
+		}
+		res, err := mgr.Apply(ApplyRequest{
+			PluginID: "shared-cmd",
+			Clients:  []client.ID{"alpha", "beta"},
+			Enabled:  true,
+		})
+		if err != nil || !res.Changed {
+			t.Fatalf("enable err=%v res=%+v", err, res)
+		}
+		assertExists(t, filepath.Join(f.project, ".shared", "commands", "check.md"))
+	})
+}

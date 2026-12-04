@@ -3,6 +3,7 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -480,7 +481,14 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 		return ApplyResult{}, err
 	}
 
+	var overlapErrs []error
 	if err := checkCrossStepConfigFileOverlap(mcpPrepared, hooksPrepared); err != nil {
+		overlapErrs = append(overlapErrs, err)
+	}
+	if err := m.checkCrossStepUserResourceOverlap(batches); err != nil {
+		overlapErrs = append(overlapErrs, err)
+	}
+	if err := errors.Join(overlapErrs...); err != nil {
 		return ApplyResult{}, err
 	}
 
@@ -798,6 +806,68 @@ func checkCrossStepConfigFileOverlap(mcpPrepared *mcp.PreparedApply, hooksPrepar
 		}
 	}
 	return errors.Join(overlaps...)
+}
+
+type userResourceSlotKey struct {
+	dir  string
+	base string
+}
+
+type userResourceSlotOwner struct {
+	kind   userresource.Kind
+	id     string
+	client client.ID
+}
+
+func (m Manager) checkCrossStepUserResourceOverlap(batches plannedBatches) error {
+	allBatches := [][]userresource.Operation{
+		batches.projectHookOps,
+		batches.commandOps,
+		batches.agentOps,
+		batches.outputStyleOps,
+	}
+	owners := make(map[userResourceSlotKey]userResourceSlotOwner)
+	var conflicts []error
+	for _, ops := range allBatches {
+		for _, op := range ops {
+			targetPath, err := m.userResourceMgr.TargetPathAt(op.Resource, op.Client, op.Scope)
+			if err != nil {
+				conflicts = append(conflicts, fmt.Errorf("resolve %s %s target path on %s: %w", op.Resource.Kind, op.Resource.ID, op.Client, err))
+				continue
+			}
+			canonDir, err := atomicfile.CanonicalPath(filepath.Dir(targetPath))
+			if err != nil {
+				conflicts = append(conflicts, fmt.Errorf("resolve %s target directory %s: %w", op.Resource.Kind, filepath.Dir(targetPath), err))
+				continue
+			}
+			slot := userResourceSlotKey{
+				dir:  canonDir,
+				base: strings.ToLower(filepath.Base(targetPath)),
+			}
+			owner := userResourceSlotOwner{
+				kind:   op.Resource.Kind,
+				id:     op.Resource.ID,
+				client: op.Client,
+			}
+			prev, exists := owners[slot]
+			if !exists {
+				owners[slot] = owner
+				continue
+			}
+			// Two clients sharing a target directory for the same resource are
+			// coalesced by linkprojection; distinct resources colliding on the
+			// same slot cannot both occupy it.
+			if prev.kind != owner.kind || prev.id != owner.id {
+				conflicts = append(conflicts, fmt.Errorf(
+					"cross-resource target slot conflict: %s is targeted by both %s %s (%s) and %s %s (%s)",
+					filepath.Join(canonDir, filepath.Base(targetPath)),
+					prev.kind, prev.id, prev.client,
+					owner.kind, owner.id, owner.client,
+				))
+			}
+		}
+	}
+	return errors.Join(conflicts...)
 }
 
 func assembleSteps(
