@@ -38,6 +38,7 @@ type runtime struct {
 	resources        resource.Layout
 	manager          source.Manager
 	mcpCatalog       mcp.Catalog
+	mcpCatalogErr    error
 	mcpManager       mcp.Manager
 	prompts          systemprompt.Catalog
 	promptsErr       error
@@ -378,9 +379,13 @@ func loadRuntimeWithOptions(options *rootOptions, requireProject bool, tolerateD
 	if err != nil {
 		return runtime{}, err
 	}
-	mcpCatalog, err := loadMCPCatalog(base.resources.MCPCatalogFile())
-	if err != nil {
-		return runtime{}, err
+	mcpCatalogPath := base.resources.MCPCatalogFile()
+	mcpCatalog, mcpCatalogErr := loadMCPCatalog(mcpCatalogPath)
+	if mcpCatalogErr != nil {
+		if !tolerateDiscoveryErrs {
+			return runtime{}, mcpCatalogErr
+		}
+		mcpCatalog = mcp.Catalog{Path: mcpCatalogPath, Servers: make(map[string]mcp.Server)}
 	}
 	prompts, promptsErr := systemprompt.Discover(base.resources.SystemPromptsRoot(), base.catalog.Clients)
 	if promptsErr != nil {
@@ -418,6 +423,7 @@ func loadRuntimeWithOptions(options *rootOptions, requireProject bool, tolerateD
 		resources:        base.resources,
 		manager:          base.manager,
 		mcpCatalog:       mcpCatalog,
+		mcpCatalogErr:    mcpCatalogErr,
 		mcpManager:       mcp.NewManagerWithUserHome(projectRoot, userHome, mcpCatalog, base.catalog.Clients),
 		prompts:          prompts,
 		promptsErr:       promptsErr,

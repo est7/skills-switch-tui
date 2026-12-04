@@ -914,5 +914,132 @@ func TestDoctorJSONKeepsProjectSkillConflictWhenGlobalSkillDirIsInvalid(t *testi
 	}
 }
 
+func TestDoctorJSONKeepsProjectMCPConflictWhenGlobalMCPConfigInvalid(t *testing.T) {
+	userHome := t.TempDir()
+	projectRoot := t.TempDir()
+	resourceRoot := t.TempDir()
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	if err := os.MkdirAll(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(resourceRoot, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writePluginTestFile(t, filepath.Join(resourceRoot, "mcp", "mcp.json"), `{
+  "mcpServers": {
+    "a": {"url": "https://a.example.com/mcp"},
+    "b": {"url": "https://b.example.com/mcp"}
+  }
+}`)
+	// Corrupt global ~/.claude.json while project .mcp.json is valid JSON:
+	// server "a" is absent (disabled in project, so StateAt inspects global) and
+	// server "b" has an unmanaged conflict in .mcp.json.
+	globalCfg := filepath.Join(userHome, ".claude.json")
+	projectCfg := filepath.Join(projectRoot, ".mcp.json")
+	writePluginTestFile(t, globalCfg, `{"mcpServers": null}`)
+	writePluginTestFile(t, projectCfg, `{
+  "mcpServers": {
+    "b": {"url": "https://other.example.com/mcp"}
+  }
+}`)
+
+	out, err := execute(t, "--resources", resourceRoot, "--project", projectRoot, "doctor", "--json")
+	if err == nil {
+		t.Fatal("expected doctor --json to fail when global MCP config is invalid and project MCP server conflicts")
+	}
+	if code := ExitCode(err); code != 1 {
+		t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
+	}
+
+	doc := decodeJSON[doctorOutput](t, out)
+	if doc.Healthy {
+		t.Fatalf("expected healthy=false, got %+v", doc)
+	}
+
+	var foundGlobalInvalid, foundProjectConflict, foundSpuriousProjectInvalid bool
+	for _, issue := range doc.Issues {
+		switch {
+		case issue.Kind == "mcp" && issue.Client == "claude" && issue.Scope == "global" && issue.State == "invalid" && issue.Path == globalCfg:
+			foundGlobalInvalid = true
+		case issue.Kind == "mcp" && issue.Client == "claude" && issue.Scope == "project" && issue.State == "conflict" && issue.Resource == "b" && issue.Path == projectCfg:
+			foundProjectConflict = true
+		case issue.Kind == "mcp" && issue.Client == "claude" && issue.Scope == "project" && issue.State == "invalid":
+			foundSpuriousProjectInvalid = true
+		}
+	}
+	if !foundGlobalInvalid || !foundProjectConflict || foundSpuriousProjectInvalid {
+		t.Fatalf("unexpected MCP doctor issues (globalInvalid=%v projectConflict=%v spuriousProjectInvalid=%v): %+v",
+			foundGlobalInvalid, foundProjectConflict, foundSpuriousProjectInvalid, doc.Issues)
+	}
+}
+
+func TestDoctorJSONCapturesCorruptMCPCatalogAlongsideOtherIssues(t *testing.T) {
+	userHome := t.TempDir()
+	projectRoot := t.TempDir()
+	resourceRoot := t.TempDir()
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	if err := os.MkdirAll(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCLISkill(t, filepath.Join(resourceRoot, "skills", "local", "shared", "rtk"), "rtk")
+	// Skill conflict in project.
+	writeCLISkill(t, filepath.Join(projectRoot, ".claude", "skills", "rtk"), "rtk")
+
+	// Corrupt MCP catalog alongside invalid client MCP config, invalid user resource,
+	// invalid system-prompt layout, and invalid plugin manifest.
+	mcpCatalogPath := filepath.Join(resourceRoot, "mcp", "mcp.json")
+	writePluginTestFile(t, mcpCatalogPath, `{not valid json`)
+	writePluginTestFile(t, filepath.Join(projectRoot, ".mcp.json"), `{"mcpServers": null}`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "system-prompts", "bogus", "README.md"), "# invalid dir\n")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "commands", "stray.md"), "# stray root file\n")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "broken-ref.yaml"), `version: 1
+id: broken-ref
+resources:
+  skills:
+    - id: local-shared/missing/nope
+      scope: global
+`)
+
+	out, err := execute(t, "--resources", resourceRoot, "--project", projectRoot, "doctor", "--json")
+	if err == nil {
+		t.Fatal("expected doctor --json to fail when MCP catalog is corrupt and other issues exist")
+	}
+	if code := ExitCode(err); code != 1 {
+		t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
+	}
+
+	doc := decodeJSON[doctorOutput](t, out)
+	if doc.Healthy {
+		t.Fatalf("expected healthy=false, got %+v", doc)
+	}
+
+	var foundCatalogInvalid, foundClientMCPInvalid, foundSkillConflict, foundPromptInvalid, foundCommandInvalid, foundPluginInvalid bool
+	for _, issue := range doc.Issues {
+		switch {
+		case issue.Kind == "mcp" && issue.Resource == "catalog" && issue.State == "invalid" && issue.Path == mcpCatalogPath && issue.Detail != "":
+			foundCatalogInvalid = true
+		case issue.Kind == "mcp" && issue.Client == "claude" && issue.Scope == "project" && issue.State == "invalid":
+			foundClientMCPInvalid = true
+		case issue.Kind == "skill" && issue.Resource == "local-shared/rtk/rtk" && issue.Client == "claude" && issue.Scope == "project" && issue.State == "conflict":
+			foundSkillConflict = true
+		case issue.Kind == "system-prompt" && issue.Resource == "catalog" && issue.State == "invalid":
+			foundPromptInvalid = true
+		case issue.Kind == "command" && issue.Resource == "catalog" && issue.State == "invalid":
+			foundCommandInvalid = true
+		case issue.Kind == "plugin" && issue.Resource == "broken-ref" && issue.State == "invalid":
+			foundPluginInvalid = true
+		}
+	}
+	if !foundCatalogInvalid || !foundClientMCPInvalid || !foundSkillConflict || !foundPromptInvalid || !foundCommandInvalid || !foundPluginInvalid {
+		t.Fatalf("doctor --json missing expected diagnostic issues (mcpCatalog=%v clientMCP=%v skill=%v prompt=%v cmd=%v plugin=%v): %+v",
+			foundCatalogInvalid, foundClientMCPInvalid, foundSkillConflict, foundPromptInvalid, foundCommandInvalid, foundPluginInvalid, doc.Issues)
+	}
+}
+
 // Keep unused import check satisfied if hooks.IndexShift is referenced in assertions.
 var _ hooks.IndexShift

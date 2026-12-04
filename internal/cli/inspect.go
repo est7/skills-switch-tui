@@ -568,8 +568,6 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 		if targetPath == "" {
 			targetPath, _, _ = runtime.mcpManager.TargetFile(clientID, scope)
 		}
-		errMsg := stateErr.Error()
-		mcpErrs[key] = errMsg
 		// Project-scope StateAt also inspects global config for mutual-exclusion/
 		// duplicate checks. Deduplicate only when both scopes resolve to the same
 		// canonical file or ValidateConfig confirms the project file itself is valid.
@@ -584,6 +582,8 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				}
 			}
 		}
+		errMsg := stateErr.Error()
+		mcpErrs[key] = errMsg
 		canonKey := canonicalPathKey(targetPath)
 		if canonKey != "" && invalidMCPPaths[canonKey] {
 			return
@@ -606,8 +606,18 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 			Detail:   errMsg,
 		})
 	}
+	if runtime.mcpCatalogErr != nil {
+		result.Healthy = false
+		result.Issues = append(result.Issues, doctorIssue{
+			Kind:     "mcp",
+			Resource: "catalog",
+			State:    "invalid",
+			Path:     runtime.resources.MCPCatalogFile(),
+			Detail:   runtime.mcpCatalogErr.Error(),
+		})
+	}
 	// Independently validate each client's global and project MCP configs so
-	// malformed configs are reported even when the MCP catalog is empty.
+	// malformed configs are reported even when the MCP catalog is empty or invalid.
 	for _, clientID := range runtime.catalog.Clients.IDsFor(client.CapabilityMCP) {
 		for _, scope := range []mcp.Scope{mcp.ScopeGlobal, mcp.ScopeProject} {
 			if !runtime.mcpManager.SupportsScope(clientID, scope) {

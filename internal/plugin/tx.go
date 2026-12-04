@@ -883,11 +883,18 @@ func (m Manager) collectTransactionSlots(
 	explicitSkillCanons := make(map[string]struct{})
 
 	var canonResourcesRoot string
+	var resourcesRootInfo os.FileInfo
 	if m.resourcesRoot != "" {
 		var err error
 		canonResourcesRoot, err = atomicfile.CanonicalPath(m.resourcesRoot)
 		if err != nil {
 			resolveErrs = append(resolveErrs, fmt.Errorf("resolve SSOT resources root %s: %w", m.resourcesRoot, err))
+		}
+		info, statErr := os.Stat(m.resourcesRoot)
+		if statErr == nil {
+			resourcesRootInfo = info
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			resolveErrs = append(resolveErrs, fmt.Errorf("stat SSOT resources root %s: %w", m.resourcesRoot, statErr))
 		}
 	}
 
@@ -945,10 +952,19 @@ func (m Manager) collectTransactionSlots(
 			resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s target path %s: %w", kind, resolvedPath, err))
 			return
 		}
-		if canonResourcesRoot != "" && isSameOrAncestorPath(canonResourcesRoot, canonResolved) {
+		insideSSOT, err := pathInsideSSOTRoot(resolvedPath, canonResolved, resourcesRootInfo, canonResourcesRoot)
+		if err != nil {
+			resolveErrs = append(resolveErrs, fmt.Errorf("check %s target path %s against SSOT root %s: %w", kind, resolvedPath, m.resourcesRoot, err))
+			return
+		}
+		if insideSSOT {
+			displayRoot := canonResourcesRoot
+			if displayRoot == "" {
+				displayRoot = m.resourcesRoot
+			}
 			resolveErrs = append(resolveErrs, fmt.Errorf(
 				"cross-resource target slot conflict: %s config target %s resolves inside SSOT root %s",
-				kind, resolvedPath, canonResourcesRoot,
+				kind, resolvedPath, displayRoot,
 			))
 			return
 		}
@@ -1228,6 +1244,38 @@ func isStrictAncestorPath(ancestor, descendant string) bool {
 
 func isSameOrAncestorPath(root, path string) bool {
 	return path == root || isStrictAncestorPath(root, path)
+}
+
+func pathInsideSSOTRoot(resolvedPath, canonResolved string, resourcesRootInfo os.FileInfo, canonResourcesRoot string) (bool, error) {
+	if resourcesRootInfo != nil {
+		cur := filepath.Clean(resolvedPath)
+		if !filepath.IsAbs(cur) {
+			abs, err := filepath.Abs(cur)
+			if err != nil {
+				return false, err
+			}
+			cur = abs
+		}
+		for cur != "" {
+			info, err := os.Stat(cur)
+			if err == nil {
+				if os.SameFile(resourcesRootInfo, info) {
+					return true, nil
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return false, err
+			}
+			next := filepath.Dir(cur)
+			if next == cur {
+				break
+			}
+			cur = next
+		}
+	}
+	if canonResourcesRoot != "" && isSameOrAncestorPath(canonResourcesRoot, canonResolved) {
+		return true, nil
+	}
+	return false, nil
 }
 
 // canonicalSlotPath canonicalizes a projection slot by resolving only its parent

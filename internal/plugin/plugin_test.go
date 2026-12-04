@@ -3309,3 +3309,150 @@ resources:
 		assertNotExists(t, filepath.Join(f.home, ".custom-home", "mcp.json"))
 	})
 }
+
+func TestSSOTConfigTargetSameFileGuard(t *testing.T) {
+	t.Run("unit detects os.SameFile ancestor across lexical divergence and non-existent leaf", func(t *testing.T) {
+		root := t.TempDir()
+		resourcesRoot := filepath.Join(root, "Resources")
+		sensitiveSubdir := filepath.Join(resourcesRoot, "Sensitive")
+		if err := os.MkdirAll(sensitiveSubdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		aliasRoot := filepath.Join(root, "alias-resources")
+		if err := os.Symlink(resourcesRoot, aliasRoot); err != nil {
+			t.Fatal(err)
+		}
+		resourcesRootInfo, err := os.Stat(resourcesRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate Windows mixed CI/CS canonicalization divergence where
+		// canonResourcesRoot is lowercase (".../resources") while canonResolved
+		// preserves mixed case (".../Resources/Sensitive/..."), so lexical
+		// isSameOrAncestorPath would return false.
+		divergedCanonRoot := filepath.Join(root, "resources")
+		nonExistentLeaf := filepath.Join(aliasRoot, "Sensitive", "nested", "config.json")
+		divergedCanonLeaf := filepath.Join(root, "Resources", "Sensitive", "nested", "config.json")
+
+		inside, err := pathInsideSSOTRoot(nonExistentLeaf, divergedCanonLeaf, resourcesRootInfo, divergedCanonRoot)
+		if err != nil {
+			t.Fatalf("pathInsideSSOTRoot failed: %v", err)
+		}
+		if !inside {
+			t.Fatalf("expected os.SameFile ancestor containment for non-existent leaf %s inside %s", nonExistentLeaf, resourcesRoot)
+		}
+
+		existingLeaf := filepath.Join(sensitiveSubdir, "existing.json")
+		if err := os.WriteFile(existingLeaf, []byte("{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		inside, err = pathInsideSSOTRoot(existingLeaf, filepath.Join(root, "Resources", "Sensitive", "existing.json"), resourcesRootInfo, divergedCanonRoot)
+		if err != nil {
+			t.Fatalf("pathInsideSSOTRoot failed on existing leaf: %v", err)
+		}
+		if !inside {
+			t.Fatalf("expected os.SameFile ancestor containment for existing leaf %s inside %s", existingLeaf, resourcesRoot)
+		}
+
+		sibling := filepath.Join(root, "Resources-other", "config.json")
+		inside, err = pathInsideSSOTRoot(sibling, sibling, resourcesRootInfo, divergedCanonRoot)
+		if err != nil {
+			t.Fatalf("pathInsideSSOTRoot failed on sibling: %v", err)
+		}
+		if inside {
+			t.Fatalf("did not expect sibling %s to be inside %s", sibling, resourcesRoot)
+		}
+	})
+
+	t.Run("unit falls back to lexical check when resourcesRoot does not exist yet", func(t *testing.T) {
+		root := t.TempDir()
+		missingRoot := filepath.Join(root, "missing-ssot")
+		canonMissingRoot, err := atomicfile.CanonicalPath(missingRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetInside := filepath.Join(missingRoot, "sub", "config.json")
+		canonInside, err := atomicfile.CanonicalPath(targetInside)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inside, err := pathInsideSSOTRoot(targetInside, canonInside, nil, canonMissingRoot)
+		if err != nil {
+			t.Fatalf("pathInsideSSOTRoot failed: %v", err)
+		}
+		if !inside {
+			t.Fatalf("expected lexical fallback to catch %s inside %s", canonInside, canonMissingRoot)
+		}
+
+		sibling := filepath.Join(root, "missing-ssot-other", "config.json")
+		canonSibling, err := atomicfile.CanonicalPath(sibling)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inside, err = pathInsideSSOTRoot(sibling, canonSibling, nil, canonMissingRoot)
+		if err != nil {
+			t.Fatalf("pathInsideSSOTRoot failed: %v", err)
+		}
+		if inside {
+			t.Fatalf("did not expect sibling %s inside %s", canonSibling, canonMissingRoot)
+		}
+	})
+
+	t.Run("integration rejects non-existent leaf inside existing SSOT subdir", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				UserMCPFile:   ".custom/mcp-link/Sensitive/nonexistent/config.json",
+				UserMCPFormat: client.MCPClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.reload()
+
+		ssotSubdir := filepath.Join(f.layout.UserResourceRoot("commands"), "shared")
+		if err := os.MkdirAll(ssotSubdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkParent := filepath.Join(f.home, ".custom", "mcp-link")
+		if err := os.MkdirAll(filepath.Dir(linkParent), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ssotSubdir, linkParent); err != nil {
+			t.Fatal(err)
+		}
+
+		f.writePlugin("mcp-nonexistent-ssot-leaf", `version: 1
+id: mcp-nonexistent-ssot-leaf
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+`)
+
+		mgr := f.manager()
+		for _, tc := range []struct {
+			enabled bool
+			dryRun  bool
+		}{
+			{enabled: true, dryRun: true},
+			{enabled: true, dryRun: false},
+			{enabled: false, dryRun: true},
+			{enabled: false, dryRun: false},
+		} {
+			_, applyErr := mgr.Apply(ApplyRequest{
+				PluginID: "mcp-nonexistent-ssot-leaf",
+				Clients:  []client.ID{"custom"},
+				Enabled:  tc.enabled,
+				DryRun:   tc.dryRun,
+			})
+			if applyErr == nil || !strings.Contains(applyErr.Error(), "SSOT root") {
+				t.Fatalf("enabled=%v dryRun=%v expected SSOT root conflict, got %v", tc.enabled, tc.dryRun, applyErr)
+			}
+			assertNotExists(t, filepath.Join(ssotSubdir, "Sensitive"))
+		}
+	})
+}
