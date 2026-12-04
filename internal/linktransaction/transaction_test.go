@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -560,7 +561,19 @@ func TestReplaceActionIsAtomicWithoutAbsentGap(t *testing.T) {
 						return
 					default:
 					}
-					target, err := os.Readlink(linkPath)
+					var target string
+					var err error
+					for attempt := 0; ; attempt++ {
+						target, err = os.Readlink(linkPath)
+						// On Darwin, readlink(2) can transiently return EINVAL while
+						// renameat(2) reclaims the overwritten symlink vnode. Retry
+						// briefly before failing; ENOENT (an absent gap) still fails
+						// immediately.
+						if runtime.GOOS == "darwin" && errors.Is(err, syscall.EINVAL) && attempt < 3 {
+							continue
+						}
+						break
+					}
 					if err != nil {
 						select {
 						case errCh <- err:

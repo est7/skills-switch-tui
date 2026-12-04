@@ -1570,11 +1570,16 @@ resources:
       scope: global
 `)
 	countFDs := func() int {
-		entries, err := os.ReadDir("/dev/fd")
+		f, err := os.Open("/dev/fd")
+		if err != nil {
+			t.Fatalf("open /dev/fd: %v", err)
+		}
+		defer f.Close()
+		names, err := f.Readdirnames(-1)
 		if err != nil {
 			t.Fatalf("read /dev/fd: %v", err)
 		}
-		return len(entries)
+		return len(names)
 	}
 	// Warm up one cycle first so runtime/test caches stabilize.
 	mgr := f.manager()
