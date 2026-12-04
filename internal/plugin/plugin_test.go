@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/est7/skills-switch-tui/internal/catalog"
@@ -1547,4 +1548,285 @@ func assertNotExists(t *testing.T, path string) {
 
 func (m MemberInspection) Key() string {
 	return string(m.Kind) + ":" + m.ID
+}
+
+func TestUserResourceRootHandlesClosedAcrossExits(t *testing.T) {
+	if _, err := os.Stat("/dev/fd"); err != nil {
+		t.Skip("/dev/fd unavailable on this platform")
+	}
+	f := newTestFixture(t)
+	f.writePlugin("ur-cleanup", `version: 1
+id: ur-cleanup
+resources:
+  commands:
+    - id: shared/check.md
+      scope: project
+  agents:
+    - id: shared/reviewer.md
+      scope: project
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+`)
+	countFDs := func() int {
+		entries, err := os.ReadDir("/dev/fd")
+		if err != nil {
+			t.Fatalf("read /dev/fd: %v", err)
+		}
+		return len(entries)
+	}
+	// Warm up one cycle first so runtime/test caches stabilize.
+	mgr := f.manager()
+	if _, err := mgr.Apply(ApplyRequest{PluginID: "ur-cleanup", Clients: []client.ID{client.Claude}, Enabled: true, DryRun: true}); err != nil {
+		t.Fatalf("warmup dry-run: %v", err)
+	}
+	before := countFDs()
+
+	sentinel := errors.New("abort before commit")
+	rollbackMgr := f.manager()
+	rollbackMgr.beforeStepApply = func(step string) error {
+		if step == "agents" {
+			return errors.New("injected step failure")
+		}
+		return nil
+	}
+
+	for range 12 {
+		if _, err := mgr.Apply(ApplyRequest{PluginID: "ur-cleanup", Clients: []client.ID{client.Claude}, Enabled: true, DryRun: true}); err != nil {
+			t.Fatalf("dry-run: %v", err)
+		}
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "ur-cleanup",
+			Clients:  []client.ID{client.Claude},
+			Enabled:  true,
+			BeforeCommit: func(ApplyResult) error {
+				return sentinel
+			},
+		}); !errors.Is(err, sentinel) {
+			t.Fatalf("BeforeCommit err = %v, want sentinel", err)
+		}
+		if _, err := rollbackMgr.Apply(ApplyRequest{PluginID: "ur-cleanup", Clients: []client.ID{client.Claude}, Enabled: true}); err == nil {
+			t.Fatal("expected rollbackMgr.Apply to fail")
+		}
+		if _, err := mgr.Apply(ApplyRequest{PluginID: "ur-cleanup", Clients: []client.ID{client.Claude}, Enabled: true}); err != nil {
+			t.Fatalf("apply enable: %v", err)
+		}
+		if _, err := mgr.Apply(ApplyRequest{PluginID: "ur-cleanup", Clients: []client.ID{client.Claude}, Enabled: false}); err != nil {
+			t.Fatalf("apply disable: %v", err)
+		}
+	}
+
+	after := countFDs()
+	// 12 iterations * 2 prepared userresource handles per iteration = 24+ FDs if leaked.
+	if after > before+3 {
+		t.Fatalf("file descriptor leak across plugin tx exits: before=%d after=%d", before, after)
+	}
+}
+
+func TestPluginSkillApplyCoordinatesLocksWithSkillDelete(t *testing.T) {
+	for range 8 {
+		f := newTestFixture(t)
+		f.writePlugin("skill-kit", `version: 1
+id: skill-kit
+resources:
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+`)
+		skill, ok := f.skills.Skill("local-shared/rtk/rtk")
+		if !ok {
+			t.Fatal("missing rtk skill")
+		}
+		projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+		pluginMgr := f.manager()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = pluginMgr.Apply(ApplyRequest{
+				PluginID: "skill-kit",
+				Clients:  []client.ID{client.Claude},
+				Enabled:  true,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = projMgr.RetireAndRemove(projMgr.DisableEverywhere([]catalog.Skill{skill}), skill.Path, func() error {
+				return catalog.RemoveLocalResource(f.skills.Root, skill.Path)
+			})
+		}()
+		wg.Wait()
+
+		// After RetireAndRemove finishes deleting SSOT, no dangling/orphaned projection may remain.
+		assertNotExists(t, filepath.Join(f.home, ".claude", "skills", "rtk"))
+		assertNotExists(t, skill.Path)
+	}
+}
+
+func TestRogueOnDiskHookProjectionWithoutAnyApplicableBundleSurfacesConflict(t *testing.T) {
+	f := newTestFixture(t)
+	// claude-guard has ONLY a claude-json fragment (no agy-plugin-dir fragment).
+	// Even with no agy-applicable hook bundle in the plugin, a rogue agy
+	// directory for claude-guard must be surfaced as Conflict and refuse Apply.
+	f.writePlugin("claude-guard-only", `version: 1
+id: claude-guard-only
+resources:
+  hookBundles:
+    - claude-guard
+`)
+	rogueDir := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-claude-guard")
+	f.writeFile(filepath.Join(rogueDir, "plugin.json"), "{}\n", 0o644)
+
+	mgr := f.manager()
+	insp, err := mgr.Inspect("claude-guard-only")
+	if err != nil {
+		t.Fatalf("Inspect error = %v", err)
+	}
+	if insp.Clients[client.Agy] != StateConflict {
+		t.Fatalf("agy state with rogue claude-guard plugin dir = %q, want conflict", insp.Clients[client.Agy])
+	}
+	if _, err := mgr.Apply(ApplyRequest{PluginID: "claude-guard-only", Enabled: true}); err == nil {
+		t.Fatal("expected Apply to refuse when an incompatible hook bundle has a rogue on-disk projection")
+	}
+}
+
+func TestDisableBrokenCopySkillReportsOpChangedAndSharedWarning(t *testing.T) {
+	f := newTestFixture(t)
+	f.writePlugin("agy-copy-a", `version: 1
+id: agy-copy-a
+resources:
+  skills:
+    - id: local-shared/review/review
+      scope: project
+`)
+	f.writePlugin("agy-copy-b", `version: 1
+id: agy-copy-b
+resources:
+  skills:
+    - id: local-shared/review/review
+      scope: project
+`)
+
+	mgr := f.manager()
+	if _, err := mgr.Apply(ApplyRequest{PluginID: "agy-copy-a", Clients: []client.ID{client.Agy}, Enabled: true}); err != nil {
+		t.Fatalf("enable agy-copy-a: %v", err)
+	}
+
+	// Break the SSOT skill directory with a dangling sub-symlink so HealthAt
+	// reports StateBroken, while the intact managed copy on Agy can still be
+	// cleanly removed by disable.
+	skill, ok := f.skills.Skill("local-shared/review/review")
+	if !ok {
+		t.Fatal("missing review skill")
+	}
+	if err := os.Symlink(filepath.Join(f.root, "missing-target"), filepath.Join(skill.Path, "broken-ref")); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := projection.NewWithUserHome(f.project, f.home, f.skills).StateAt(skill, client.Agy, projection.ScopeProject); err != nil || st != projection.StateBroken {
+		t.Fatalf("precondition skill state = %q (err=%v), want broken", st, err)
+	}
+
+	res, err := mgr.Apply(ApplyRequest{PluginID: "agy-copy-a", Clients: []client.ID{client.Agy}, Enabled: false})
+	if err != nil {
+		t.Fatalf("disable broken copy skill: %v", err)
+	}
+	if !res.Changed {
+		t.Fatalf("expected Changed=true disabling broken copy skill, got %+v", res)
+	}
+	if len(res.Operations) != 1 || !res.Operations[0].Changed {
+		t.Fatalf("expected skill operation Changed=true, got %+v", res.Operations)
+	}
+	foundShared := false
+	for _, warning := range res.Warnings {
+		if strings.Contains(warning, "agy-copy-b") {
+			foundShared = true
+			break
+		}
+	}
+	if !foundShared {
+		t.Fatalf("expected sharedDisableWarnings mentioning agy-copy-b, got %+v", res.Warnings)
+	}
+	assertNotExists(t, filepath.Join(f.project, ".agents", "skills", "review"))
+}
+
+func TestDisableExplicitClientsContinuesWhenOneClientsOnlyMemberWasRemoved(t *testing.T) {
+	f := newTestFixture(t)
+	// Add a custom client that has NO resources in the plugin at all to ensure
+	// genuinely incompatible explicit clients are still rejected.
+	customRegistry, err := client.NewRegistry(map[client.ID]client.Definition{
+		"cursor": {ProjectSkillsDir: ".cursor/skills"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clients = customRegistry
+	f.writeFile(filepath.Join(f.layout.SkillsRoot(), "local", "claude", "claude-helper", "SKILL.md"), "---\nname: claude-helper\n---\n", 0o644)
+	f.reload()
+
+	// Plugin has rtk-mcp (pi + agy) and reviewer agent (agy only; pi has no agents capability).
+	f.writePlugin("multi-client-partial-remove", `version: 1
+id: multi-client-partial-remove
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  agents:
+    - id: shared/reviewer.md
+      scope: global
+`)
+	mgr := f.manager()
+	if _, err := mgr.Apply(ApplyRequest{
+		PluginID: "multi-client-partial-remove",
+		Clients:  []client.ID{client.Pi, client.Agy},
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("enable multi-client-partial-remove: %v", err)
+	}
+	assertExists(t, filepath.Join(f.home, ".gemini", "config", "agents", "reviewer.md"))
+
+	// Remove rtk-mcp from SSOT so pi's only member in this plugin is now missing.
+	mcpMgr := mcp.NewManagerWithUserHome(f.project, f.home, f.mcpCatalog, f.clients)
+	if err := mcp.RemoveWithProjections(mcpMgr, f.layout.MCPCatalogFile(), "rtk-mcp", f.clients.IDsFor(client.CapabilityMCP)); err != nil {
+		t.Fatalf("RemoveWithProjections: %v", err)
+	}
+	f.reload()
+	mgr = f.manager()
+
+	// Disabling with explicit --client pi --client agy MUST still disable agy's
+	// remaining member and warn about pi's missing rtk-mcp instead of aborting!
+	res, err := mgr.Apply(ApplyRequest{
+		PluginID: "multi-client-partial-remove",
+		Clients:  []client.ID{client.Pi, client.Agy},
+		Enabled:  false,
+	})
+	if err != nil {
+		t.Fatalf("disable with explicit clients after partial SSOT removal failed: %v", err)
+	}
+	if !res.Changed {
+		t.Fatalf("expected Changed=true disabling agy, got %+v", res)
+	}
+	if len(res.Clients) != 1 || res.Clients[0] != client.Agy {
+		t.Fatalf("active clients = %v, want [agy]", res.Clients)
+	}
+	assertNotExists(t, filepath.Join(f.home, ".gemini", "config", "agents", "reviewer.md"))
+	foundMissingWarn := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "rtk-mcp") {
+			foundMissingWarn = true
+			break
+		}
+	}
+	if !foundMissingWarn {
+		t.Fatalf("expected missing SSOT warning for rtk-mcp, got %+v", res.Warnings)
+	}
+
+	// Passing an explicit client that was never compatible with the plugin must still fail.
+	if _, err := mgr.Apply(ApplyRequest{
+		PluginID: "multi-client-partial-remove",
+		Clients:  []client.ID{"cursor", client.Agy},
+		Enabled:  false,
+	}); err == nil || !strings.Contains(err.Error(), "cursor") {
+		t.Fatalf("expected incompatible explicit client error for cursor, got %v", err)
+	}
 }

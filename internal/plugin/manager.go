@@ -564,9 +564,7 @@ func (m Manager) inspectHookBundlesFor(plugins []Plugin, clientIDs []client.ID) 
 		if !ok || !def.Supports(client.CapabilityUserHooks) {
 			continue
 		}
-		if anyBundleSupportsAdapter(bundles, def.UserHooksAdapter) {
-			hookClients = append(hookClients, cid)
-		}
+		hookClients = append(hookClients, cid)
 	}
 	if len(hookClients) == 0 {
 		return nil, nil
@@ -583,15 +581,6 @@ func (m Manager) inspectHookBundlesFor(plugins []Plugin, clientIDs []client.ID) 
 		return nil, err
 	}
 	return hookStateSnapshot(states), nil
-}
-
-func anyBundleSupportsAdapter(bundles []hooks.Bundle, adapter client.UserHooksAdapter) bool {
-	for _, bundle := range bundles {
-		if bundle.Supports(adapter) {
-			return true
-		}
-	}
-	return false
 }
 
 func (m Manager) inspectWithHookStates(p Plugin, clientIDs []client.ID, hookStates hookStateSnapshot, siblings []Plugin) (Inspection, error) {

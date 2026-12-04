@@ -256,6 +256,49 @@ func TestSkillsDeleteRejectsVendorArchivedAndUnknown(t *testing.T) {
 	}
 }
 
+func TestSkillsDeleteRollsBackProjectionsWhenRemoveFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only directory does not fail removal for root")
+	}
+	resourceRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	if err := os.Mkdir(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sourcesRoot := filepath.Join(resourceRoot, "skills")
+	groupDir := filepath.Join(sourcesRoot, "local", "shared", "core")
+	skillDir := filepath.Join(groupDir, "alpha")
+	writeCLISkill(t, skillDir, "alpha")
+
+	base := []string{"--resources", resourceRoot, "--project", projectRoot}
+	if _, err := execute(t, append(base, "skills", "enable", "local-shared/core/alpha", "--client", "claude")...); err != nil {
+		t.Fatalf("enable alpha: %v", err)
+	}
+	projected := filepath.Join(projectRoot, ".claude", "skills", "alpha")
+	if _, err := os.Lstat(projected); err != nil {
+		t.Fatalf("expected projection %s before delete: %v", projected, err)
+	}
+
+	// Make parent groupDir read-only so deleting skillDir fails inside RetireAndRemove.
+	if err := os.Chmod(groupDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(groupDir, 0o755) })
+
+	if _, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha", "--yes")...); err == nil {
+		t.Fatal("expected skills delete to fail when SSOT parent directory is read-only")
+	}
+	// Retired projection MUST be rolled back intact!
+	target, err := os.Readlink(projected)
+	if err != nil {
+		t.Fatalf("retired projection was not rolled back after failed SSOT delete: %v", err)
+	}
+	if target != skillDir {
+		t.Fatalf("rolled-back projection target = %q, want %q", target, skillDir)
+	}
+}
+
 func TestSkillsDeleteRejectsPartialClientCleanup(t *testing.T) {
 	resourceRoot := t.TempDir()
 	projectRoot := t.TempDir()

@@ -3,7 +3,9 @@ package tui
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/catalog"
 	"github.com/est7/skills-switch-tui/internal/client"
 	"github.com/est7/skills-switch-tui/internal/hooks"
@@ -172,27 +174,96 @@ func cleanRegistryDir(dir string) string {
 	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(dir)))
 }
 
-// sharedSkillClients returns clientID along with every other registered client
-// that projects Skills into the same project or user target directory, so a
-// mutation through one client immediately refreshes shared-slot peers in the
-// TUI state cache.
-func (m *Model) sharedSkillClients(clientID client.ID) []client.ID {
+func canonicalDirOrClean(path string) string {
+	if path == "" {
+		return ""
+	}
+	if canon, err := atomicfile.CanonicalPath(path); err == nil {
+		return canon
+	}
+	return filepath.Clean(path)
+}
+
+func (m Model) skillTargetKeys(clientID client.ID) (projectKey, globalKey string) {
 	definition, ok := m.catalog.Clients.Definition(clientID)
 	if !ok {
+		return "", ""
+	}
+	if definition.ProjectSkillsDir != "" {
+		if m.project != "" {
+			if dir, err := m.catalog.Clients.TargetDir(m.project, clientID); err == nil {
+				projectKey = canonicalDirOrClean(dir)
+			}
+		} else {
+			projectKey = cleanRegistryDir(definition.ProjectSkillsDir)
+		}
+	}
+	if definition.UserSkillsDir != "" {
+		if m.userHome != "" {
+			if dir, err := m.catalog.Clients.UserSkillsTargetDir(m.userHome, clientID); err == nil {
+				globalKey = canonicalDirOrClean(dir)
+			}
+		} else {
+			globalKey = cleanRegistryDir(definition.UserSkillsDir)
+		}
+	}
+	return projectKey, globalKey
+}
+
+// sharedSkillClients returns clientID along with every other registered client
+// that projects Skills into the same canonical project or user target
+// directory (including symlinks and case-insensitive aliases), so a mutation
+// through one client immediately refreshes shared-slot peers in the TUI cache.
+func (m *Model) sharedSkillClients(clientID client.ID) []client.ID {
+	projectKey, globalKey := m.skillTargetKeys(clientID)
+	if projectKey == "" && globalKey == "" {
 		return []client.ID{clientID}
 	}
-	projectDir := cleanRegistryDir(definition.ProjectSkillsDir)
-	userDir := cleanRegistryDir(definition.UserSkillsDir)
 	peers := []client.ID{clientID}
 	for _, other := range m.catalog.Clients.Definitions() {
 		if other.ID == clientID {
 			continue
 		}
-		otherProjectDir := cleanRegistryDir(other.ProjectSkillsDir)
-		otherUserDir := cleanRegistryDir(other.UserSkillsDir)
-		if (projectDir != "" && projectDir == otherProjectDir) ||
-			(userDir != "" && userDir == otherUserDir) {
+		otherProjectKey, otherGlobalKey := m.skillTargetKeys(other.ID)
+		if (projectKey != "" && (projectKey == otherProjectKey || projectKey == otherGlobalKey)) ||
+			(globalKey != "" && (globalKey == otherGlobalKey || globalKey == otherProjectKey)) {
 			peers = append(peers, other.ID)
+		}
+	}
+	return peers
+}
+
+func (m Model) mcpTargetKeys(clientID client.ID) []string {
+	keys := make([]string, 0, 2)
+	for _, scope := range []mcp.Scope{mcp.ScopeProject, mcp.ScopeGlobal} {
+		if !m.mcpManager.SupportsScope(clientID, scope) {
+			continue
+		}
+		if path, _, err := m.mcpManager.TargetFile(clientID, scope); err == nil && path != "" {
+			keys = append(keys, canonicalDirOrClean(path))
+		}
+	}
+	return keys
+}
+
+func (m *Model) sharedMCPClients(clientID client.ID) []client.ID {
+	want := make(map[string]struct{}, 2)
+	for _, key := range m.mcpTargetKeys(clientID) {
+		want[key] = struct{}{}
+	}
+	if len(want) == 0 {
+		return []client.ID{clientID}
+	}
+	peers := []client.ID{clientID}
+	for _, otherID := range m.catalog.Clients.IDs() {
+		if otherID == clientID {
+			continue
+		}
+		for _, otherKey := range m.mcpTargetKeys(otherID) {
+			if _, match := want[otherKey]; match {
+				peers = append(peers, otherID)
+				break
+			}
 		}
 	}
 	return peers
@@ -211,7 +282,9 @@ func (m *Model) refreshMCPStates(names []string, clients []client.ID) {
 func (m *Model) refreshMCPOperationStates(operations []mcp.Operation) {
 	touched := make(map[mcpServerClientKey]struct{}, len(operations))
 	for _, operation := range operations {
-		touched[mcpServerClientKey{server: operation.Server, client: operation.Client}] = struct{}{}
+		for _, peer := range m.sharedMCPClients(operation.Client) {
+			touched[mcpServerClientKey{server: operation.Server, client: peer}] = struct{}{}
+		}
 	}
 	m.refreshMCPKeys(touched)
 }
@@ -239,21 +312,92 @@ func (m *Model) refreshUserResourceStates(resources []userresource.Resource, cli
 	m.refreshUserResourceKeys(touched)
 }
 
+type userResourceSlotKey struct {
+	dir  string
+	base string
+}
+
+func (m Model) userResourceSlot(descriptor userresource.Descriptor, res userresource.Resource, clientID client.ID, scope userresource.Scope) (userResourceSlotKey, bool) {
+	if !m.catalog.Clients.Supports(clientID, mustUserResourceCap(descriptor, scope)) {
+		return userResourceSlotKey{}, false
+	}
+	baseDir := m.project
+	if scope == userresource.ScopeGlobal {
+		baseDir = m.userHome
+	}
+	if baseDir == "" {
+		return userResourceSlotKey{}, false
+	}
+	targetDir, err := descriptor.TargetDirAt(m.catalog.Clients, baseDir, clientID, scope)
+	if err != nil {
+		return userResourceSlotKey{}, false
+	}
+	targetPath := filepath.Join(targetDir, res.RelativePath)
+	return userResourceSlotKey{
+		dir:  canonicalDirOrClean(filepath.Dir(targetPath)),
+		base: strings.ToLower(filepath.Base(targetPath)),
+	}, true
+}
+
+func mustUserResourceCap(descriptor userresource.Descriptor, scope userresource.Scope) client.Capability {
+	capNeeded, err := descriptor.CapabilityFor(scope)
+	if err != nil {
+		return ""
+	}
+	return capNeeded
+}
+
 func (m *Model) refreshUserResourceOperationStates(operations []userresource.Operation) {
 	touched := make(map[userResourceClientKey]userresource.Resource, len(operations))
+	slotsByKind := make(map[userresource.Kind]map[userResourceSlotKey]struct{})
+
 	for _, operation := range operations {
-		descriptor, err := userresource.Describe(operation.Resource.Kind)
+		kind := operation.Resource.Kind
+		descriptor, err := userresource.Describe(kind)
 		if err != nil {
-			key := userResourceClientKey{kind: operation.Resource.Kind, resource: operation.Resource.ID, client: operation.Client}
+			key := userResourceClientKey{kind: kind, resource: operation.Resource.ID, client: operation.Client}
 			touched[key] = operation.Resource
 			continue
 		}
-		// Refresh every registered client supporting this resource kind so peers
-		// sharing a physical target directory stay consistent with plugin state.
+		scope := operation.Scope
+		if scope == "" {
+			scope = descriptor.DefaultScope
+		}
+		if slot, ok := m.userResourceSlot(descriptor, operation.Resource, operation.Client, scope); ok {
+			if slotsByKind[kind] == nil {
+				slotsByKind[kind] = make(map[userResourceSlotKey]struct{})
+			}
+			slotsByKind[kind][slot] = struct{}{}
+		}
+		// Always refresh the toggled resource across all supporting clients.
 		for _, scopeTarget := range descriptor.Scopes {
 			for _, clientID := range m.catalog.Clients.IDsFor(scopeTarget.Capability) {
-				key := userResourceClientKey{kind: operation.Resource.Kind, resource: operation.Resource.ID, client: clientID}
+				key := userResourceClientKey{kind: kind, resource: operation.Resource.ID, client: clientID}
 				touched[key] = operation.Resource
+			}
+		}
+	}
+
+	// Refresh every resource (e.g. shared/foo.md vs claude-only/foo.md) whose
+	// target slot resolves to the same canonical parent directory + filename.
+	for kind, wantedSlots := range slotsByKind {
+		descriptor, err := userresource.Describe(kind)
+		if err != nil {
+			continue
+		}
+		set := m.userResourceSets[kind]
+		for _, res := range set.Catalog.Resources {
+			for _, scopeTarget := range descriptor.Scopes {
+				for _, clientID := range m.catalog.Clients.IDsFor(scopeTarget.Capability) {
+					slot, ok := m.userResourceSlot(descriptor, res, clientID, scopeTarget.Scope)
+					if !ok {
+						continue
+					}
+					if _, match := wantedSlots[slot]; match {
+						key := userResourceClientKey{kind: kind, resource: res.ID, client: clientID}
+						touched[key] = res
+					}
+				}
 			}
 		}
 	}

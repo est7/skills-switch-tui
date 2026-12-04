@@ -344,10 +344,9 @@ func newSkillDeleteCommand(options *rootOptions) *cobra.Command {
 			if len(clients) > 0 {
 				return errors.New("--client cannot limit cleanup when deleting a shared provider; omit it to retire every projection")
 			}
-			if err := runtime.projection.Apply(runtime.projection.DisableEverywhere(plan.skills)); err != nil {
-				return err
-			}
-			if err := catalog.RemoveLocalResource(runtime.catalog.Root, plan.path); err != nil {
+			if err := runtime.projection.RetireAndRemove(runtime.projection.DisableEverywhere(plan.skills), plan.path, func() error {
+				return catalog.RemoveLocalResource(runtime.catalog.Root, plan.path)
+			}); err != nil {
 				return err
 			}
 			if outputJSON {

@@ -137,11 +137,11 @@ func newListCommand(options *rootOptions) *cobra.Command {
 		Short: "List catalog skills and their current project state",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			runtime, err := loadRuntime(options)
+			scope, err := parseSkillScope(rawScope)
 			if err != nil {
 				return err
 			}
-			scope, err := parseSkillScope(rawScope)
+			runtime, err := loadRuntimeWithProjectRequired(options, scope == projection.ScopeProject)
 			if err != nil {
 				return err
 			}
@@ -204,7 +204,7 @@ func newEnableCommand(options *rootOptions, enabled bool) *cobra.Command {
 				}
 				return errors.New(translator.Text(i18n.SelectExactlyOne))
 			}
-			runtime, err := loadRuntime(options)
+			runtime, err := loadRuntimeWithProjectRequired(options, scope == projection.ScopeProject)
 			if err != nil {
 				return err
 			}
@@ -352,18 +352,15 @@ func skillClientIDs(registry client.Registry, scope projection.Scope) []client.I
 }
 
 func loadRuntime(options *rootOptions) (runtime, error) {
+	return loadRuntimeWithProjectRequired(options, true)
+}
+
+func loadRuntimeWithProjectRequired(options *rootOptions, requireProject bool) (runtime, error) {
 	base, err := loadCatalogRuntime(options)
 	if err != nil {
 		return runtime{}, err
 	}
-	start := options.projectRoot
-	if start == "" {
-		start, err = os.Getwd()
-		if err != nil {
-			return runtime{}, fmt.Errorf("get current directory: %w", err)
-		}
-	}
-	projectRoot, err := project.FindRoot(start)
+	projectRoot, err := resolveProjectRoot(options.projectRoot, requireProject)
 	if err != nil {
 		return runtime{}, err
 	}

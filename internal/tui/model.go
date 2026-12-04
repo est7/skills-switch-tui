@@ -1189,9 +1189,13 @@ func (m Model) peerGloballyLocked(clientID client.ID, peerState func(client.ID) 
 	if !ok || definition.ProjectSkillsDir == "" {
 		return false
 	}
-	targetDir := cleanRegistryDir(definition.ProjectSkillsDir)
+	targetDir, _ := m.skillTargetKeys(clientID)
+	if targetDir == "" {
+		return false
+	}
 	for _, other := range m.catalog.Clients.Definitions() {
-		if other.ID == clientID || cleanRegistryDir(other.ProjectSkillsDir) != targetDir {
+		otherProjectKey, _ := m.skillTargetKeys(other.ID)
+		if other.ID == clientID || otherProjectKey != targetDir {
 			continue
 		}
 		if peerState(other.ID) == projection.StateGlobal {

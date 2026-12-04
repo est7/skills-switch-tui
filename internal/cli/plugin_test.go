@@ -471,5 +471,109 @@ resources:
 	}
 }
 
+func TestDoctorJSONReportsEmptyCatalogMalformedMCPAndUserResourceErrorsAndContinues(t *testing.T) {
+	userHome := t.TempDir()
+	projectRoot := t.TempDir()
+	resourceRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	if err := os.MkdirAll(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(resourceRoot, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Empty MCP catalog + malformed global configs (including symlinked project .codex -> ~/.codex).
+	writePluginTestFile(t, filepath.Join(resourceRoot, "mcp", "mcp.json"), `{"mcpServers":{}}`)
+	claudeGlobal := filepath.Join(userHome, ".claude.json")
+	writePluginTestFile(t, claudeGlobal, `{"mcpServers": null}`)
+	codexGlobalDir := filepath.Join(userHome, ".codex")
+	codexGlobal := filepath.Join(codexGlobalDir, "config.toml")
+	writePluginTestFile(t, codexGlobal, "mcp_servers = \"bad\"\n")
+	if err := os.Symlink(codexGlobalDir, filepath.Join(projectRoot, ".codex")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Project command directory symlinked outside projectRoot triggers a
+	// userresource confinement error during StateAt, which must NOT abort doctor
+	// before plugins are validated.
+	if err := os.MkdirAll(filepath.Join(projectRoot, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(projectRoot, ".claude", "commands")); err != nil {
+		t.Fatal(err)
+	}
+	writePluginTestFile(t, filepath.Join(resourceRoot, "commands", "shared", "build.md"), "# build\n")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "broken-ref.yaml"), `version: 1
+id: broken-ref
+resources:
+  skills:
+    - id: local-shared/missing/nope
+      scope: global
+`)
+
+	out, err := execute(t, "--resources", resourceRoot, "--project", projectRoot, "doctor", "--json")
+	if err == nil {
+		t.Fatal("expected doctor to exit non-zero when issues exist")
+	}
+	doc := decodeJSON[doctorOutput](t, out)
+	if doc.Healthy {
+		t.Fatalf("expected healthy=false, got %+v", doc)
+	}
+
+	var invalidMCPPaths []string
+	foundCommandInvalid := false
+	foundPluginInvalid := false
+	for _, issue := range doc.Issues {
+		if issue.Kind == "mcp" && issue.State == "invalid" {
+			invalidMCPPaths = append(invalidMCPPaths, issue.Path)
+		}
+		if issue.Kind == "command" && issue.Resource == "shared/build.md" && issue.Client == "claude" && issue.State == "invalid" {
+			foundCommandInvalid = true
+		}
+		if issue.Kind == "plugin" && issue.Resource == "broken-ref" && issue.State == "invalid" {
+			foundPluginInvalid = true
+		}
+	}
+	if len(invalidMCPPaths) != 2 {
+		t.Fatalf("expected 2 deduplicated invalid MCP issues (claude global + codex global), got %v (all issues: %+v)", invalidMCPPaths, doc.Issues)
+	}
+	if !foundCommandInvalid {
+		t.Fatalf("doctor did not record userresource confinement error as invalid issue; issues=%+v", doc.Issues)
+	}
+	if !foundPluginInvalid {
+		t.Fatalf("doctor aborted before validating plugins; issues=%+v", doc.Issues)
+	}
+}
+
+func TestSkillsListGlobalWithValidNonGitProjectFlag(t *testing.T) {
+	userHome := t.TempDir()
+	resourceRoot := t.TempDir()
+	nonGitDir := t.TempDir()
+	missingDir := filepath.Join(nonGitDir, "missing")
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	writeCLISkill(t, filepath.Join(resourceRoot, "skills", "local", "shared", "core", "alpha"), "alpha")
+
+	out, err := execute(t, "--resources", resourceRoot, "--project", nonGitDir, "skills", "list", "--scope", "global", "--json")
+	if err != nil {
+		t.Fatalf("skills list --scope global --project <non-git-dir> --json failed: %v\n%s", err, out)
+	}
+	listed := decodeJSON[listOutput](t, out)
+	if listed.Project != "" || listed.Scope != "global" || len(listed.Skills) != 1 || listed.Skills[0].ID != "local-shared/core/alpha" {
+		t.Fatalf("unexpected skills list output: %+v", listed)
+	}
+
+	if _, err := execute(t, "--resources", resourceRoot, "--project", missingDir, "skills", "list", "--scope", "global", "--json"); err == nil {
+		t.Fatal("expected error for non-existent --project on skills list --scope global")
+	}
+	if _, err := execute(t, "--resources", resourceRoot, "--project", nonGitDir, "skills", "list", "--scope", "project", "--json"); err == nil {
+		t.Fatal("expected error for non-git --project on skills list --scope project")
+	}
+}
+
 // Keep unused import check satisfied if hooks.IndexShift is referenced in assertions.
 var _ hooks.IndexShift

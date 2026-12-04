@@ -8,6 +8,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/catalog"
 	"github.com/est7/skills-switch-tui/internal/client"
 	"github.com/est7/skills-switch-tui/internal/hooks"
@@ -406,12 +407,26 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 		scope  mcp.Scope
 	}
 	mcpErrs := make(map[mcpErrKey]string)
-	recordMCPErr := func(clientID client.ID, scope mcp.Scope, stateErr error) {
+	invalidMCPPaths := make(map[string]bool)
+	canonicalPathKey := func(path string) string {
+		if path == "" {
+			return ""
+		}
+		if canon, err := atomicfile.CanonicalPath(path); err == nil {
+			return canon
+		}
+		return filepath.Clean(path)
+	}
+	recordMCPErr := func(clientID client.ID, scope mcp.Scope, targetPath string, stateErr error) {
 		key := mcpErrKey{client: clientID, scope: scope}
 		if _, seen := mcpErrs[key]; seen {
 			return
 		}
+		if targetPath == "" {
+			targetPath, _, _ = runtime.mcpManager.TargetFile(clientID, scope)
+		}
 		errMsg := stateErr.Error()
+		mcpErrs[key] = errMsg
 		// Project-scope StateAt also inspects global config for mutual-exclusion/
 		// duplicate checks; avoid reporting an already-recorded global parse error
 		// a second time under project scope (the server name inside the error text
@@ -424,11 +439,16 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				}
 			}
 		}
-		mcpErrs[key] = errMsg
-		path, _, _ := runtime.mcpManager.TargetFile(clientID, scope)
+		canonKey := canonicalPathKey(targetPath)
+		if canonKey != "" && invalidMCPPaths[canonKey] {
+			return
+		}
+		if canonKey != "" {
+			invalidMCPPaths[canonKey] = true
+		}
 		resource := "config"
-		if path != "" {
-			resource = filepath.Base(path)
+		if targetPath != "" {
+			resource = filepath.Base(targetPath)
 		}
 		result.Healthy = false
 		result.Issues = append(result.Issues, doctorIssue{
@@ -437,9 +457,21 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 			Client:   string(clientID),
 			Scope:    string(scope),
 			State:    "invalid",
-			Path:     path,
+			Path:     targetPath,
 			Detail:   errMsg,
 		})
+	}
+	// Independently validate each client's global and project MCP configs so
+	// malformed configs are reported even when the MCP catalog is empty.
+	for _, clientID := range runtime.catalog.Clients.IDsFor(client.CapabilityMCP) {
+		for _, scope := range []mcp.Scope{mcp.ScopeGlobal, mcp.ScopeProject} {
+			if !runtime.mcpManager.SupportsScope(clientID, scope) {
+				continue
+			}
+			if path, valErr := runtime.mcpManager.ValidateConfig(clientID, scope); valErr != nil {
+				recordMCPErr(clientID, scope, path, valErr)
+			}
+		}
 	}
 	for _, name := range runtime.mcpCatalog.Names() {
 		server, _ := runtime.mcpCatalog.Server(name)
@@ -455,11 +487,11 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				if _, failed := mcpErrs[mcpErrKey{client: clientID, scope: mcp.ScopeGlobal}]; !failed {
 					state, err := runtime.mcpManager.StateAt(name, clientID, mcp.ScopeGlobal)
 					if err != nil {
-						recordMCPErr(clientID, mcp.ScopeGlobal, err)
+						recordMCPErr(clientID, mcp.ScopeGlobal, "", err)
 					} else if state == mcp.StateConflict {
-						path, _, err := runtime.mcpManager.TargetFile(clientID, mcp.ScopeGlobal)
-						if err != nil {
-							return doctorOutput{}, err
+						path, _, pathErr := runtime.mcpManager.TargetFile(clientID, mcp.ScopeGlobal)
+						if pathErr != nil {
+							path = ""
 						}
 						result.Healthy = false
 						result.Issues = append(result.Issues, doctorIssue{
@@ -477,11 +509,11 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				if _, failed := mcpErrs[mcpErrKey{client: clientID, scope: mcp.ScopeProject}]; !failed {
 					state, err := runtime.mcpManager.StateAt(name, clientID, mcp.ScopeProject)
 					if err != nil {
-						recordMCPErr(clientID, mcp.ScopeProject, err)
+						recordMCPErr(clientID, mcp.ScopeProject, "", err)
 					} else if state == mcp.StateConflict || state == mcp.StateDuplicate {
-						path, _, err := runtime.mcpManager.TargetFile(clientID, mcp.ScopeProject)
-						if err != nil {
-							return doctorOutput{}, err
+						path, _, pathErr := runtime.mcpManager.TargetFile(clientID, mcp.ScopeProject)
+						if pathErr != nil {
+							path = ""
 						}
 						result.Healthy = false
 						result.Issues = append(result.Issues, doctorIssue{
@@ -500,14 +532,27 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 	for _, group := range runtime.prompts.Groups {
 		state, err := runtime.promptMgr.State(group)
 		if err != nil {
-			return doctorOutput{}, err
+			path, pathErr := runtime.catalog.Clients.UserPromptTargetDir(runtime.userHome, group.Client)
+			if pathErr != nil {
+				path = ""
+			}
+			result.Healthy = false
+			result.Issues = append(result.Issues, doctorIssue{
+				Kind:     "system-prompt",
+				Resource: group.ID,
+				Client:   string(group.Client),
+				State:    "invalid",
+				Path:     path,
+				Detail:   err.Error(),
+			})
+			continue
 		}
 		if state != systemprompt.StatePartial && state != systemprompt.StateConflict && state != systemprompt.StateBroken && state != systemprompt.StateStale {
 			continue
 		}
-		path, err := runtime.catalog.Clients.UserPromptTargetDir(runtime.userHome, group.Client)
-		if err != nil {
-			return doctorOutput{}, err
+		path, pathErr := runtime.catalog.Clients.UserPromptTargetDir(runtime.userHome, group.Client)
+		if pathErr != nil {
+			path = ""
 		}
 		result.Healthy = false
 		result.Issues = append(result.Issues, doctorIssue{Kind: "system-prompt", Resource: group.ID, Client: string(group.Client), State: string(state), Path: path})
@@ -519,14 +564,28 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				for _, clientID := range runtime.catalog.Clients.IDsFor(scopeTarget.Capability) {
 					state, err := managed.manager.StateAt(resource, clientID, scopeTarget.Scope)
 					if err != nil {
-						return doctorOutput{}, err
+						path, pathErr := managed.manager.TargetPathAt(resource, clientID, scopeTarget.Scope)
+						if pathErr != nil {
+							path = ""
+						}
+						result.Healthy = false
+						result.Issues = append(result.Issues, doctorIssue{
+							Kind:     string(descriptor.Kind),
+							Resource: resource.ID,
+							Client:   string(clientID),
+							Scope:    string(scopeTarget.Scope),
+							State:    "invalid",
+							Path:     path,
+							Detail:   err.Error(),
+						})
+						continue
 					}
 					if state != userresource.StateConflict && state != userresource.StateBroken {
 						continue
 					}
-					path, err := managed.manager.TargetPathAt(resource, clientID, scopeTarget.Scope)
-					if err != nil {
-						return doctorOutput{}, err
+					path, pathErr := managed.manager.TargetPathAt(resource, clientID, scopeTarget.Scope)
+					if pathErr != nil {
+						path = ""
 					}
 					result.Healthy = false
 					result.Issues = append(result.Issues, doctorIssue{

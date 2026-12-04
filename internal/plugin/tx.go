@@ -73,6 +73,7 @@ type txStep interface {
 	Apply() error
 	Rollback() error
 	Finalize() []string
+	Close() error
 }
 
 type mcpTxStep struct {
@@ -85,6 +86,7 @@ func (s mcpTxStep) Verify() error      { return s.prepared.Verify() }
 func (s mcpTxStep) Apply() error       { return s.prepared.Apply() }
 func (s mcpTxStep) Rollback() error    { return s.prepared.Rollback() }
 func (s mcpTxStep) Finalize() []string { return nil }
+func (s mcpTxStep) Close() error       { return nil }
 
 type hooksTxStep struct {
 	prepared *hooks.PreparedApply
@@ -96,6 +98,7 @@ func (s hooksTxStep) Verify() error      { return s.prepared.Verify() }
 func (s hooksTxStep) Apply() error       { return s.prepared.Apply() }
 func (s hooksTxStep) Rollback() error    { return s.prepared.Rollback() }
 func (s hooksTxStep) Finalize() []string { return s.prepared.Finalize() }
+func (s hooksTxStep) Close() error       { return nil }
 
 type skillsTxStep struct {
 	prepared *projection.PreparedApply
@@ -112,18 +115,25 @@ func (s skillsTxStep) Finalize() []string {
 	}
 	return nil
 }
+func (s skillsTxStep) Close() error { return nil }
 
 type userResourceTxStep struct {
 	name     string
 	prepared *userresource.PreparedApply
 }
 
-func (s userResourceTxStep) Name() string       { return s.name }
-func (s userResourceTxStep) Changed() bool      { return s.prepared.Changed() }
-func (s userResourceTxStep) Verify() error      { return s.prepared.Verify() }
-func (s userResourceTxStep) Apply() error       { return s.prepared.Apply() }
-func (s userResourceTxStep) Rollback() error    { return s.prepared.Rollback() }
-func (s userResourceTxStep) Finalize() []string { return nil }
+func (s userResourceTxStep) Name() string    { return s.name }
+func (s userResourceTxStep) Changed() bool   { return s.prepared.Changed() }
+func (s userResourceTxStep) Verify() error   { return s.prepared.Verify() }
+func (s userResourceTxStep) Apply() error    { return s.prepared.Apply() }
+func (s userResourceTxStep) Rollback() error { return s.prepared.Rollback() }
+func (s userResourceTxStep) Finalize() []string {
+	if err := s.prepared.Finalize(); err != nil {
+		return []string{fmt.Sprintf("cleanup %s root handles: %v", s.name, err)}
+	}
+	return nil
+}
+func (s userResourceTxStep) Close() error { return s.prepared.Close() }
 
 // Apply executes a composite plugin enable or disable across all applicable
 // subsystems in one locked, preflighted, reversible two-phase transaction.
@@ -228,39 +238,32 @@ func (m Manager) collectLockTargets(p Plugin, clientIDs []client.ID, enabled boo
 	}
 
 	mcpOps := make([]mcp.Operation, 0)
+	skillOps := make([]projection.Operation, 0)
 	for _, member := range p.Members {
 		if !enabled && !m.memberExists(member) {
 			continue
 		}
 		switch member.Kind {
 		case KindSkill:
+			skill, ok := m.skills.Skill(member.ID)
+			if !ok {
+				continue
+			}
 			projScope := toProjectionScope(member.Scope)
 			capNeeded := client.CapabilityProjectSkills
 			if member.Scope == ScopeGlobal {
 				capNeeded = client.CapabilityGlobalSkills
 			}
 			for _, cid := range clientIDs {
-				if !m.clients.Supports(cid, capNeeded) {
+				if !m.clients.Supports(cid, capNeeded) || !m.projection.SupportsScope(cid, projScope) {
 					continue
 				}
-				if dir, err := m.skillDir(cid, projScope); err == nil {
-					add(dir)
-				}
-				if enabled && projScope == projection.ScopeGlobal && m.projection.SupportsScope(cid, projection.ScopeProject) {
-					if projectDir, err := m.clients.TargetDir(m.projectRoot, cid); err == nil {
-						add(projectDir)
-					}
-				}
-				if enabled && projScope == projection.ScopeProject && m.projection.SupportsScope(cid, projection.ScopeGlobal) {
-					if globalDir, err := m.clients.UserSkillsTargetDir(m.userHome, cid); err == nil {
-						add(globalDir)
-					}
-				}
-				if enabled && projScope == projection.ScopeProject {
-					if mode, err := m.clients.ProjectSkillsMode(cid); err == nil && mode == client.SkillModeCopy {
-						m.collectSharedSkillPeerGlobalDirs(cid, add)
-					}
-				}
+				skillOps = append(skillOps, projection.Operation{
+					Skills:  []catalog.Skill{skill},
+					Client:  cid,
+					Enabled: enabled,
+					Scope:   projScope,
+				})
 			}
 
 		case KindMCP:
@@ -282,13 +285,15 @@ func (m Manager) collectLockTargets(p Plugin, clientIDs []client.ID, enabled boo
 			}
 
 		case KindHookBundle:
-			bundle, ok := m.hookBundles[member.ID]
-			if !ok {
+			if _, ok := m.hookBundles[member.ID]; !ok {
 				continue
 			}
+			// Lock all CapabilityUserHooks targets (not only bundle-supported
+			// adapters) so rogue-projection checks during inspectHookBundlesFor
+			// serialize with concurrent hook bundle writes.
 			for _, cid := range clientIDs {
 				def, hasDef := m.clients.Definition(cid)
-				if !hasDef || !def.Supports(client.CapabilityUserHooks) || !bundle.Supports(def.UserHooksAdapter) {
+				if !hasDef || !def.Supports(client.CapabilityUserHooks) {
 					continue
 				}
 				if target, _, err := m.clients.UserHooks(m.userHome, cid); err == nil {
@@ -322,6 +327,13 @@ func (m Manager) collectLockTargets(p Plugin, clientIDs []client.ID, enabled boo
 		}
 	}
 
+	if len(skillOps) > 0 {
+		skillPaths, err := m.projection.LockPathsForOps(skillOps)
+		if err != nil {
+			return nil, err
+		}
+		paths = append(paths, skillPaths...)
+	}
 	if len(mcpOps) > 0 {
 		mcpPaths, err := m.mcpManager.TargetPathsForOps(mcpOps)
 		if err != nil {
@@ -330,13 +342,6 @@ func (m Manager) collectLockTargets(p Plugin, clientIDs []client.ID, enabled boo
 		paths = append(paths, mcpPaths...)
 	}
 	return paths, nil
-}
-
-func (m Manager) skillDir(cid client.ID, scope projection.Scope) (string, error) {
-	if scope == projection.ScopeGlobal {
-		return m.clients.UserSkillsTargetDir(m.userHome, cid)
-	}
-	return m.clients.TargetDir(m.projectRoot, cid)
 }
 
 func (m Manager) memberExists(member Member) bool {
@@ -355,36 +360,6 @@ func (m Manager) memberExists(member Member) bool {
 		return ok
 	default:
 		return false
-	}
-}
-
-func (m Manager) collectSharedSkillPeerGlobalDirs(cid client.ID, add func(string)) {
-	if m.projectRoot == "" || m.userHome == "" {
-		return
-	}
-	targetDir, err := m.clients.TargetDir(m.projectRoot, cid)
-	if err != nil {
-		return
-	}
-	want, err := atomicfile.CanonicalPath(targetDir)
-	if err != nil {
-		return
-	}
-	for _, peer := range m.clients.IDsFor(client.CapabilityProjectSkills) {
-		if peer == cid || !m.projection.SupportsScope(peer, projection.ScopeGlobal) {
-			continue
-		}
-		peerDir, err := m.clients.TargetDir(m.projectRoot, peer)
-		if err != nil {
-			continue
-		}
-		peerCanonical, err := atomicfile.CanonicalPath(peerDir)
-		if err != nil || peerCanonical != want {
-			continue
-		}
-		if peerGlobalDir, err := m.clients.UserSkillsTargetDir(m.userHome, peer); err == nil {
-			add(peerGlobalDir)
-		}
 	}
 }
 
@@ -432,6 +407,13 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 	var commandsPrepared *userresource.PreparedApply
 	var agentsPrepared *userresource.PreparedApply
 	var outputStylesPrepared *userresource.PreparedApply
+	defer func() {
+		for _, prepared := range []*userresource.PreparedApply{projectHooksPrepared, commandsPrepared, agentsPrepared, outputStylesPrepared} {
+			if prepared != nil {
+				_ = prepared.Close()
+			}
+		}
+	}()
 
 	if len(batches.mcpOps) > 0 {
 		var prepErr error
@@ -527,8 +509,9 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 		return ApplyResult{}, err
 	}
 
-	// Reconcile hook-bundle changed flags with hooks.BundleManager's exact plan.
+	// Reconcile per-op changed flags with exact subsystem plans.
 	applyHookChangedFlags(batches.operations, hooksResult)
+	m.applySkillChangedFlags(batches.operations, skillsPrepared, inspection)
 	changed := computeChanged(steps)
 
 	shifts := hooksResult.Shifts
@@ -621,6 +604,7 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 	seenMissing := make(map[string]struct{})
 	for _, cid := range candidateClients {
 		applicableCount := 0
+		missingApplicableCount := 0
 		clientSkipped := make([]SkippedItem, 0)
 
 		for _, mi := range inspection.Resources {
@@ -628,6 +612,9 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 				// Reachable on disable when a referenced SSOT resource was removed
 				// after the plugin was enabled; skip it with a warning so remaining
 				// members still disable cleanly.
+				if mi.Clients[cid].Applicable {
+					missingApplicableCount++
+				}
 				missingKey := fmt.Sprintf("%s:%s", mi.Kind, mi.ID)
 				if _, seen := seenMissing[missingKey]; !seen {
 					seenMissing[missingKey] = struct{}{}
@@ -733,10 +720,7 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 		}
 
 		if applicableCount == 0 {
-			if explicitClients {
-				if len(missingWarnings) > 0 {
-					return plannedBatches{}, fmt.Errorf("plugin %s has no disableable resources for client %s (%s)", p.ID, cid, strings.Join(missingWarnings, "; "))
-				}
+			if explicitClients && missingApplicableCount == 0 {
 				return plannedBatches{}, fmt.Errorf("plugin %s has no resources compatible with client %s", p.ID, cid)
 			}
 			batches.skipped = append(batches.skipped, clientSkipped...)
@@ -884,6 +868,57 @@ func applyHookChangedFlags(ops []OperationResult, hooksResult hooks.ApplyResult)
 	}
 }
 
+func (m Manager) applySkillChangedFlags(ops []OperationResult, skillsPrepared *projection.PreparedApply, inspection Inspection) {
+	if skillsPrepared == nil {
+		return
+	}
+	type memberClientKey struct {
+		id     string
+		scope  Scope
+		client client.ID
+	}
+	views := make(map[memberClientKey]MemberClientView)
+	for _, mi := range inspection.Resources {
+		if mi.Kind != KindSkill {
+			continue
+		}
+		for cid, view := range mi.Clients {
+			views[memberClientKey{id: mi.ID, scope: mi.Scope, client: cid}] = view
+		}
+	}
+	for index := range ops {
+		op := ops[index]
+		if op.Kind != KindSkill {
+			continue
+		}
+		skill, ok := m.skills.Skill(op.ID)
+		if !ok {
+			continue
+		}
+		scope := toProjectionScope(op.Scope)
+		targetPath, err := m.projection.TargetPathAt(skill, op.Client, scope)
+		if err != nil {
+			continue
+		}
+		if op.Enabled {
+			mutated := skillsPrepared.MutatesPath(targetPath)
+			if !mutated && op.Scope == ScopeGlobal && m.projection.SupportsScope(op.Client, projection.ScopeProject) {
+				if projectPath, projErr := m.projection.TargetPathAt(skill, op.Client, projection.ScopeProject); projErr == nil {
+					mutated = skillsPrepared.MutatesPath(projectPath)
+				}
+			}
+			ops[index].Changed = mutated
+			continue
+		}
+		view := views[memberClientKey{id: op.ID, scope: op.Scope, client: op.Client}]
+		if view.State == StateDisabled && !view.duplicate {
+			ops[index].Changed = false
+			continue
+		}
+		ops[index].Changed = skillsPrepared.MutatesPath(targetPath)
+	}
+}
+
 func computeChanged(steps []txStep) bool {
 	for _, step := range steps {
 		if step.Changed() {
@@ -986,6 +1021,16 @@ func (m Manager) sharedDisableWarnings(target Plugin, ops []OperationResult, exi
 						warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects enabled plugin %s", member.Kind, member.ID, member.Scope, cid, sibling.ID))
 					case StatePartial:
 						warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects partially enabled plugin %s", member.Kind, member.ID, member.Scope, cid, sibling.ID))
+					case StateStale, StateBroken:
+						if siblingInspection.Summaries[cid].Enabled > 0 {
+							warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects partially enabled plugin %s", member.Kind, member.ID, member.Scope, cid, sibling.ID))
+						} else {
+							warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects %s plugin %s", member.Kind, member.ID, member.Scope, cid, state, sibling.ID))
+						}
+					default:
+						if siblingInspection.Summaries[cid].Enabled > 0 {
+							warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects partially enabled plugin %s", member.Kind, member.ID, member.Scope, cid, sibling.ID))
+						}
 					}
 					continue
 				}

@@ -389,3 +389,144 @@ resources:
 		}
 	}
 }
+
+func TestTUISingleResourceCacheRefreshesAliasedSkillsMCPAndSameSlotUserResources(t *testing.T) {
+	resourcesRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+
+	writeSkill(t, filepath.Join(resourcesRoot, "skills", "local", "shared", "core", "alpha"), "alpha")
+	mcpPath := filepath.Join(resourcesRoot, "mcp", "mcp.json")
+	writePluginFixtureFile(t, mcpPath, `{"mcpServers":{"docs":{"type":"http","url":"https://mcp.example.com/mcp"}}}`)
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "commands", "shared", "build.md"), "# shared build\n")
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "commands", "alpha-only", "build.md"), "# alpha-only build\n")
+
+	// Symlink beta's project skills and global MCP directory onto alpha's so
+	// raw paths differ while canonical targets match.
+	alphaSkillsDir := filepath.Join(projectRoot, ".alpha", "skills")
+	betaDir := filepath.Join(projectRoot, ".beta")
+	if err := os.MkdirAll(alphaSkillsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(betaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(alphaSkillsDir, filepath.Join(betaDir, "skills")); err != nil {
+		t.Fatal(err)
+	}
+	sharedMCPDir := filepath.Join(userHome, ".shared-mcp")
+	if err := os.MkdirAll(sharedMCPDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(sharedMCPDir, "mcp.json"), filepath.Join(userHome, ".alpha-mcp.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(sharedMCPDir, "mcp.json"), filepath.Join(userHome, ".beta-mcp.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		"alpha": {
+			ProjectSkillsDir:   ".alpha/skills",
+			UserMCPFile:        ".alpha-mcp.json",
+			UserMCPFormat:      client.MCPPiJSON,
+			ProjectCommandsDir: ".alpha/commands",
+		},
+		"beta": {
+			ProjectSkillsDir:   ".beta/skills",
+			UserMCPFile:        ".beta-mcp.json",
+			UserMCPFormat:      client.MCPPiJSON,
+			ProjectCommandsDir: ".beta/commands",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := catalog.Load(filepath.Join(resourcesRoot, "skills"), registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpCatalog, err := mcp.LoadCatalog(mcpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userResources := make(map[userresource.Kind]UserResourceSet)
+	for _, descriptor := range userresource.Descriptors() {
+		cat, err := userresource.Discover(filepath.Join(resourcesRoot, descriptor.Directory), descriptor.Kind, registry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		userResources[descriptor.Kind] = UserResourceSet{
+			Catalog: cat,
+			Manager: userresource.NewManager(projectRoot, userHome, registry),
+		}
+	}
+
+	model := NewModel(loaded, projectRoot, projection.NewWithUserHome(projectRoot, userHome, loaded), nil, i18n.New(i18n.English), Resources{
+		MCPCatalog:    mcpCatalog,
+		MCPManager:    mcp.NewManagerWithUserHome(projectRoot, userHome, mcpCatalog, registry),
+		UserResources: userResources,
+		UserHome:      userHome,
+	})
+
+	skill, _ := loaded.Skill("local-shared/core/alpha")
+	sharedCmd, _ := userResources[userresource.KindCommand].Catalog.Resource("shared/build.md")
+	alphaCmd, _ := userResources[userresource.KindCommand].Catalog.Resource("alpha-only/build.md")
+
+	// 1. Symlinked Skill peer refresh.
+	model = switchToTab(model, tabSkills)
+	model = selectClient(model, "alpha")
+	model.cursor = 0 // source row ("local-shared/core")
+	model.toggleSelection()
+	if model.err != nil {
+		t.Fatalf("toggle skill on alpha: %v", model.err)
+	}
+	if st, err := model.skillState(skill, "beta"); err != nil || st != projection.StateEnabled {
+		t.Fatalf("symlinked skill peer beta = %q (err=%v), want enabled", st, err)
+	}
+	model.toggleSelection()
+	if st, err := model.skillState(skill, "beta"); err != nil || st != projection.StateDisabled {
+		t.Fatalf("symlinked skill peer beta after disable = %q (err=%v), want disabled", st, err)
+	}
+
+	// 2. Symlink-aliased MCP peer refresh.
+	model = switchToTab(model, tabMCP)
+	model.mcpScope = mcp.ScopeGlobal
+	model = selectClient(model, "alpha")
+	model.cursor = 0
+	model.toggleMCPSelection()
+	if model.err != nil {
+		t.Fatalf("toggle mcp on alpha: %v", model.err)
+	}
+	if st, err := model.mcpState("docs", "beta"); err != nil || st != mcp.StateEnabled {
+		t.Fatalf("aliased MCP peer beta = %q (err=%v), want enabled", st, err)
+	}
+	model.toggleMCPSelection()
+	if st, err := model.mcpState("docs", "beta"); err != nil || st != mcp.StateDisabled {
+		t.Fatalf("aliased MCP peer beta after disable = %q (err=%v), want disabled", st, err)
+	}
+
+	// 3. Same-slot userresource conflict peer (alpha-only/build.md vs shared/build.md).
+	model = switchToTab(model, tabCommands)
+	model = selectClient(model, "alpha")
+	resources := model.userResources()
+	var sharedIndex int
+	for idx, res := range resources {
+		if res.ID == sharedCmd.ID {
+			sharedIndex = idx
+			break
+		}
+	}
+	model.cursor = sharedIndex
+	model.toggleUserResourceSelection()
+	if model.err != nil {
+		t.Fatalf("toggle shared command on alpha: %v", model.err)
+	}
+	if st, err := model.userResourceState(alphaCmd, "alpha"); err != nil || st != userresource.StateConflict {
+		t.Fatalf("same-slot command alpha-only/build.md on alpha = %q (err=%v), want conflict", st, err)
+	}
+	model.toggleUserResourceSelection()
+	if st, err := model.userResourceState(alphaCmd, "alpha"); err != nil || st != userresource.StateDisabled {
+		t.Fatalf("same-slot command alpha-only/build.md on alpha after disable = %q (err=%v), want disabled", st, err)
+	}
+}
