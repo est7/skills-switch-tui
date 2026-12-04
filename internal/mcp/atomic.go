@@ -9,16 +9,34 @@ import (
 	"github.com/est7/skills-switch-tui/internal/atomicfile"
 )
 
+func expectPlanState(plan *filePlan, exists bool, data []byte, mode os.FileMode) error {
+	resolved, err := atomicfile.Resolve(plan.requestedPath)
+	if err != nil {
+		return err
+	}
+	if resolved != plan.resolvedPath {
+		return fmt.Errorf("it now leads to %s, not %s", resolved, plan.resolvedPath)
+	}
+	current, currentExists, currentMode, err := atomicfile.Read(resolved)
+	switch {
+	case err != nil:
+		return err
+	case currentExists != exists:
+		return errors.New("it was created or removed")
+	case !bytes.Equal(current, data):
+		return errors.New("its content differs")
+	case exists && currentMode != mode.Perm():
+		return fmt.Errorf("its mode is %v, not %v", currentMode, mode.Perm())
+	}
+	return nil
+}
+
 func verifyUnchanged(plan *filePlan) error {
 	if !plan.changed && !plan.verifyOnly {
 		return nil
 	}
-	current, exists, _, err := atomicfile.Read(plan.resolvedPath)
-	if err != nil {
-		return fmt.Errorf("recheck MCP config %s: %w", plan.requestedPath, err)
-	}
-	if exists != plan.existed || !bytes.Equal(current, plan.original) {
-		return fmt.Errorf("MCP config changed during operation: %s", plan.requestedPath)
+	if err := expectPlanState(plan, plan.existed, plan.original, plan.originalMode); err != nil {
+		return fmt.Errorf("MCP config changed during operation: %s: %w", plan.requestedPath, err)
 	}
 	return nil
 }
@@ -30,13 +48,8 @@ func rollbackPlans(plans []*filePlan) error {
 		if plan.rolledBack {
 			continue
 		}
-		current, exists, _, err := atomicfile.Read(plan.resolvedPath)
-		if err != nil {
-			rollbackErrors = append(rollbackErrors, err)
-			continue
-		}
-		if !exists || !bytes.Equal(current, plan.result) {
-			rollbackErrors = append(rollbackErrors, fmt.Errorf("refuse to overwrite concurrently changed config during rollback: %s", plan.requestedPath))
+		if err := expectPlanState(plan, true, plan.result, plan.writtenMode); err != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("refuse to overwrite concurrently changed config during rollback: %s: %w", plan.requestedPath, err))
 			continue
 		}
 		if plan.existed {

@@ -180,12 +180,24 @@ func SecretIssues(server Server) []string {
 // other entries. It fails if the server does not exist.
 func RemoveServer(path, name string) error {
 	return mutateCatalogServers(path, func(servers map[string]any) error {
-		if _, exists := servers[name]; !exists {
-			return fmt.Errorf("MCP server does not exist: %s", name)
-		}
-		delete(servers, name)
-		return nil
+		return deleteCatalogServer(servers, name)
 	})
+}
+
+// removeServerUnlocked deletes a server from the catalog file when the caller
+// already holds the exclusive advisory lock on path via filelock.WithExclusiveSet.
+func removeServerUnlocked(path, name string) error {
+	return mutateCatalogServersLocked(path, func(servers map[string]any) error {
+		return deleteCatalogServer(servers, name)
+	})
+}
+
+func deleteCatalogServer(servers map[string]any, name string) error {
+	if _, exists := servers[name]; !exists {
+		return fmt.Errorf("MCP server does not exist: %s", name)
+	}
+	delete(servers, name)
+	return nil
 }
 
 func serverEntry(server Server) (map[string]any, error) {

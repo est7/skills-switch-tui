@@ -137,11 +137,12 @@ func (d jsonSpliceDoc) editObject(composite jsonc.Value, children []child, remov
 			return []splice{all}
 		}
 		open, closing := composite.StartOffset+1, composite.EndOffset-1
+		nl := d.newline()
 		// Collapse an empty object back to {} only when it contains no comments
 		// and still matches the indentation layout produced by insertIntoEmpty.
 		if !hasComment(d.data[open:all.start]) && !hasComment(d.data[all.end:closing]) &&
-			string(d.data[open:all.start]) == "\n"+d.childIndent(composite, children) &&
-			string(d.data[all.end:closing]) == "\n"+lineIndent(d.data, composite.StartOffset) {
+			string(d.data[open:all.start]) == nl+d.childIndent(composite, children) &&
+			string(d.data[all.end:closing]) == nl+lineIndent(d.data, composite.StartOffset) {
 			all.start, all.end = open, closing
 			return []splice{all}
 		}
@@ -177,15 +178,85 @@ func (d jsonSpliceDoc) editObject(composite jsonc.Value, children []child, remov
 	}
 
 	if appending {
+		lastIdx := len(children) - 1
+		lastEnd := children[lastIdx].end
+		if removed[lastIdx] {
+			var text bytes.Buffer
+			for _, item := range items {
+				text.WriteString(separator)
+				text.Write(item)
+			}
+			splices = append(splices, splice{start: lastEnd, end: lastEnd, text: text.Bytes()})
+		} else {
+			splices = append(splices, d.appendAfterKeptTail(composite, lastEnd, trailingComma, items, separator)...)
+		}
+	}
+	return splices
+}
+
+// appendAfterKeptTail appends items after a kept final child while preserving
+// any trailing line or block comment attached to that child. When the child has
+// no trailing comma, the separating comma is placed immediately after lastEnd
+// (before the trailing comment) and the new entries begin after the comment.
+func (d jsonSpliceDoc) appendAfterKeptTail(composite jsonc.Value, lastEnd, trailingComma int, items [][]byte, separator string) []splice {
+	itemPrefix := strings.TrimPrefix(separator, ",")
+	if trailingComma >= 0 {
+		insertAt := d.trailingSameLineCommentEnd(trailingComma+1, composite.EndOffset-1)
+		var text bytes.Buffer
+		text.WriteString(itemPrefix)
+		text.Write(bytes.Join(items, []byte(separator)))
+		return []splice{{start: insertAt, end: insertAt, text: text.Bytes()}}
+	}
+	afterComment := d.trailingSameLineCommentEnd(lastEnd, composite.EndOffset-1)
+	if afterComment == lastEnd {
 		var text bytes.Buffer
 		for _, item := range items {
 			text.WriteString(separator)
 			text.Write(item)
 		}
-		end := children[len(children)-1].end
-		splices = append(splices, splice{start: end, end: end, text: text.Bytes()})
+		return []splice{{start: lastEnd, end: lastEnd, text: text.Bytes()}}
 	}
-	return splices
+	var text bytes.Buffer
+	text.WriteString(itemPrefix)
+	text.Write(bytes.Join(items, []byte(separator)))
+	return []splice{
+		{start: lastEnd, end: lastEnd, text: []byte(",")},
+		{start: afterComment, end: afterComment, text: text.Bytes()},
+	}
+}
+
+// trailingSameLineCommentEnd returns the byte offset immediately after any
+// line or block comment(s) trailing on the same line after start (up to
+// limit), or start itself if no comment follows on that line.
+func (d jsonSpliceDoc) trailingSameLineCommentEnd(start, limit int) int {
+	cursor := start
+	lastCommentEnd := start
+	for cursor < limit {
+		for cursor < limit && (d.data[cursor] == ' ' || d.data[cursor] == '\t') {
+			cursor++
+		}
+		if cursor+1 < limit && d.data[cursor] == '/' && d.data[cursor+1] == '/' {
+			cursor += 2
+			for cursor < limit && d.data[cursor] != '\n' && d.data[cursor] != '\r' {
+				cursor++
+			}
+			return cursor
+		}
+		if cursor+1 < limit && d.data[cursor] == '/' && d.data[cursor+1] == '*' {
+			cursor += 2
+			for cursor+1 < limit && (d.data[cursor] != '*' || d.data[cursor+1] != '/') {
+				cursor++
+			}
+			if cursor+1 < limit {
+				cursor += 2
+				lastCommentEnd = cursor
+				continue
+			}
+			return limit
+		}
+		break
+	}
+	return lastCommentEnd
 }
 
 // removeLeadingRun deletes children[0..last] along with the comma separating
@@ -302,7 +373,7 @@ func (d jsonSpliceDoc) findComma(start, end int) int {
 		}
 		if i+1 < end && d.data[i] == '/' && d.data[i+1] == '*' {
 			i += 2
-			for i+1 < end && !(d.data[i] == '*' && d.data[i+1] == '/') {
+			for i+1 < end && (d.data[i] != '*' || d.data[i+1] != '/') {
 				i++
 			}
 			i++
@@ -324,6 +395,13 @@ func hasComment(segment []byte) bool {
 	return false
 }
 
+func (d jsonSpliceDoc) newline() string {
+	if bytes.Contains(d.data, []byte("\r\n")) {
+		return "\r\n"
+	}
+	return "\n"
+}
+
 func (d jsonSpliceDoc) insertIntoEmpty(composite jsonc.Value, items [][]byte) splice {
 	open := composite.StartOffset + 1
 	var text bytes.Buffer
@@ -331,23 +409,24 @@ func (d jsonSpliceDoc) insertIntoEmpty(composite jsonc.Value, items [][]byte) sp
 		text.Write(bytes.Join(items, []byte(", ")))
 		return splice{start: open, end: open, text: text.Bytes()}
 	}
+	nl := d.newline()
 	indent := d.childIndent(composite, nil)
 	for index, item := range items {
 		if index > 0 {
 			text.WriteByte(',')
 		}
-		text.WriteString("\n" + indent)
+		text.WriteString(nl + indent)
 		text.Write(item)
 	}
 	if !d.multiline(composite) {
-		text.WriteString("\n" + lineIndent(d.data, composite.StartOffset))
+		text.WriteString(nl + lineIndent(d.data, composite.StartOffset))
 	}
 	return splice{start: open, end: open, text: text.Bytes()}
 }
 
 func (d jsonSpliceDoc) separator(composite jsonc.Value, children []child) string {
 	if d.multiline(composite) {
-		return ",\n" + d.childIndent(composite, children)
+		return "," + d.newline() + d.childIndent(composite, children)
 	}
 	return d.inlineSeparator(children)
 }
@@ -379,7 +458,11 @@ func (d jsonSpliceDoc) item(composite jsonc.Value, children []child, value any) 
 	if err := encoder.Encode(nativeMCPOrder(value)); err != nil {
 		return nil, err
 	}
-	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
+	encoded := bytes.TrimSuffix(buffer.Bytes(), []byte("\n"))
+	if nl := d.newline(); nl != "\n" {
+		encoded = bytes.ReplaceAll(encoded, []byte("\n"), []byte(nl))
+	}
+	return encoded, nil
 }
 
 func (d jsonSpliceDoc) memberItem(object jsonc.Value, children []child, name string, value any) ([]byte, error) {
@@ -408,6 +491,7 @@ func (d jsonSpliceDoc) childIndent(composite jsonc.Value, children []child) stri
 func (d jsonSpliceDoc) indentUnit() string {
 	unit := ""
 	for _, line := range bytes.Split(d.data, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
 		indent := line[:len(line)-len(bytes.TrimLeft(line, " \t"))]
 		if len(indent) > 0 && len(indent) < len(line) && (unit == "" || len(indent) < len(unit)) {
 			unit = string(indent)

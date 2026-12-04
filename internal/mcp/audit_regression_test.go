@@ -1,0 +1,873 @@
+package mcp
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+
+	burnttoml "github.com/BurntSushi/toml"
+	"github.com/est7/skills-switch-tui/internal/client"
+)
+
+// B1: parent-symlink alias (<project>/.codex -> ~/.codex) must deduplicate to
+// one filePlan, skip auto-promotion, and avoid deleting the server from the
+// shared config file.
+func TestGlobalAutoPromotionSkipsParentSymlinkAlias(t *testing.T) {
+	project := t.TempDir()
+	home := t.TempDir()
+
+	globalCodexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(globalCodexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	projectCodexLink := filepath.Join(project, ".codex")
+	if err := os.Symlink(globalCodexDir, projectCodexLink); err != nil {
+		t.Fatal(err)
+	}
+
+	globalPath := filepath.Join(globalCodexDir, "config.toml")
+	server := Server{Name: "context7", Transport: TransportStdio, Command: "npx"}
+	manager := testDualScopeManager(project, home, map[string]Server{server.Name: server})
+
+	// Enable globally when config does not exist yet: must write once and NOT
+	// immediately auto-promote-delete from the aliased project path.
+	if err := manager.Apply([]Operation{{Server: server.Name, Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatalf("initial global enable on parent-symlink alias: %v", err)
+	}
+	if state, err := manager.StateAt(server.Name, client.Codex, ScopeGlobal); err != nil || state != StateEnabled {
+		t.Fatalf("StateAt(global) = %q, %v; want enabled", state, err)
+	}
+	if state, err := manager.StateAt(server.Name, client.Codex, ScopeProject); err != nil || state != StateEnabled {
+		t.Fatalf("StateAt(project) = %q, %v; want enabled (not duplicate)", state, err)
+	}
+
+	// Re-enabling globally when the server already exists and matches must be a
+	// pure no-op (must NOT open a second filePlan and delete the server!).
+	before := readTestFile(t, globalPath)
+	prepared, err := manager.Prepare([]Operation{{Server: server.Name, Client: client.Codex, Scope: ScopeGlobal, Enabled: true}})
+	if err != nil {
+		t.Fatalf("Prepare(re-enable global on alias): %v", err)
+	}
+	if len(prepared.TargetPaths()) != 1 {
+		t.Fatalf("TargetPaths() = %v, want 1 deduplicated plan", prepared.TargetPaths())
+	}
+	if prepared.Changed() {
+		t.Fatalf("prepared.Changed() = true on already-enabled aliased target, want false")
+	}
+	if err := manager.Apply([]Operation{{Server: server.Name, Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatalf("re-enable global on parent-symlink alias: %v", err)
+	}
+	if got := readTestFile(t, globalPath); got != before {
+		t.Fatalf("shared config mutated on aliased global re-enable:\ngot:\n%s\nwant:\n%s", got, before)
+	}
+
+	// Enabling in project scope on the same aliased file must not trigger a
+	// false cross-scope mutual-exclusion conflict.
+	if err := manager.Apply([]Operation{{Server: server.Name, Client: client.Codex, Scope: ScopeProject, Enabled: true}}); err != nil {
+		t.Fatalf("project enable on aliased file falsely conflicted: %v", err)
+	}
+	if state, err := manager.StateAt(server.Name, client.Codex, ScopeGlobal); err != nil || state != StateEnabled {
+		t.Fatalf("StateAt(global) after project enable = %q, %v; want enabled", state, err)
+	}
+}
+
+func isCaseInsensitiveDir(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, "CaseProbeDir")
+	if err := os.Mkdir(probe, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Stat(filepath.Join(dir, "caseprobedir"))
+	return err == nil
+}
+
+// B1: case-insensitive filesystem alias between project and global paths must
+// deduplicate to one filePlan and skip auto-promotion.
+func TestGlobalAutoPromotionAndPlanDedupCaseInsensitiveAlias(t *testing.T) {
+	base := t.TempDir()
+	if !isCaseInsensitiveDir(t, base) {
+		t.Skip("filesystem is case-sensitive")
+	}
+	home := filepath.Join(base, "SharedRoot")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(base, "SHAREDROOT")
+
+	servers := map[string]Server{
+		"alpha": {Name: "alpha", Transport: TransportStdio, Command: "alpha-bin"},
+		"beta":  {Name: "beta", Transport: TransportStdio, Command: "beta-bin"},
+	}
+	manager := testDualScopeManager(project, home, servers)
+
+	if err := manager.Apply([]Operation{{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatalf("enable alpha globally on case alias: %v", err)
+	}
+	// Re-enabling globally must not auto-promote-delete alpha via case-variant project path.
+	if err := manager.Apply([]Operation{{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatalf("re-enable alpha globally on case alias: %v", err)
+	}
+	if state, err := manager.StateAt("alpha", client.Codex, ScopeGlobal); err != nil || state != StateEnabled {
+		t.Fatalf("alpha global state = %q, %v; want enabled", state, err)
+	}
+	// Enabling beta in project scope in the same batch as enabling alpha in
+	// global scope must share one filePlan so neither server clobbers the other.
+	prepared, err := manager.Prepare([]Operation{
+		{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: true},
+		{Server: "beta", Client: client.Codex, Scope: ScopeProject, Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("Prepare mixed-scope on case alias: %v", err)
+	}
+	if len(prepared.TargetPaths()) != 1 {
+		t.Fatalf("TargetPaths() = %v, want 1 deduplicated plan", prepared.TargetPaths())
+	}
+	if err := prepared.Apply(); err != nil {
+		t.Fatalf("Apply mixed-scope on case alias: %v", err)
+	}
+	for _, name := range []string{"alpha", "beta"} {
+		if state, err := manager.StateAt(name, client.Codex, ScopeGlobal); err != nil || state != StateEnabled {
+			t.Fatalf("%s state = %q, %v; want enabled", name, state, err)
+		}
+	}
+}
+
+// B2: Codex TOML with inline mcp_servers = {} or non-empty inline table must
+// remain valid TOML after enable and disable.
+func TestCodexTOMLInlineMCPServersForms(t *testing.T) {
+	t.Run("empty inline table mcp_servers = {}", func(t *testing.T) {
+		home := t.TempDir()
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		original := "model = \"gpt-5\"\nmcp_servers = {}\n\n[features]\nweb_search = true\n"
+		writeTestFile(t, codexPath, original)
+
+		manager := testDualScopeManager("", home, map[string]Server{
+			"context7": {
+				Name:      "context7",
+				Transport: TransportStdio,
+				Command:   "npx",
+				Args:      []string{"-y", "@upstash/context7-mcp@latest"},
+				Env:       map[string]string{"TOKEN": "static"},
+			},
+		})
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+			t.Fatalf("enable on mcp_servers = {}: %v", err)
+		}
+		enabled := readTestFile(t, codexPath)
+		var decoded map[string]any
+		if _, err := burnttoml.Decode(enabled, &decoded); err != nil {
+			t.Fatalf("enabled TOML is invalid: %v\n%s", err, enabled)
+		}
+		if decoded["model"] != "gpt-5" {
+			t.Fatalf("model = %v, want gpt-5", decoded["model"])
+		}
+		if state, err := manager.StateAt("context7", client.Codex, ScopeGlobal); err != nil || state != StateEnabled {
+			t.Fatalf("StateAt = %q, %v; want enabled", state, err)
+		}
+
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: false}}); err != nil {
+			t.Fatalf("disable after mcp_servers = {}: %v", err)
+		}
+		disabled := readTestFile(t, codexPath)
+		decoded = nil
+		if _, err := burnttoml.Decode(disabled, &decoded); err != nil {
+			t.Fatalf("disabled TOML is invalid: %v\n%s", err, disabled)
+		}
+		if decoded["model"] != "gpt-5" {
+			t.Fatalf("model lost after disable: %v", decoded)
+		}
+		if state, err := manager.StateAt("context7", client.Codex, ScopeGlobal); err != nil || state != StateDisabled {
+			t.Fatalf("StateAt after disable = %q, %v; want disabled", state, err)
+		}
+	})
+
+	t.Run("non-empty inline table mcp_servers = { old = ... }", func(t *testing.T) {
+		home := t.TempDir()
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		original := "model = \"gpt-5\"\nmcp_servers = { old = { command = \"demo\" } } # keep inline comment\n"
+		writeTestFile(t, codexPath, original)
+
+		manager := testDualScopeManager("", home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+			t.Fatalf("enable on non-empty inline mcp_servers: %v", err)
+		}
+		enabled := readTestFile(t, codexPath)
+		if !strings.Contains(enabled, "# keep inline comment") {
+			t.Fatalf("inline comment lost:\n%s", enabled)
+		}
+		var decoded map[string]any
+		if _, err := burnttoml.Decode(enabled, &decoded); err != nil {
+			t.Fatalf("enabled TOML is invalid: %v\n%s", err, enabled)
+		}
+		servers := decoded["mcp_servers"].(map[string]any)
+		if _, hasOld := servers["old"]; !hasOld {
+			t.Fatalf("existing inline server old lost: %#v", servers)
+		}
+		if _, hasNew := servers["context7"]; !hasNew {
+			t.Fatalf("new server context7 missing: %#v", servers)
+		}
+
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: false}}); err != nil {
+			t.Fatalf("disable on non-empty inline mcp_servers: %v", err)
+		}
+		disabled := readTestFile(t, codexPath)
+		decoded = nil
+		if _, err := burnttoml.Decode(disabled, &decoded); err != nil {
+			t.Fatalf("disabled TOML is invalid: %v\n%s", err, disabled)
+		}
+		servers = decoded["mcp_servers"].(map[string]any)
+		if _, hasOld := servers["old"]; !hasOld {
+			t.Fatalf("old lost on disable: %#v", servers)
+		}
+		if _, hasNew := servers["context7"]; hasNew {
+			t.Fatalf("context7 still present after disable: %#v", servers)
+		}
+	})
+}
+
+// B2: Codex TOML with top-level dotted keys (mcp_servers.old.command = "demo")
+// must not emit an illegal [mcp_servers] super-table header when adding a new
+// server, and must remove dotted-key entries cleanly when disabling them.
+func TestCodexTOMLTopLevelDottedKeys(t *testing.T) {
+	home := t.TempDir()
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	original := "model = \"gpt-5\"\nmcp_servers.old.command = \"demo\"\nmcp_servers.old.args = [\"-y\", \"old-pkg\"]\n\n[features]\nweb_search = true\n"
+	writeTestFile(t, codexPath, original)
+
+	manager := testDualScopeManager("", home, map[string]Server{
+		"old": {Name: "old", Transport: TransportStdio, Command: "demo", Args: []string{"-y", "old-pkg"}},
+		"context7": {
+			Name:      "context7",
+			Transport: TransportStdio,
+			Command:   "npx",
+			Env:       map[string]string{"KEY": "val"},
+		},
+	})
+	if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatalf("enable on dotted-key TOML: %v", err)
+	}
+	enabled := readTestFile(t, codexPath)
+	var decoded map[string]any
+	if _, err := burnttoml.Decode(enabled, &decoded); err != nil {
+		t.Fatalf("enabled TOML is invalid: %v\n%s", err, enabled)
+	}
+	servers := decoded["mcp_servers"].(map[string]any)
+	if _, ok := servers["old"]; !ok {
+		t.Fatalf("existing dotted-key server old lost: %#v", servers)
+	}
+	if _, ok := servers["context7"]; !ok {
+		t.Fatalf("added server context7 missing: %#v", servers)
+	}
+	if state, err := manager.StateAt("old", client.Codex, ScopeGlobal); err != nil || state != StateEnabled {
+		t.Fatalf("old state = %q, %v; want enabled", state, err)
+	}
+	if state, err := manager.StateAt("context7", client.Codex, ScopeGlobal); err != nil || state != StateEnabled {
+		t.Fatalf("context7 state = %q, %v; want enabled", state, err)
+	}
+
+	// Disabling context7 leaves original dotted-key entry intact.
+	if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: false}}); err != nil {
+		t.Fatalf("disable context7 on dotted-key TOML: %v", err)
+	}
+	if got := readTestFile(t, codexPath); got != original {
+		t.Fatalf("disable did not restore original dotted-key TOML:\ngot:\n%s\nwant:\n%s", got, original)
+	}
+
+	// Disabling the dotted-key server old itself removes its dotted statements cleanly.
+	if err := manager.Apply([]Operation{{Server: "old", Client: client.Codex, Scope: ScopeGlobal, Enabled: false}}); err != nil {
+		t.Fatalf("disable dotted-key server old: %v", err)
+	}
+	afterOld := readTestFile(t, codexPath)
+	decoded = nil
+	if _, err := burnttoml.Decode(afterOld, &decoded); err != nil {
+		t.Fatalf("TOML invalid after removing dotted-key server: %v\n%s", err, afterOld)
+	}
+	if _, exists := decoded["mcp_servers"]; exists {
+		t.Fatalf("mcp_servers unexpectedly still present: %#v", decoded["mcp_servers"])
+	}
+	if decoded["model"] != "gpt-5" {
+		t.Fatalf("model lost after dotted-key removal: %#v", decoded)
+	}
+}
+
+// B2: strict TOML output validator must fail closed on invalid TOML,
+// mismatched mcp_servers, or altered unrelated keys.
+func TestTOMLVerifyFailsClosed(t *testing.T) {
+	orig := map[string]any{"model": "gpt-5"}
+	want := map[string]any{"new": map[string]any{"command": "npx"}}
+
+	invalidTOML := []byte("mcp_servers.old.command = \"demo\"\n\n[mcp_servers]\n\n[mcp_servers.new]\ncommand = \"npx\"\n")
+	if err := verifyTOMLMCPServers(invalidTOML, orig, want); err == nil {
+		t.Fatal("verifyTOMLMCPServers accepted invalid duplicate [mcp_servers] TOML")
+	}
+	wrongServer := []byte("model = \"gpt-5\"\n\n[mcp_servers.new]\ncommand = \"wrong\"\n")
+	if err := verifyTOMLMCPServers(wrongServer, orig, want); err == nil {
+		t.Fatal("verifyTOMLMCPServers accepted mismatched mcp_servers entry")
+	}
+	alteredOther := []byte("model = \"gpt-4\"\n\n[mcp_servers.new]\ncommand = \"npx\"\n")
+	if err := verifyTOMLMCPServers(alteredOther, orig, want); err == nil {
+		t.Fatal("verifyTOMLMCPServers accepted altered unrelated top-level key")
+	}
+}
+
+// B5: concurrent RemoveWithProjections + Apply(enable) must serialize under a
+// single lock protocol and never delete the catalog entry while leaving an
+// orphaned native projection in either project or global scope.
+func TestConcurrentRemoveWithProjectionsAndApplyNeverOrphansProjections(t *testing.T) {
+	clients := []client.ID{client.Claude, client.Codex}
+	server := Server{Name: "context7", Transport: TransportStdio, Command: "npx"}
+
+	for iter := 0; iter < 15; iter++ {
+		project := t.TempDir()
+		home := t.TempDir()
+		catalogPath := filepath.Join(t.TempDir(), "mcp.json")
+		if err := AddServer(catalogPath, server); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := LoadCatalog(catalogPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Both actors start with a pre-race snapshot of the catalog containing context7.
+		removerMgr := NewManagerWithUserHome(project, home, loaded, client.DefaultRegistry())
+		enablerGlobalMgr := NewManagerWithUserHome(project, home, loaded, client.DefaultRegistry())
+		enablerProjectMgr := NewManagerWithUserHome(project, home, loaded, client.DefaultRegistry())
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var removeErr error
+
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			removeErr = RemoveWithProjections(removerMgr, catalogPath, server.Name, clients)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = enablerGlobalMgr.Apply([]Operation{
+				{Server: server.Name, Client: client.Claude, Scope: ScopeGlobal, Enabled: true},
+				{Server: server.Name, Client: client.Codex, Scope: ScopeGlobal, Enabled: true},
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = enablerProjectMgr.Apply([]Operation{
+				{Server: server.Name, Client: client.Claude, Scope: ScopeProject, Enabled: true},
+				{Server: server.Name, Client: client.Codex, Scope: ScopeProject, Enabled: true},
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		if removeErr != nil {
+			t.Fatalf("iter %d: RemoveWithProjections failed: %v", iter, removeErr)
+		}
+		afterCatalog, err := LoadCatalog(catalogPath)
+		if err != nil {
+			t.Fatalf("iter %d: reload catalog: %v", iter, err)
+		}
+		if _, stillInCatalog := afterCatalog.Server(server.Name); stillInCatalog {
+			t.Fatalf("iter %d: server still present in catalog after RemoveWithProjections", iter)
+		}
+
+		// Inspect every project and global config file: ZERO orphaned projections!
+		inspectMgr := NewManagerWithUserHome(project, home, Catalog{Servers: map[string]Server{server.Name: server}}, client.DefaultRegistry())
+		for _, scope := range []Scope{ScopeProject, ScopeGlobal} {
+			for _, cid := range clients {
+				state, err := inspectMgr.directState(server, cid, scope)
+				if err != nil {
+					t.Fatalf("iter %d: inspect %s/%s: %v", iter, scope, cid, err)
+				}
+				if state != StateDisabled {
+					t.Fatalf("iter %d: orphaned %s projection left in %s (state=%s)", iter, scope, cid, state)
+				}
+			}
+		}
+	}
+}
+
+// B5: PreparedApply.Verify and Apply must re-check live on-disk catalog when
+// catalog.Path is set and reject enabling a concurrently deleted server.
+func TestPreparedApplyVerifyRejectsConcurrentlyRemovedCatalogServer(t *testing.T) {
+	home := t.TempDir()
+	catalogPath := filepath.Join(t.TempDir(), "mcp.json")
+	server := Server{Name: "context7", Transport: TransportStdio, Command: "npx"}
+	if err := AddServer(catalogPath, server); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadCatalog(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManagerWithUserHome("", home, loaded, client.DefaultRegistry())
+
+	ops := []Operation{{Server: server.Name, Client: client.Claude, Scope: ScopeGlobal, Enabled: true}}
+	lockPaths, err := manager.TargetPathsForOps(ops)
+	if err != nil {
+		t.Fatalf("TargetPathsForOps: %v", err)
+	}
+	foundCatalog := false
+	for _, p := range lockPaths {
+		if p == filepath.Clean(catalogPath) {
+			foundCatalog = true
+			break
+		}
+	}
+	if !foundCatalog {
+		t.Fatalf("TargetPathsForOps = %v, missing catalog path %s", lockPaths, catalogPath)
+	}
+
+	prepared, err := manager.Prepare(ops)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	// Concurrently remove the server from the catalog before Verify/Apply.
+	if err := RemoveServer(catalogPath, server.Name); err != nil {
+		t.Fatalf("RemoveServer: %v", err)
+	}
+	if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "unknown MCP server") {
+		t.Fatalf("Verify() = %v, want unknown MCP server error", err)
+	}
+	if err := prepared.Apply(); err == nil || !strings.Contains(err.Error(), "unknown MCP server") {
+		t.Fatalf("Apply() = %v, want unknown MCP server error", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".claude.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Apply created orphaned ~/.claude.json despite catalog deletion: %v", err)
+	}
+}
+
+// B5: when catalog removal fails AFTER projections were retired under the
+// single lock, RemoveWithProjections must roll back those projections inside
+// the same lock.
+func TestRemoveWithProjectionsRollsBackInsideLockWhenCatalogWriteFails(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("read-only directory permission test requires non-root Unix")
+	}
+	project := t.TempDir()
+	home := t.TempDir()
+	catalogDir := filepath.Join(t.TempDir(), "readonly-catalog")
+	if err := os.MkdirAll(catalogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	catalogPath := filepath.Join(catalogDir, "mcp.json")
+	server := Server{Name: "context7", Transport: TransportStdio, Command: "npx"}
+	if err := AddServer(catalogPath, server); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadCatalog(catalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManagerWithUserHome(project, home, loaded, client.DefaultRegistry())
+	if err := manager.Apply([]Operation{{Server: server.Name, Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make catalogDir read-only: LoadCatalog succeeds, projection retirement
+	// writes cleanly, then atomicfile.Write in removeServerUnlocked fails to
+	// create a temp file in catalogDir -> Rollback MUST restore Codex config!
+	if err := os.Chmod(catalogDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(catalogDir, 0o755) })
+
+	if err := RemoveWithProjections(manager, catalogPath, server.Name, []client.ID{client.Codex}); err == nil {
+		t.Fatal("RemoveWithProjections unexpectedly succeeded with read-only catalog dir")
+	}
+	if state, err := manager.StateAt(server.Name, client.Codex, ScopeGlobal); err != nil || state != StateEnabled {
+		t.Fatalf("codex global state after locked rollback = %q, %v; want enabled", state, err)
+	}
+}
+
+// B6: Verify and Apply must detect external chmod drift and repointed symlinks
+// on requestedPath without reverting permissions or writing through the wrong target.
+func TestVerifyAndApplyCatchChmodDriftAndRepointedSymlink(t *testing.T) {
+	t.Run("chmod drift before Verify and Apply", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix file mode bits not supported on Windows")
+		}
+		home := t.TempDir()
+		claudePath := filepath.Join(home, ".claude.json")
+		original := "{\n  \"mcpServers\": {}\n}\n"
+		writeTestFile(t, claudePath, original)
+		if err := os.Chmod(claudePath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager("", home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		prepared, err := manager.Prepare([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// External actor tightens permissions to 0600 without changing bytes.
+		if err := os.Chmod(claudePath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "mode") {
+			t.Fatalf("Verify() after chmod = %v, want mode mismatch error", err)
+		}
+		if err := prepared.Apply(); err == nil || !strings.Contains(err.Error(), "mode") {
+			t.Fatalf("Apply() after chmod = %v, want mode mismatch error", err)
+		}
+		info, err := os.Stat(claudePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("external chmod 0600 was reverted to %#o", info.Mode().Perm())
+		}
+		if got := readTestFile(t, claudePath); got != original {
+			t.Fatalf("config content modified despite mode drift:\n%s", got)
+		}
+	})
+
+	t.Run("symlink repointed before Verify and Apply", func(t *testing.T) {
+		home := t.TempDir()
+		targetsDir := t.TempDir()
+		targetA := filepath.Join(targetsDir, "a.json")
+		targetB := filepath.Join(targetsDir, "b.json")
+		original := "{\n  \"mcpServers\": {}\n}\n"
+		writeTestFile(t, targetA, original)
+		writeTestFile(t, targetB, original)
+		linkPath := filepath.Join(home, ".claude.json")
+		if err := os.Symlink(targetA, linkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager("", home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		prepared, err := manager.Prepare([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Repoint symlink to targetB (which has identical bytes and mode!).
+		if err := os.Remove(linkPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetB, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "now leads to") {
+			t.Fatalf("Verify() after symlink repoint = %v, want target mismatch error", err)
+		}
+		if err := prepared.Apply(); err == nil || !strings.Contains(err.Error(), "now leads to") {
+			t.Fatalf("Apply() after symlink repoint = %v, want target mismatch error", err)
+		}
+		if got := readTestFile(t, targetA); got != original {
+			t.Fatalf("old symlink targetA was modified:\n%s", got)
+		}
+		if got := readTestFile(t, targetB); got != original {
+			t.Fatalf("new symlink targetB was modified:\n%s", got)
+		}
+	})
+}
+
+// B6: Rollback must detect external chmod drift and repointed symlinks and
+// refuse to overwrite/revert them.
+func TestRollbackCatchesChmodDriftAndRepointedSymlink(t *testing.T) {
+	t.Run("chmod drift before Rollback", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix file mode bits not supported on Windows")
+		}
+		home := t.TempDir()
+		claudePath := filepath.Join(home, ".claude.json")
+		writeTestFile(t, claudePath, "{\n  \"mcpServers\": {}\n}\n")
+		if err := os.Chmod(claudePath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager("", home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		prepared, err := manager.Prepare([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatal(err)
+		}
+		applied := readTestFile(t, claudePath)
+
+		// External chmod after Apply must block Rollback from reverting to 0644.
+		if err := os.Chmod(claudePath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rbErr := prepared.Rollback()
+		if rbErr == nil || !strings.Contains(rbErr.Error(), "refuse to overwrite concurrently changed config during rollback") || !strings.Contains(rbErr.Error(), "mode") {
+			t.Fatalf("Rollback() after chmod = %v, want refusal with mode mismatch", rbErr)
+		}
+		info, err := os.Stat(claudePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("external chmod 0600 was reverted during rollback to %#o", info.Mode().Perm())
+		}
+		if got := readTestFile(t, claudePath); got != applied {
+			t.Fatalf("file overwritten during refused rollback:\n%s", got)
+		}
+	})
+
+	t.Run("symlink repointed before Rollback", func(t *testing.T) {
+		home := t.TempDir()
+		targetsDir := t.TempDir()
+		targetA := filepath.Join(targetsDir, "a.json")
+		targetB := filepath.Join(targetsDir, "b.json")
+		writeTestFile(t, targetA, "{\n  \"mcpServers\": {}\n}\n")
+		linkPath := filepath.Join(home, ".claude.json")
+		if err := os.Symlink(targetA, linkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager("", home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		prepared, err := manager.Prepare([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatal(err)
+		}
+		appliedA := readTestFile(t, targetA)
+		writeTestFile(t, targetB, appliedA)
+
+		// Repoint symlink to targetB (same bytes and mode as applied targetA).
+		if err := os.Remove(linkPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetB, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		rbErr := prepared.Rollback()
+		if rbErr == nil || !strings.Contains(rbErr.Error(), "refuse to overwrite concurrently changed config during rollback") || !strings.Contains(rbErr.Error(), "now leads to") {
+			t.Fatalf("Rollback() after symlink repoint = %v, want refusal with target mismatch", rbErr)
+		}
+		if got := readTestFile(t, targetA); got != appliedA {
+			t.Fatalf("targetA was modified despite repointed symlink:\n%s", got)
+		}
+		if got := readTestFile(t, targetB); got != appliedA {
+			t.Fatalf("targetB was modified despite repointed symlink:\n%s", got)
+		}
+	})
+}
+
+// S6: JSONC append must place the separating comma BEFORE a trailing line or
+// block comment on the previous sibling and begin the new entry on the next
+// line AFTER the comment.
+func TestJSONCAppendPreservesTrailingCommentsOnPreviousSibling(t *testing.T) {
+	t.Run("root object trailing line comment", func(t *testing.T) {
+		home := t.TempDir()
+		claudePath := filepath.Join(home, ".claude.json")
+		original := "{\n  \"other\": true // explains other\n}\n"
+		writeTestFile(t, claudePath, original)
+
+		manager := testDualScopeManager("", home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+			t.Fatal(err)
+		}
+		got := readTestFile(t, claudePath)
+		wantPrefix := "{\n  \"other\": true, // explains other\n  \"mcpServers\": {"
+		if !strings.HasPrefix(got, wantPrefix) {
+			t.Fatalf("trailing comment displaced on root append:\ngot:\n%s\nwant prefix:\n%s", got, wantPrefix)
+		}
+	})
+
+	t.Run("mcpServers trailing line comment without trailing comma", func(t *testing.T) {
+		project := t.TempDir()
+		path := filepath.Join(project, ".mcp.json")
+		original := "{\n  \"mcpServers\": {\n    \"existing\": {\n      \"command\": \"keep\"\n    } // explains existing\n  }\n}\n"
+		writeTestFile(t, path, original)
+
+		manager := testDualScopeManager(project, "", map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeProject, Enabled: true}}); err != nil {
+			t.Fatal(err)
+		}
+		got := readTestFile(t, path)
+		if !strings.Contains(got, "    }, // explains existing\n    \"context7\": {") {
+			t.Fatalf("trailing // comment not kept on existing sibling:\n%s", got)
+		}
+	})
+
+	t.Run("mcpServers trailing comma with trailing line comment", func(t *testing.T) {
+		project := t.TempDir()
+		path := filepath.Join(project, ".mcp.json")
+		original := "{\n  \"mcpServers\": {\n    \"existing\": {\n      \"command\": \"keep\"\n    }, // explains existing\n  }\n}\n"
+		writeTestFile(t, path, original)
+
+		manager := testDualScopeManager(project, "", map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeProject, Enabled: true}}); err != nil {
+			t.Fatal(err)
+		}
+		got := readTestFile(t, path)
+		if !strings.Contains(got, "    }, // explains existing\n    \"context7\": {") {
+			t.Fatalf("trailing comma + // comment corrupted:\n%s", got)
+		}
+		if strings.Contains(got, ",,") {
+			t.Fatalf("duplicate comma emitted:\n%s", got)
+		}
+	})
+
+	t.Run("mcpServers trailing block comment", func(t *testing.T) {
+		project := t.TempDir()
+		path := filepath.Join(project, ".mcp.json")
+		original := "{\n  \"mcpServers\": {\n    \"existing\": {\n      \"command\": \"keep\"\n    } /* explains existing */\n  }\n}\n"
+		writeTestFile(t, path, original)
+
+		manager := testDualScopeManager(project, "", map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeProject, Enabled: true}}); err != nil {
+			t.Fatal(err)
+		}
+		got := readTestFile(t, path)
+		if !strings.Contains(got, "    }, /* explains existing */\n    \"context7\": {") {
+			t.Fatalf("trailing /* */ comment not kept on existing sibling:\n%s", got)
+		}
+	})
+}
+
+// S6: CRLF line endings must be preserved across insertIntoEmpty, non-empty
+// appends, indented JSON blocks, and empty-object collapse roundtrips.
+func TestJSONCPreservesCRLFLineEndings(t *testing.T) {
+	assertOnlyCRLF := func(t *testing.T, label string, data []byte) {
+		t.Helper()
+		stripped := bytes.ReplaceAll(data, []byte("\r\n"), nil)
+		if bytes.ContainsRune(stripped, '\n') {
+			t.Fatalf("%s introduced bare LF in CRLF file:\n%q", label, string(data))
+		}
+	}
+
+	t.Run("empty mcpServers CRLF roundtrip", func(t *testing.T) {
+		home := t.TempDir()
+		claudePath := filepath.Join(home, ".claude.json")
+		original := "{\r\n  \"userID\": \"u1\",\r\n  \"mcpServers\": {}\r\n}\r\n"
+		writeTestFile(t, claudePath, original)
+
+		manager := testDualScopeManager("", home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx", Args: []string{"-y", "ctx7"}},
+		})
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+			t.Fatal(err)
+		}
+		enabled := []byte(readTestFile(t, claudePath))
+		assertOnlyCRLF(t, "enable into empty CRLF", enabled)
+
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: false}}); err != nil {
+			t.Fatal(err)
+		}
+		disabled := readTestFile(t, claudePath)
+		if disabled != original {
+			t.Fatalf("CRLF empty roundtrip altered file:\ngot:  %q\nwant: %q", disabled, original)
+		}
+	})
+
+	t.Run("non-empty CRLF append with trailing line comment", func(t *testing.T) {
+		project := t.TempDir()
+		path := filepath.Join(project, ".mcp.json")
+		original := "{\r\n  \"mcpServers\": {\r\n    \"existing\": {\r\n      \"command\": \"keep\"\r\n    } // explains existing\r\n  }\r\n}\r\n"
+		writeTestFile(t, path, original)
+
+		manager := testDualScopeManager(project, "", map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		if err := manager.Apply([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeProject, Enabled: true}}); err != nil {
+			t.Fatal(err)
+		}
+		enabled := readTestFile(t, path)
+		assertOnlyCRLF(t, "non-empty CRLF append", []byte(enabled))
+		if !strings.Contains(enabled, "    }, // explains existing\r\n    \"context7\": {") {
+			t.Fatalf("CRLF trailing comment append unexpected:\n%q", enabled)
+		}
+	})
+}
+
+// S7: targeted TOML deletion of [mcp_servers.<name>] (and its subtables) must
+// preserve standalone comments preceding the next unrelated table (e.g. [hooks.state]).
+func TestCodexTOMLDeletionPreservesStandaloneCommentsBeforeNextTable(t *testing.T) {
+	home := t.TempDir()
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	original := `# Global Codex configuration
+model = "gpt-5"
+
+[mcp_servers.foo]
+command = "npx"
+args = ["-y", "foo-mcp"]
+
+[mcp_servers.foo.env]
+TOKEN = "static"
+
+# Standalone comment introducing hooks.state
+# Must survive deletion of [mcp_servers.foo]
+
+[hooks.state]
+enabled = true
+
+[mcp_servers.bar]
+command = "uvx"
+
+# Trailing standalone comment at EOF
+`
+	writeTestFile(t, codexPath, original)
+
+	manager := testDualScopeManager("", home, map[string]Server{
+		"foo": {Name: "foo", Transport: TransportStdio, Command: "npx", Args: []string{"-y", "foo-mcp"}, Env: map[string]string{"TOKEN": "static"}},
+		"bar": {Name: "bar", Transport: TransportStdio, Command: "uvx"},
+	})
+
+	if err := manager.Apply([]Operation{
+		{Server: "foo", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+		{Server: "bar", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+	}); err != nil {
+		t.Fatalf("disable foo and bar: %v", err)
+	}
+
+	got := readTestFile(t, codexPath)
+	var decoded map[string]any
+	if _, err := burnttoml.Decode(got, &decoded); err != nil {
+		t.Fatalf("TOML invalid after targeted deletion: %v\n%s", err, got)
+	}
+	for _, want := range []string{
+		"# Global Codex configuration",
+		`model = "gpt-5"`,
+		"# Standalone comment introducing hooks.state",
+		"# Must survive deletion of [mcp_servers.foo]",
+		"[hooks.state]",
+		"enabled = true",
+		"# Trailing standalone comment at EOF",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("targeted TOML deletion dropped %q:\n%s", want, got)
+		}
+	}
+	if _, exists := decoded["mcp_servers"]; exists {
+		t.Fatalf("deleted mcp_servers entries still decoded: %#v\n%s", decoded["mcp_servers"], got)
+	}
+	for _, forbidden := range []string{"\n[mcp_servers.foo]", "\n[mcp_servers.foo.env]", "\n[mcp_servers.bar]"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("deleted server table %q still present:\n%s", forbidden, got)
+		}
+	}
+}

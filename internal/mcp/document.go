@@ -1,14 +1,14 @@
 package mcp
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"reflect"
-	"strconv"
 
+	burnttoml "github.com/BurntSushi/toml"
 	"github.com/est7/skills-switch-tui/internal/client"
 	"github.com/matthewmueller/jsonc"
-	toml "github.com/neongreen/tomlsawyer"
 )
 
 type configDocument interface {
@@ -235,120 +235,234 @@ func (d *jsonDocument) bytes() ([]byte, error) {
 }
 
 type tomlDocument struct {
-	doc *toml.Document
+	original        []byte
+	decoded         map[string]any
+	serversInvalid  error
+	servers         map[string]any
+	originalServers map[string]bool
+	added           map[string]map[string]any
+	removed         map[string]bool
 }
 
 func parseTOMLDocument(data []byte) (*tomlDocument, error) {
-	doc, err := toml.Parse(data)
-	if err != nil {
+	copied := append([]byte(nil), data...)
+	var decoded map[string]any
+	if _, err := burnttoml.Decode(string(copied), &decoded); err != nil {
 		return nil, fmt.Errorf("parse TOML MCP config: %w", err)
 	}
-	return &tomlDocument{doc: doc}, nil
+	if decoded == nil {
+		decoded = make(map[string]any)
+	}
+	doc := &tomlDocument{
+		original:        copied,
+		decoded:         decoded,
+		originalServers: make(map[string]bool),
+		added:           make(map[string]map[string]any),
+		removed:         make(map[string]bool),
+	}
+	if rawServers, exists := decoded["mcp_servers"]; exists {
+		serversMap, ok := rawServers.(map[string]any)
+		if !ok {
+			doc.serversInvalid = errors.New("mcp_servers must be a table")
+			return doc, nil
+		}
+		doc.servers = make(map[string]any, len(serversMap))
+		for name, raw := range serversMap {
+			doc.servers[name] = raw
+			doc.originalServers[name] = true
+		}
+	}
+	return doc, nil
 }
 
 func (d *tomlDocument) server(name string) (map[string]any, bool, error) {
-	path := tomlPath("mcp_servers", name)
-	value, exists, err := d.node(path)
-	if errors.Is(err, toml.ErrNotValue) {
-		err = nil
+	if d.serversInvalid != nil {
+		return nil, false, d.serversInvalid
 	}
-	if err != nil || !exists {
-		return nil, exists, err
+	if d.servers == nil {
+		return nil, false, nil
 	}
-	definition, ok := value.(map[string]any)
+	raw, ok := d.servers[name]
+	if !ok {
+		return nil, false, nil
+	}
+	definition, ok := raw.(map[string]any)
 	if !ok {
 		return nil, false, fmt.Errorf("MCP server %q must be a table", name)
 	}
 	return normalizeValue(definition).(map[string]any), true, nil
 }
 
-func (d *tomlDocument) node(path string) (any, bool, error) {
-	value, exists, err := d.doc.Get(path)
-	if err == nil && exists {
-		return normalizeValue(value), true, nil
-	}
-	if err != nil && !errors.Is(err, toml.ErrNotValue) {
-		return nil, false, err
-	}
-	keys, keysErr := d.doc.Keys(path)
-	if keysErr != nil {
-		return nil, false, keysErr
-	}
-	if len(keys) == 0 {
-		return nil, false, nil
-	}
-	result := make(map[string]any, len(keys))
-	for _, key := range keys {
-		child, childExists, childErr := d.node(path + "." + quoteTOMLKey(key))
-		if childErr != nil {
-			return nil, false, childErr
-		}
-		if childExists {
-			result[key] = child
-		}
-	}
-	return result, true, nil
-}
-
 func (d *tomlDocument) add(name string, definition map[string]any) error {
-	return d.setNode(tomlPath("mcp_servers", name), definition)
-}
-
-func (d *tomlDocument) setNode(path string, value any) error {
-	if object, ok := value.(map[string]any); ok {
-		for _, key := range sortedKeys(object) {
-			if err := d.setNode(path+"."+quoteTOMLKey(key), object[key]); err != nil {
-				return err
-			}
-		}
-		return nil
+	if d.serversInvalid != nil {
+		return d.serversInvalid
 	}
-	return d.doc.Set(path, value)
+	if d.servers == nil {
+		d.servers = make(map[string]any)
+	}
+	d.servers[name] = definition
+	d.added[name] = definition
+	delete(d.removed, name)
+	return nil
 }
 
-// remove deletes only [mcp_servers.<name>] and its subtables via post-order
-// targeted deletion. It intentionally avoids tomlsawyer.Document.Prune(), which
-// removes unrelated empty or comment-only tables (such as [hooks.state]) across
-// the entire ~/.codex/config.toml file.
+// remove deletes only [mcp_servers.<name>], its subtables, or matching
+// mcp_servers.<name>.* dotted/inline entries, preserving unrelated empty or
+// comment-only tables (such as [hooks.state]) and any standalone comments
+// introducing following sections.
 func (d *tomlDocument) remove(name string) error {
-	return d.removeNode(tomlPath("mcp_servers", name))
-}
-
-func (d *tomlDocument) removeNode(path string) error {
-	if _, exists, err := d.doc.Get(path); err == nil && exists {
-		return d.doc.Delete(path)
-	} else if err != nil && !errors.Is(err, toml.ErrNotValue) {
-		return err
+	if d.serversInvalid != nil {
+		return d.serversInvalid
 	}
-	keys, err := d.doc.Keys(path)
-	if err != nil {
-		return err
+	delete(d.added, name)
+	delete(d.servers, name)
+	if d.originalServers[name] {
+		d.removed[name] = true
 	}
-	for _, key := range keys {
-		if err := d.removeNode(path + "." + quoteTOMLKey(key)); err != nil {
-			return err
-		}
-	}
-	return d.doc.Delete(path)
+	return nil
 }
 
 func (d *tomlDocument) bytes() ([]byte, error) {
-	return d.doc.Bytes(), nil
-}
-
-func tomlPath(parts ...string) string {
-	result := ""
-	for _, part := range parts {
-		if result != "" {
-			result += "."
-		}
-		result += quoteTOMLKey(part)
+	if d.serversInvalid != nil {
+		return nil, d.serversInvalid
 	}
-	return result
+	if len(d.added) == 0 && len(d.removed) == 0 {
+		return append([]byte(nil), d.original...), nil
+	}
+
+	layout, err := scanTOML(d.original)
+	if err != nil {
+		return nil, fmt.Errorf("scan TOML MCP config: %w", err)
+	}
+	nl := detectTOMLNewline(d.original)
+
+	var inlineRoot *tomlStmt
+	for index := range layout.statements {
+		stmt := &layout.statements[index]
+		if len(stmt.fullPath) == 1 && stmt.fullPath[0] == "mcp_servers" && stmt.isInlineTable {
+			inlineRoot = stmt
+			break
+		}
+	}
+
+	var result []byte
+	if inlineRoot != nil {
+		hasTrailingComment := bytes.Contains(d.original[inlineRoot.valEnd:inlineRoot.end], []byte("#"))
+		if len(d.originalServers) == 0 && len(d.added) > 0 && !hasTrailingComment {
+			delStart, delEnd := inlineRoot.start, inlineRoot.end
+			if delStart == 0 || trimPrecedingBlankTOMLLine(d.original, delStart) < delStart {
+				if nextEnd, blank := isBlankTOMLLine(d.original, delEnd); blank {
+					delEnd = nextEnd
+				}
+			}
+			stripped, spliceErr := applySplices(d.original, []splice{{start: delStart, end: delEnd}})
+			if spliceErr != nil {
+				return nil, spliceErr
+			}
+			result, err = appendTOMLServers(stripped, d.added, nl)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			inlineText, formatErr := formatTOMLValue(d.servers)
+			if formatErr != nil {
+				return nil, fmt.Errorf("format inline mcp_servers table: %w", formatErr)
+			}
+			result, err = applySplices(d.original, []splice{{
+				start: inlineRoot.valStart,
+				end:   inlineRoot.valEnd,
+				text:  []byte(inlineText),
+			}})
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		toDelete := make(map[string]bool, len(d.removed)+len(d.added))
+		for name := range d.removed {
+			toDelete[name] = true
+		}
+		for name := range d.added {
+			if d.originalServers[name] {
+				toDelete[name] = true
+			}
+		}
+
+		var spans []splice
+		for _, sec := range layout.sections {
+			if len(sec.path) >= 2 && sec.path[0] == "mcp_servers" && toDelete[sec.path[1]] {
+				delStart, delEnd := sec.headerStart, sec.bodyEnd
+				if delEnd < sec.sectionEnd {
+					if nextEnd, blank := isBlankTOMLLine(d.original, delEnd); blank {
+						delEnd = nextEnd
+					}
+				}
+				spans = append(spans, splice{start: delStart, end: delEnd})
+			}
+		}
+		for _, stmt := range layout.statements {
+			if len(stmt.sectionPath) >= 2 && stmt.sectionPath[0] == "mcp_servers" && toDelete[stmt.sectionPath[1]] {
+				continue
+			}
+			if len(stmt.fullPath) >= 2 && stmt.fullPath[0] == "mcp_servers" && toDelete[stmt.fullPath[1]] {
+				spans = append(spans, splice{start: stmt.start, end: stmt.end})
+			}
+		}
+
+		spans = mergeByteSpans(spans)
+		if len(spans) > 0 {
+			last := &spans[len(spans)-1]
+			if last.end == len(d.original) && last.start > 0 {
+				minStart := 0
+				if len(spans) >= 2 {
+					minStart = spans[len(spans)-2].end
+				}
+				if trimmed := trimPrecedingBlankTOMLLine(d.original, last.start); trimmed >= minStart {
+					last.start = trimmed
+				}
+			}
+		}
+
+		stripped, spliceErr := applySplices(d.original, spans)
+		if spliceErr != nil {
+			return nil, spliceErr
+		}
+		result, err = appendTOMLServers(stripped, d.added, nl)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := verifyTOMLMCPServers(result, d.decoded, d.servers); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
-func quoteTOMLKey(key string) string {
-	return strconv.Quote(key)
+func appendTOMLServers(base []byte, added map[string]map[string]any, nl string) ([]byte, error) {
+	if len(added) == 0 {
+		return base, nil
+	}
+	var out bytes.Buffer
+	out.Write(base)
+	names := sortedKeys(added)
+	for _, name := range names {
+		block, err := renderTOMLTable([]string{"mcp_servers", name}, added[name], nl)
+		if err != nil {
+			return nil, err
+		}
+		if out.Len() > 0 {
+			current := out.Bytes()
+			if !bytes.HasSuffix(current, []byte("\n")) {
+				out.WriteString(nl)
+			}
+			if !bytes.HasSuffix(out.Bytes(), []byte(nl+nl)) {
+				out.WriteString(nl)
+			}
+		}
+		out.WriteString(block)
+	}
+	return out.Bytes(), nil
 }
 
 func normalizeValue(value any) any {

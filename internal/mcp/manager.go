@@ -220,8 +220,9 @@ func (m Manager) directState(server Server, clientID client.ID, scope Scope) (St
 }
 
 // sameResolvedTarget reports whether clientID's project and global MCP config
-// paths resolve to the exact same file (for example, when projectRoot is the
-// user's home directory).
+// paths resolve to the exact same canonical file (for example, when projectRoot
+// is the user's home directory, a parent directory is symlinked, or paths alias
+// on a case-insensitive filesystem).
 func (m Manager) sameResolvedTarget(clientID client.ID) (bool, error) {
 	if !m.SupportsScope(clientID, ScopeProject) || !m.SupportsScope(clientID, ScopeGlobal) {
 		return false, nil
@@ -234,24 +235,26 @@ func (m Manager) sameResolvedTarget(clientID client.ID) (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	projectResolved, err := atomicfile.Resolve(projectPath)
+	projectCanonical, err := atomicfile.CanonicalPath(projectPath)
 	if err != nil {
 		return false, err
 	}
-	globalResolved, err := atomicfile.Resolve(globalPath)
+	globalCanonical, err := atomicfile.CanonicalPath(globalPath)
 	if err != nil {
 		return false, err
 	}
-	return projectResolved == globalResolved, nil
+	return projectCanonical == globalCanonical, nil
 }
 
 type filePlan struct {
 	requestedPath string
 	resolvedPath  string
+	canonicalPath string
 	format        client.MCPFormat
 	original      []byte
 	originalMode  os.FileMode
 	defaultMode   os.FileMode
+	writtenMode   os.FileMode
 	existed       bool
 	document      configDocument
 	result        []byte
@@ -266,11 +269,13 @@ type filePlan struct {
 // filelock.WithExclusiveSet over the union of TargetPathsForOps before calling
 // Prepare -> Verify -> Apply, and call Rollback if a later subsystem fails.
 type PreparedApply struct {
-	plans       []*filePlan
-	committed   []*filePlan
-	applied     bool
-	beforeWrite func(string)
-	writeFile   func(string, []byte, os.FileMode) error
+	plans          []*filePlan
+	committed      []*filePlan
+	applied        bool
+	catalogPath    string
+	enabledServers []string
+	beforeWrite    func(string)
+	writeFile      func(string, []byte, os.FileMode) error
 }
 
 // TargetPaths returns the deduplicated, sorted resolved paths inspected or
@@ -299,11 +304,31 @@ func (p *PreparedApply) Changed() bool {
 	return false
 }
 
+func (p *PreparedApply) verifyCatalog() error {
+	if p == nil || p.catalogPath == "" || len(p.enabledServers) == 0 {
+		return nil
+	}
+	liveCatalog, err := LoadCatalog(p.catalogPath)
+	if err != nil {
+		return err
+	}
+	for _, name := range p.enabledServers {
+		if _, ok := liveCatalog.Server(name); !ok {
+			return fmt.Errorf("unknown MCP server %q", name)
+		}
+	}
+	return nil
+}
+
 // Verify checks that every file participating in this prepared transaction
-// still has the exact bytes observed during Prepare.
+// still has the exact target, bytes, and permissions observed during Prepare,
+// and that every enabled server still exists in the live catalog on disk.
 func (p *PreparedApply) Verify() error {
 	if p == nil {
 		return nil
+	}
+	if err := p.verifyCatalog(); err != nil {
+		return err
 	}
 	for _, plan := range p.plans {
 		if err := verifyUnchanged(plan); err != nil {
@@ -338,6 +363,13 @@ func (p *PreparedApply) Apply() error {
 		if p.beforeWrite != nil {
 			p.beforeWrite(plan.requestedPath)
 		}
+		if err := p.verifyCatalog(); err != nil {
+			rollbackErr := p.Rollback()
+			if rollbackErr != nil {
+				return errors.Join(err, rollbackErr)
+			}
+			return err
+		}
 		if err := verifyUnchanged(plan); err != nil {
 			rollbackErr := p.Rollback()
 			if rollbackErr != nil {
@@ -370,6 +402,7 @@ func (p *PreparedApply) Apply() error {
 			}
 			return operationErr
 		}
+		plan.writtenMode = mode.Perm()
 		p.committed = append(p.committed, plan)
 	}
 	p.applied = true
@@ -404,6 +437,10 @@ func (m Manager) TargetPathsForOps(operations []Operation) ([]string, error) {
 		}
 		seen[clean] = struct{}{}
 		paths = append(paths, clean)
+	}
+
+	if m.catalog.Path != "" {
+		addPath(m.catalog.Path)
 	}
 
 	for _, operation := range operations {
@@ -509,11 +546,24 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		return ordered[i].Server < ordered[j].Server
 	})
 
+	liveCatalog := m.catalog
+	if m.catalog.Path != "" {
+		reloaded, err := LoadCatalog(m.catalog.Path)
+		if err != nil {
+			return nil, err
+		}
+		liveCatalog = reloaded
+	}
+
+	enabledSet := make(map[string]struct{})
 	plans := make(map[string]*filePlan)
 	for _, operation := range ordered {
-		server, ok := m.catalog.Server(operation.Server)
+		server, ok := liveCatalog.Server(operation.Server)
 		if !ok {
 			return nil, fmt.Errorf("unknown MCP server %q", operation.Server)
+		}
+		if operation.Enabled {
+			enabledSet[operation.Server] = struct{}{}
 		}
 		path, format, err := m.TargetFile(operation.Client, operation.Scope)
 		if err != nil {
@@ -574,7 +624,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		// an identical catalog-managed entry from the current project's config
 		// while leaving user-owned project overrides untouched.
 		if operation.Scope == ScopeGlobal && operation.Enabled && m.SupportsScope(operation.Client, ScopeProject) {
-			if err := m.planAutoPromotion(operation, server, plan.resolvedPath, plans); err != nil {
+			if err := m.planAutoPromotion(operation, server, plan.canonicalPath, plans); err != nil {
 				return nil, err
 			}
 		}
@@ -602,10 +652,18 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		orderedPlans = append(orderedPlans, plan)
 	}
 
+	enabledServers := make([]string, 0, len(enabledSet))
+	for name := range enabledSet {
+		enabledServers = append(enabledServers, name)
+	}
+	sort.Strings(enabledServers)
+
 	prepared := &PreparedApply{
-		plans:       orderedPlans,
-		beforeWrite: m.beforeWrite,
-		writeFile:   m.writeFile,
+		plans:          orderedPlans,
+		catalogPath:    m.catalog.Path,
+		enabledServers: enabledServers,
+		beforeWrite:    m.beforeWrite,
+		writeFile:      m.writeFile,
 	}
 	if err := prepared.Verify(); err != nil {
 		return nil, err
@@ -626,15 +684,15 @@ func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, 
 	if err != nil {
 		return nil, err
 	}
-	projectResolved, err := atomicfile.Resolve(projectPath)
+	projectCanonical, err := atomicfile.CanonicalPath(projectPath)
 	if err != nil {
 		return nil, fmt.Errorf("resolve MCP config %s: %w", projectPath, err)
 	}
-	globalResolved, err := atomicfile.Resolve(globalPath)
+	globalCanonical, err := atomicfile.CanonicalPath(globalPath)
 	if err != nil {
 		return nil, fmt.Errorf("resolve MCP config %s: %w", globalPath, err)
 	}
-	if projectResolved == globalResolved {
+	if projectCanonical == globalCanonical {
 		return nil, nil
 	}
 	globalPlan, err := loadPlan(globalPath, globalFormat, defaultGlobalFileMode, plans)
@@ -658,7 +716,7 @@ func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, 
 	return nil, nil
 }
 
-func (m Manager) planAutoPromotion(operation Operation, server Server, globalResolved string, plans map[string]*filePlan) error {
+func (m Manager) planAutoPromotion(operation Operation, server Server, globalCanonical string, plans map[string]*filePlan) error {
 	projectPath, projectFormat, err := m.TargetFile(operation.Client, ScopeProject)
 	if err != nil {
 		return nil
@@ -667,14 +725,18 @@ func (m Manager) planAutoPromotion(operation Operation, server Server, globalRes
 	if err != nil {
 		return nil
 	}
-	projectResolved, err := atomicfile.Resolve(projectPath)
+	projectCanonical, err := atomicfile.CanonicalPath(projectPath)
 	if err != nil {
 		return fmt.Errorf("resolve MCP config %s: %w", projectPath, err)
 	}
-	if projectResolved == globalResolved {
+	if projectCanonical == globalCanonical {
 		return nil
 	}
-	if _, loaded := plans[projectResolved]; !loaded {
+	if _, loaded := plans[projectCanonical]; !loaded {
+		projectResolved, resolveErr := atomicfile.Resolve(projectPath)
+		if resolveErr != nil {
+			return fmt.Errorf("resolve MCP config %s: %w", projectPath, resolveErr)
+		}
 		if _, statErr := os.Stat(projectResolved); errors.Is(statErr, os.ErrNotExist) {
 			return nil
 		} else if statErr != nil {
@@ -703,7 +765,11 @@ func loadPlan(path string, format client.MCPFormat, defaultMode os.FileMode, exi
 	if err != nil {
 		return nil, fmt.Errorf("resolve MCP config %s: %w", path, err)
 	}
-	if plan, ok := existing[resolved]; ok {
+	canonical, err := atomicfile.CanonicalPath(path)
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize MCP config %s: %w", path, err)
+	}
+	if plan, ok := existing[canonical]; ok {
 		if plan.format != format {
 			return nil, fmt.Errorf("MCP config %s is registered with conflicting formats", resolved)
 		}
@@ -727,6 +793,7 @@ func loadPlan(path string, format client.MCPFormat, defaultMode os.FileMode, exi
 	plan := &filePlan{
 		requestedPath: path,
 		resolvedPath:  resolved,
+		canonicalPath: canonical,
 		format:        format,
 		original:      data,
 		originalMode:  mode,
@@ -734,6 +801,6 @@ func loadPlan(path string, format client.MCPFormat, defaultMode os.FileMode, exi
 		existed:       exists,
 		document:      document,
 	}
-	existing[resolved] = plan
+	existing[canonical] = plan
 	return plan, nil
 }
