@@ -830,6 +830,7 @@ const (
 	slotHookPluginDir  slotCategory = "hook-plugin-dir"
 	slotHookConfigFile slotCategory = "hook-config"
 	slotMCPConfigFile  slotCategory = "mcp-config"
+	slotConfigDirHop   slotCategory = "config-dir-hop"
 	slotUserResource   slotCategory = "user-resource"
 )
 
@@ -897,6 +898,7 @@ func (m Manager) collectTransactionSlots(
 			resolveErrs = append(resolveErrs, fmt.Errorf("stat SSOT resources root %s: %w", m.resourcesRoot, statErr))
 		}
 	}
+	ssotTargets := m.ssotGuardTargets(batches)
 
 	appendSlot := func(rawPath, canonPath string, category slotCategory, kind ResourceKind, id string, cid client.ID) {
 		var lstatInfo os.FileInfo
@@ -938,24 +940,11 @@ func (m Manager) collectTransactionSlots(
 		appendSlot(rawPath, canonPath, category, kind, id, cid)
 	}
 
-	addConfigTargets := func(rawPath string, category slotCategory, kind ResourceKind, cid client.ID, includeAlias bool) {
-		if includeAlias {
-			addSlot(rawPath, category, kind, "", cid)
-		}
-		resolvedPath, err := atomicfile.Resolve(rawPath)
+	checkConfigSSOT := func(candidatePath, canonCandidate string, kind ResourceKind) bool {
+		insideSSOT, err := pathInsideSSOTRoot(candidatePath, canonCandidate, resourcesRootInfo, canonResourcesRoot)
 		if err != nil {
-			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
-			return
-		}
-		canonResolved, err := atomicfile.CanonicalPath(resolvedPath)
-		if err != nil {
-			resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s target path %s: %w", kind, resolvedPath, err))
-			return
-		}
-		insideSSOT, err := pathInsideSSOTRoot(resolvedPath, canonResolved, resourcesRootInfo, canonResourcesRoot)
-		if err != nil {
-			resolveErrs = append(resolveErrs, fmt.Errorf("check %s target path %s against SSOT root %s: %w", kind, resolvedPath, m.resourcesRoot, err))
-			return
+			resolveErrs = append(resolveErrs, fmt.Errorf("check %s target path %s against SSOT root %s: %w", kind, candidatePath, m.resourcesRoot, err))
+			return true
 		}
 		if insideSSOT {
 			displayRoot := canonResourcesRoot
@@ -964,8 +953,61 @@ func (m Manager) collectTransactionSlots(
 			}
 			resolveErrs = append(resolveErrs, fmt.Errorf(
 				"cross-resource target slot conflict: %s config target %s resolves inside SSOT root %s",
-				kind, resolvedPath, displayRoot,
+				kind, candidatePath, displayRoot,
 			))
+			return true
+		}
+		for _, ssot := range ssotTargets {
+			insideTarget, err := pathInsideSSOTRoot(candidatePath, canonCandidate, ssot.info, ssot.canonPath)
+			if err != nil {
+				resolveErrs = append(resolveErrs, fmt.Errorf("check %s target path %s against SSOT %s: %w", kind, candidatePath, ssot.rawPath, err))
+				return true
+			}
+			if insideTarget {
+				resolveErrs = append(resolveErrs, fmt.Errorf(
+					"cross-resource target slot conflict: %s config target %s resolves inside SSOT %s",
+					kind, candidatePath, ssot.rawPath,
+				))
+				return true
+			}
+		}
+		return false
+	}
+
+	addConfigTargets := func(rawPath string, category slotCategory, kind ResourceKind, cid client.ID, includeAlias bool) {
+		if includeAlias {
+			addSlot(rawPath, category, kind, "", cid)
+		}
+		resolvedPath, hops, err := atomicfile.ResolveChain(rawPath)
+		if err != nil {
+			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
+			return
+		}
+		for _, hop := range hops {
+			canonHop, hopErr := canonicalSlotPath(hop)
+			if hopErr != nil {
+				resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s symlink hop %s: %w", kind, hop, hopErr))
+				return
+			}
+			if checkConfigSSOT(hop, canonHop, kind) {
+				return
+			}
+			if statInfo, statErr := os.Stat(hop); statErr == nil && statInfo.IsDir() {
+				// Directory symlink hops (for example macOS /var -> /private/var or
+				// a skill-dir symlink inside the workspace) are checked against
+				// SSOT roots above and as slotConfigDirHop below so OS parent links
+				// like /var are never treated as ancestors of unrelated project slots.
+				appendSlot(hop, canonHop, slotConfigDirHop, kind, "", cid)
+				continue
+			}
+			appendSlot(hop, canonHop, category, kind, "", cid)
+		}
+		canonResolved, err := atomicfile.CanonicalPath(resolvedPath)
+		if err != nil {
+			resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s target path %s: %w", kind, resolvedPath, err))
+			return
+		}
+		if checkConfigSSOT(resolvedPath, canonResolved, kind) {
 			return
 		}
 		appendSlot(resolvedPath, canonResolved, category, kind, "", cid)
@@ -1200,6 +1242,9 @@ func checkSlotListOverlap(slots []txSlotEntry) error {
 }
 
 func isStrictAncestorSlot(ancestor, descendant txSlotEntry) bool {
+	if ancestor.category == slotConfigDirHop {
+		return false
+	}
 	if isStrictAncestorPath(ancestor.canonPath, descendant.canonPath) {
 		return true
 	}
@@ -1215,20 +1260,16 @@ func isStrictAncestorSlot(ancestor, descendant txSlotEntry) bool {
 }
 
 func slotsCoalesce(a, b txSlotEntry) bool {
-	if a.category == slotMCPConfigFile && b.category == slotMCPConfigFile {
-		return true
-	}
-	if a.category == slotHookConfigFile && b.category == slotHookConfigFile {
-		return true
-	}
-	// Exact MCP vs hook-config file overlap is reported by checkCrossStepConfigFileOverlap.
-	if (a.category == slotMCPConfigFile && b.category == slotHookConfigFile) ||
-		(a.category == slotHookConfigFile && b.category == slotMCPConfigFile) {
+	if isConfigSlotCategory(a.category) && isConfigSlotCategory(b.category) {
 		return true
 	}
 	// Multiple clients sharing a directory for the exact same resource are
 	// coalesced by the underlying projection subsystem.
 	return a.category == b.category && a.kind == b.kind && a.id != "" && a.id == b.id
+}
+
+func isConfigSlotCategory(category slotCategory) bool {
+	return category == slotMCPConfigFile || category == slotHookConfigFile || category == slotConfigDirHop
 }
 
 func isStrictAncestorPath(ancestor, descendant string) bool {
@@ -1357,6 +1398,59 @@ func probeDirCaseInsensitive(canonDir string) (bool, error) {
 	return false, fmt.Errorf("exhausted case-sensitivity probes under %s", canonDir)
 }
 
+type ssotGuardTarget struct {
+	rawPath   string
+	canonPath string
+	info      os.FileInfo
+}
+
+func (m Manager) ssotGuardTargets(batches plannedBatches) []ssotGuardTarget {
+	seen := make(map[string]struct{})
+	var targets []ssotGuardTarget
+	addTarget := func(path string) {
+		if path == "" {
+			return
+		}
+		clean := filepath.Clean(path)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		var canon string
+		if c, err := atomicfile.CanonicalPath(path); err == nil {
+			canon = c
+		} else if c, err := canonicalSlotPath(path); err == nil {
+			canon = c
+		}
+		var info os.FileInfo
+		if st, err := os.Lstat(path); err == nil {
+			info = st
+		}
+		targets = append(targets, ssotGuardTarget{
+			rawPath:   path,
+			canonPath: canon,
+			info:      info,
+		})
+	}
+	for _, source := range m.skills.Sources {
+		addTarget(source.Path)
+		for _, skill := range source.Skills {
+			addTarget(skill.Path)
+		}
+	}
+	for _, ops := range [][]userresource.Operation{
+		batches.projectHookOps,
+		batches.commandOps,
+		batches.agentOps,
+		batches.outputStyleOps,
+	} {
+		for _, op := range ops {
+			addTarget(op.Resource.SourcePath)
+		}
+	}
+	return targets
+}
+
 func (m Manager) canonicalSSOTRoots() []string {
 	seen := make(map[string]struct{})
 	var roots []string
@@ -1444,7 +1538,10 @@ func (m Manager) plannedSkillAndHookSlots(
 			addPath(filepath.Join(targetRoot, "skills-switch-"+op.Bundle))
 		case client.UserHooksClaudeJSON, client.UserHooksCodexJSON:
 			addPath(targetRoot)
-			if resolved, resErr := atomicfile.Resolve(targetRoot); resErr == nil {
+			if resolved, hops, resErr := atomicfile.ResolveChain(targetRoot); resErr == nil {
+				for _, hop := range hops {
+					addPath(hop)
+				}
 				addPath(resolved)
 			}
 		}
@@ -1457,14 +1554,20 @@ func (m Manager) plannedSkillAndHookSlots(
 	for _, op := range batches.mcpOps {
 		if reqPath, _, err := m.mcpManager.TargetFile(op.Client, op.Scope); err == nil {
 			addPath(reqPath)
-			if resolved, resErr := atomicfile.Resolve(reqPath); resErr == nil {
+			if resolved, hops, resErr := atomicfile.ResolveChain(reqPath); resErr == nil {
+				for _, hop := range hops {
+					addPath(hop)
+				}
 				addPath(resolved)
 			}
 		}
 		if op.Enabled && op.Scope == mcp.ScopeGlobal && m.mcpManager.SupportsScope(op.Client, mcp.ScopeProject) {
 			if projPath, _, projErr := m.mcpManager.TargetFile(op.Client, mcp.ScopeProject); projErr == nil {
 				addPath(projPath)
-				if resolved, resErr := atomicfile.Resolve(projPath); resErr == nil {
+				if resolved, hops, resErr := atomicfile.ResolveChain(projPath); resErr == nil {
+					for _, hop := range hops {
+						addPath(hop)
+					}
 					addPath(resolved)
 				}
 			}

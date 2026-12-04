@@ -3456,3 +3456,157 @@ resources:
 		}
 	})
 }
+
+func TestTraversedConfigSymlinkHopsCollideWithProjectionAndSSOT(t *testing.T) {
+	t.Run("exact R8-B2 chain through command slot and SSOT into outside valid json", func(t *testing.T) {
+		f := newTestFixture(t)
+		outsidePath := filepath.Join(f.root, "outside", "valid.json")
+		outsideInitial := "{\n  \"mcpServers\": {\n    \"proj-mcp\": {\n      \"type\": \"http\",\n      \"url\": \"https://example.invalid/mcp\"\n    }\n  }\n}\n"
+		f.writeFile(outsidePath, outsideInitial, 0o644)
+
+		// Chain: <project>/.mcp.json -> <home>/.claude/commands/config.json -> <resources>/commands/shared/config.json -> <outside>/valid.json
+		ssotCmd := filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "config.json")
+		if err := os.MkdirAll(filepath.Dir(ssotCmd), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsidePath, ssotCmd); err != nil {
+			t.Fatal(err)
+		}
+		f.reload()
+
+		cmdTarget := filepath.Join(f.home, ".claude", "commands", "config.json")
+		if err := os.MkdirAll(filepath.Dir(cmdTarget), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ssotCmd, cmdTarget); err != nil {
+			t.Fatal(err)
+		}
+		mcpLink := filepath.Join(f.project, ".mcp.json")
+		if err := os.Symlink(cmdTarget, mcpLink); err != nil {
+			t.Fatal(err)
+		}
+
+		f.writePlugin("chained-mcp-cmd", `version: 1
+id: chained-mcp-cmd
+resources:
+  mcp:
+    - server: proj-mcp
+      scope: project
+  commands:
+    - id: shared/config.json
+      scope: global
+`)
+
+		mgr := f.manager()
+		for _, tc := range []struct {
+			enabled bool
+			dryRun  bool
+		}{
+			{enabled: true, dryRun: true},
+			{enabled: true, dryRun: false},
+			{enabled: false, dryRun: true},
+			{enabled: false, dryRun: false},
+		} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "chained-mcp-cmd",
+				Clients:  []client.ID{client.Claude},
+				Enabled:  tc.enabled,
+				DryRun:   tc.dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+				t.Fatalf("enabled=%v dryRun=%v expected cross-resource target slot conflict, got %v", tc.enabled, tc.dryRun, err)
+			}
+			gotOutside, readErr := os.ReadFile(outsidePath)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(gotOutside) != outsideInitial {
+				t.Fatalf("enabled=%v dryRun=%v mutated /outside/valid.json:\ngot:\n%s\nwant:\n%s", tc.enabled, tc.dryRun, string(gotOutside), outsideInitial)
+			}
+			if target, readlinkErr := os.Readlink(cmdTarget); readlinkErr != nil || target != ssotCmd {
+				t.Fatalf("enabled=%v dryRun=%v unlinked/altered %s: target=%q err=%v", tc.enabled, tc.dryRun, cmdTarget, target, readlinkErr)
+			}
+		}
+	})
+
+	t.Run("intermediate non-SSOT file and directory hops rejected against matching projection slots", func(t *testing.T) {
+		dir := t.TempDir()
+		canonCmdSlot, err := canonicalSlotPath(filepath.Join(dir, "commands", "check.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonSkillSlot, err := canonicalSlotPath(filepath.Join(dir, "skills", "tool"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// File hop at commands/check.md collides with slotUserResource at commands/check.md.
+		err = checkSlotListOverlap([]txSlotEntry{
+			{canonPath: canonCmdSlot, category: slotMCPConfigFile, kind: KindMCP, client: client.Claude},
+			{canonPath: canonCmdSlot, category: slotUserResource, kind: KindCommand, id: "shared/check.md", client: client.Claude},
+		})
+		if err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("expected file hop collision with command slot, got %v", err)
+		}
+
+		// Directory hop at skills/tool collides with slotSkill at skills/tool,
+		// whereas an OS ancestor directory hop (like /var) does NOT collide.
+		err = checkSlotListOverlap([]txSlotEntry{
+			{canonPath: canonSkillSlot, category: slotConfigDirHop, kind: KindMCP, client: client.Claude},
+			{canonPath: canonSkillSlot, category: slotSkill, kind: KindSkill, id: "local-shared/tool/tool", client: client.Claude},
+		})
+		if err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("expected directory hop collision with skill slot, got %v", err)
+		}
+
+		parentAncestor := filepath.Dir(filepath.Dir(canonSkillSlot))
+		if noErr := checkSlotListOverlap([]txSlotEntry{
+			{canonPath: parentAncestor, category: slotConfigDirHop, kind: KindMCP, client: client.Claude},
+			{canonPath: canonSkillSlot, category: slotSkill, kind: KindSkill, id: "local-shared/tool/tool", client: client.Claude},
+		}); noErr != nil {
+			t.Fatalf("ancestor directory hop %s must not falsely conflict with descendant skill slot %s: %v", parentAncestor, canonSkillSlot, noErr)
+		}
+	})
+
+	t.Run("MCP intermediate symlink hop through SSOT rejected even without command member", func(t *testing.T) {
+		f := newTestFixture(t)
+		outsidePath := filepath.Join(f.root, "outside", "valid.json")
+		outsideInitial := "{\n  \"mcpServers\": {\n    \"proj-mcp\": {\n      \"type\": \"http\",\n      \"url\": \"https://example.invalid/mcp\"\n    }\n  }\n}\n"
+		f.writeFile(outsidePath, outsideInitial, 0o644)
+
+		ssotHop := filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "config.json")
+		if err := os.MkdirAll(filepath.Dir(ssotHop), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsidePath, ssotHop); err != nil {
+			t.Fatal(err)
+		}
+		f.reload()
+
+		mcpLink := filepath.Join(f.project, ".mcp.json")
+		if err := os.Symlink(ssotHop, mcpLink); err != nil {
+			t.Fatal(err)
+		}
+
+		f.writePlugin("mcp-only-ssot-hop", `version: 1
+id: mcp-only-ssot-hop
+resources:
+  mcp:
+    - server: proj-mcp
+      scope: project
+`)
+
+		mgr := f.manager()
+		for _, enabled := range []bool{true, false} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "mcp-only-ssot-hop",
+				Clients:  []client.ID{client.Claude},
+				Enabled:  enabled,
+				DryRun:   true,
+			})
+			if err == nil || !strings.Contains(err.Error(), "SSOT root") {
+				t.Fatalf("enabled=%v expected SSOT root conflict for intermediate hop, got %v", enabled, err)
+			}
+		}
+	})
+}
