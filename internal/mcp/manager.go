@@ -310,6 +310,7 @@ type filePlan struct {
 	result         []byte
 	changed        bool
 	verifyOnly     bool
+	targeted       bool
 	createdDirs    []string
 	rolledBack     bool
 }
@@ -343,7 +344,7 @@ func (p *PreparedApply) TargetPaths() []string {
 	}
 	paths := make([]string, 0, len(p.plans))
 	for _, plan := range p.plans {
-		if plan.verifyOnly && !plan.changed {
+		if !plan.targeted && !plan.changed {
 			continue
 		}
 		paths = append(paths, plan.resolvedPath)
@@ -434,6 +435,9 @@ func (p *PreparedApply) verifyPending(committed map[*filePlan]bool) error {
 	}
 	for _, plan := range p.plans {
 		if committed[plan] {
+			if err := verifyCommitted(plan); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := verifyUnchanged(plan); err != nil {
@@ -495,7 +499,7 @@ func (p *PreparedApply) Apply() error {
 			atomicfile.RemoveDirectories(created)
 			return p.failWithRollback(fmt.Errorf("write MCP config %s: %w", plan.requestedPath, err))
 		}
-		plan.writtenMode = atomicfile.ActualPerm(plan.resolvedPath, mode)
+		plan.writtenMode = atomicfile.NormalizePerm(mode)
 		p.committed = append(p.committed, plan)
 		committed[plan] = true
 	}
@@ -712,6 +716,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		if err != nil {
 			return nil, err
 		}
+		plan.targeted = true
 		existing, exists, err := plan.document.server(operation.Server)
 		if err != nil {
 			return nil, fmt.Errorf("inspect %s server %s: %w", path, operation.Server, err)
@@ -740,8 +745,27 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		// an identical catalog-managed entry from the current project's config
 		// while leaving user-owned project overrides untouched.
 		if operation.Scope == ScopeGlobal && operation.Enabled && m.SupportsScope(operation.Client, ScopeProject) {
+			plan.verifyOnly = true
 			if err := m.planAutoPromotion(operation, server, path, plan.canonicalPath, plans, addAlias); err != nil {
 				return nil, err
+			}
+		}
+	}
+	if len(conflicts) == 0 {
+		for _, operation := range ordered {
+			if operation.Scope != ScopeProject || !operation.Enabled || !m.SupportsScope(operation.Client, ScopeGlobal) {
+				continue
+			}
+			server, ok := liveCatalog.Server(operation.Server)
+			if !ok {
+				continue
+			}
+			conflict, err := m.checkGlobalMutualExclusion(operation, server, plans, addAlias)
+			if err != nil {
+				return nil, err
+			}
+			if conflict != nil {
+				conflicts = append(conflicts, *conflict)
 			}
 		}
 	}

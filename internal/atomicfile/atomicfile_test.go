@@ -132,6 +132,115 @@ func TestResolveAndCanonicalPathDanglingSymlinks(t *testing.T) {
 	}
 }
 
+func TestResolveAndCanonicalPathDanglingSymlinkDotDotThroughIntermediateSymlink(t *testing.T) {
+	root := t.TempDir()
+	deepNested := filepath.Join(root, "deep", "nested")
+	if err := os.MkdirAll(deepNested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// hop -> deep/nested; .mcp.json -> hop/../config.json where deep/config.json does not exist yet.
+	if err := os.Symlink(filepath.Join("deep", "nested"), filepath.Join(root, "hop")); err != nil {
+		t.Fatal(err)
+	}
+	mcpLink := filepath.Join(root, ".mcp.json")
+	if err := os.Symlink("hop"+string(filepath.Separator)+".."+string(filepath.Separator)+"config.json", mcpLink); err != nil {
+		t.Fatal(err)
+	}
+
+	wantTarget := filepath.Join(root, "deep", "config.json")
+	wantResolve, err := Resolve(wantTarget)
+	if err != nil {
+		t.Fatalf("Resolve(wantTarget): %v", err)
+	}
+	wantCanon, err := CanonicalPath(wantTarget)
+	if err != nil {
+		t.Fatalf("CanonicalPath(wantTarget): %v", err)
+	}
+
+	gotResolve, err := Resolve(mcpLink)
+	if err != nil {
+		t.Fatalf("Resolve(mcpLink): %v", err)
+	}
+	if gotResolve != wantResolve {
+		t.Fatalf("Resolve(.mcp.json -> hop/../config.json) = %q, want %q", gotResolve, wantResolve)
+	}
+
+	gotCanon, err := CanonicalPath(mcpLink)
+	if err != nil {
+		t.Fatalf("CanonicalPath(mcpLink): %v", err)
+	}
+	if gotCanon != wantCanon {
+		t.Fatalf("CanonicalPath(.mcp.json -> hop/../config.json) = %q, want %q", gotCanon, wantCanon)
+	}
+
+	// Multi-hop: second.json -> sub/../.mcp.json where sub -> deep/nested (or another symlink).
+	if err := os.MkdirAll(filepath.Join(root, "subreal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("subreal", filepath.Join(root, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	secondLink := filepath.Join(root, "second.json")
+	if err := os.Symlink("sub"+string(filepath.Separator)+".."+string(filepath.Separator)+".mcp.json", secondLink); err != nil {
+		t.Fatal(err)
+	}
+	gotMultiResolve, err := Resolve(secondLink)
+	if err != nil {
+		t.Fatalf("Resolve(secondLink): %v", err)
+	}
+	if gotMultiResolve != wantResolve {
+		t.Fatalf("Resolve(multi-hop dangling) = %q, want %q", gotMultiResolve, wantResolve)
+	}
+
+	// Direct uncleaned path containing hop/../config.json must also expand hop before "..".
+	rawHopDotDot := root + string(filepath.Separator) + "hop" + string(filepath.Separator) + ".." + string(filepath.Separator) + "config.json"
+	gotRawResolve, err := Resolve(rawHopDotDot)
+	if err != nil {
+		t.Fatalf("Resolve(rawHopDotDot): %v", err)
+	}
+	if gotRawResolve != wantResolve {
+		t.Fatalf("Resolve(raw hop/../config.json) = %q, want %q", gotRawResolve, wantResolve)
+	}
+
+	// EvalPath must match Resolve for the dangling file and also accept directory targets.
+	gotEval, err := EvalPath(mcpLink)
+	if err != nil {
+		t.Fatalf("EvalPath(mcpLink): %v", err)
+	}
+	if gotEval != wantResolve {
+		t.Fatalf("EvalPath(mcpLink) = %q, want %q", gotEval, wantResolve)
+	}
+
+	// Dangling intermediate hop: danglingHop -> deep/missing, viaDangling -> danglingHop/../config.json
+	// must collapse "missing/.." back to deep and resolve to deep/config.json.
+	if err := os.Symlink(filepath.Join("deep", "missing"), filepath.Join(root, "danglinghop")); err != nil {
+		t.Fatal(err)
+	}
+	viaDanglingHop := filepath.Join(root, "via-dangling-hop.json")
+	if err := os.Symlink("danglinghop"+string(filepath.Separator)+".."+string(filepath.Separator)+"config.json", viaDanglingHop); err != nil {
+		t.Fatal(err)
+	}
+	gotViaDanglingHop, err := Resolve(viaDanglingHop)
+	if err != nil {
+		t.Fatalf("Resolve(viaDanglingHop): %v", err)
+	}
+	if gotViaDanglingHop != wantResolve {
+		t.Fatalf("Resolve(viaDanglingHop) = %q, want %q", gotViaDanglingHop, wantResolve)
+	}
+
+	// Non-directory traversal via "." or ".." must fail.
+	regFile := filepath.Join(root, "regular.json")
+	if err := os.WriteFile(regFile, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Resolve(regFile + string(filepath.Separator) + "."); err == nil {
+		t.Fatal("Resolve(regular.json/.) unexpectedly succeeded")
+	}
+	if _, err := Resolve(regFile + string(filepath.Separator) + ".."); err == nil {
+		t.Fatal("Resolve(regular.json/..) unexpectedly succeeded")
+	}
+}
+
 func TestResolveAndCanonicalPathErrors(t *testing.T) {
 	root := t.TempDir()
 
@@ -268,7 +377,7 @@ func TestCanonicalPathCaseInsensitiveVolume(t *testing.T) {
 	}
 }
 
-func TestPermNormalizationAndActualPerm(t *testing.T) {
+func TestPermNormalization(t *testing.T) {
 	if got := normalizePermForOS("windows", 0o600); got != 0o666 {
 		t.Fatalf("normalizePermForOS(windows, 0600) = %#o, want 0666", got)
 	}
@@ -295,12 +404,16 @@ func TestPermNormalizationAndActualPerm(t *testing.T) {
 	if err := Write(target, []byte("{}\n"), 0o600); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	actual := ActualPerm(target, 0o600)
-	if !EquivalentPerm(actual, 0o600) {
-		t.Fatalf("ActualPerm(0600) = %#o, not equivalent to 0600 on %s", actual, runtime.GOOS)
+	normalized := NormalizePerm(0o600)
+	_, _, actual, err := Read(target)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
 	}
-	if runtime.GOOS != "windows" && actual != 0o600 {
-		t.Fatalf("ActualPerm(0600) on %s = %#o, want 0600", runtime.GOOS, actual)
+	if !EquivalentPerm(actual, normalized) {
+		t.Fatalf("Read mode = %#o, not equivalent to NormalizePerm(0600) = %#o on %s", actual, normalized, runtime.GOOS)
+	}
+	if runtime.GOOS != "windows" && normalized != 0o600 {
+		t.Fatalf("NormalizePerm(0600) on %s = %#o, want 0600", runtime.GOOS, normalized)
 	}
 }
 

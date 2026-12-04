@@ -119,16 +119,6 @@ func equivalentPermForOS(goos string, a, b os.FileMode) bool {
 	return normalizePermForOS(goos, a) == normalizePermForOS(goos, b)
 }
 
-// ActualPerm returns path's current permission bits from os.Stat, falling back
-// to NormalizePerm(fallback) when path cannot be stat'd.
-func ActualPerm(path string, fallback os.FileMode) os.FileMode {
-	info, err := os.Stat(path)
-	if err != nil {
-		return NormalizePerm(fallback)
-	}
-	return info.Mode().Perm()
-}
-
 // EnsureParentDirectory creates path and its missing ancestors and returns
 // the directories it created, deepest first, for RemoveDirectories to undo.
 func EnsureParentDirectory(path string) ([]string, error) {

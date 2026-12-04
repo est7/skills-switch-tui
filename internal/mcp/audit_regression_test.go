@@ -1910,3 +1910,206 @@ func TestStateAtProjectConflictNotHiddenByCorruptGlobalConfig(t *testing.T) {
 		t.Fatal("StateAt(project disabled with corrupt global) unexpectedly succeeded")
 	}
 }
+
+// R5-B5(a): Post-merge batch mutual exclusion must catch cases where another
+// client's project operation in the same batch mutates a file shared with a
+// client's global config.
+func TestBatchPostMergeMutualExclusionSharedFileBetweenClients(t *testing.T) {
+	alphaClient := client.ID("alpha")
+	betaClient := client.ID("beta")
+	newAlphaBetaManager := func(t *testing.T, project, home string) Manager {
+		t.Helper()
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			alphaClient: {
+				ProjectMCPFile:   ".alpha.json",
+				ProjectMCPFormat: client.MCPClaudeJSON,
+				UserMCPFile:      ".alpha-global.json",
+				UserMCPFormat:    client.MCPClaudeJSON,
+			},
+			betaClient: {
+				ProjectMCPFile:   ".beta/mcp.json",
+				ProjectMCPFormat: client.MCPClaudeJSON,
+				UserMCPFile:      ".beta-global.json",
+				UserMCPFormat:    client.MCPClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		return NewManagerWithUserHome(project, home, Catalog{Servers: map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		}}, registry)
+	}
+
+	t.Run("project enables on two clients where beta project aliases alpha global", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		globalAlpha := filepath.Join(home, ".alpha-global.json")
+		projectAlpha := filepath.Join(project, ".alpha.json")
+		projectBetaDir := filepath.Join(project, ".beta")
+		if err := os.MkdirAll(projectBetaDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(globalAlpha, filepath.Join(projectBetaDir, "mcp.json")); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := newAlphaBetaManager(t, project, home)
+
+		err := manager.Apply([]Operation{
+			{Server: "context7", Client: alphaClient, Scope: ScopeProject, Enabled: true},
+			{Server: "context7", Client: betaClient, Scope: ScopeProject, Enabled: true},
+		})
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) || !strings.Contains(err.Error(), "globally configured") {
+			t.Fatalf("Apply() error = %v, want ConflictError mentioning globally configured", err)
+		}
+		if _, statErr := os.Lstat(projectAlpha); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("project .alpha.json was created despite post-merge conflict: %v", statErr)
+		}
+		if _, statErr := os.Lstat(globalAlpha); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("global .alpha-global.json was created despite post-merge conflict: %v", statErr)
+		}
+	})
+
+	t.Run("atomic demote of alpha while beta project re-adds to shared alpha global", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		globalAlpha := filepath.Join(home, ".alpha-global.json")
+		origGlobal := "{\n  \"mcpServers\": {\n    \"context7\": {\n      \"type\": \"stdio\",\n      \"command\": \"npx\"\n    }\n  }\n}\n"
+		writeTestFile(t, globalAlpha, origGlobal)
+		projectBetaDir := filepath.Join(project, ".beta")
+		if err := os.MkdirAll(projectBetaDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(globalAlpha, filepath.Join(projectBetaDir, "mcp.json")); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := newAlphaBetaManager(t, project, home)
+
+		err := manager.Apply([]Operation{
+			{Server: "context7", Client: alphaClient, Scope: ScopeGlobal, Enabled: false},
+			{Server: "context7", Client: alphaClient, Scope: ScopeProject, Enabled: true},
+			{Server: "context7", Client: betaClient, Scope: ScopeProject, Enabled: true},
+		})
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) || !strings.Contains(err.Error(), "globally configured") {
+			t.Fatalf("Apply() error = %v, want ConflictError mentioning globally configured", err)
+		}
+		if got := readTestFile(t, globalAlpha); got != origGlobal {
+			t.Fatalf("globalAlpha was mutated despite conflict:\ngot:\n%s\nwant:\n%s", got, origGlobal)
+		}
+	})
+}
+
+// R5-B5(b): Global auto-promotion must verify dependency plans even when the
+// global plan initially matches (no-op) or was already committed earlier in the
+// same Apply write loop.
+func TestGlobalAutoPromotionVerifiesDependencyPlans(t *testing.T) {
+	t.Run("no-op global plan deleted externally before project auto-promotion write", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		globalClaude := filepath.Join(home, ".claude.json")
+		projectClaude := filepath.Join(project, ".mcp.json")
+		entry := "{\n  \"mcpServers\": {\n    \"context7\": {\n      \"type\": \"stdio\",\n      \"command\": \"npx\"\n    }\n  }\n}\n"
+		writeTestFile(t, globalClaude, entry)
+		writeTestFile(t, projectClaude, entry)
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		manager.beforeWrite = func(path string) {
+			if path == projectClaude {
+				_ = os.Remove(globalClaude)
+			}
+		}
+
+		err := manager.Apply([]Operation{
+			{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: true},
+		})
+		if err == nil || !strings.Contains(err.Error(), "MCP config changed during operation") {
+			t.Fatalf("Apply() error = %v, want MCP config changed during operation", err)
+		}
+		if got := readTestFile(t, projectClaude); got != entry {
+			t.Fatalf("projectClaude was modified despite global deletion:\ngot:\n%s\nwant:\n%s", got, entry)
+		}
+	})
+
+	t.Run("committed global plan deleted externally before project auto-promotion write", func(t *testing.T) {
+		base := t.TempDir()
+		home := filepath.Join(base, "a-home")
+		project := filepath.Join(base, "z-project")
+		globalClaude := filepath.Join(home, ".claude.json")
+		projectClaude := filepath.Join(project, ".mcp.json")
+		entry := "{\n  \"mcpServers\": {\n    \"context7\": {\n      \"type\": \"stdio\",\n      \"command\": \"npx\"\n    }\n  }\n}\n"
+		writeTestFile(t, globalClaude, "{\n  \"mcpServers\": {}\n}\n")
+		writeTestFile(t, projectClaude, entry)
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		manager.beforeWrite = func(path string) {
+			if path == projectClaude {
+				_ = os.Remove(globalClaude)
+			}
+		}
+
+		err := manager.Apply([]Operation{
+			{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: true},
+		})
+		if err == nil || !strings.Contains(err.Error(), "MCP config changed during operation") {
+			t.Fatalf("Apply() error = %v, want MCP config changed during operation", err)
+		}
+		if got := readTestFile(t, projectClaude); got != entry {
+			t.Fatalf("projectClaude was modified despite committed global deletion:\ngot:\n%s\nwant:\n%s", got, entry)
+		}
+	})
+}
+
+// R5-B6: writtenMode must record NormalizePerm(mode) rather than post-rename
+// os.Stat, so an external chmod immediately after atomicfile.Write is detected
+// as mode drift on rollback instead of silently overwritten.
+func TestWriteModeUsesNormalizedModeAndDetectsPostWriteChmodOnRollback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX chmod 0600 vs 0644 distinction requires non-Windows")
+	}
+
+	project := t.TempDir()
+	home := t.TempDir()
+	projectCodex := filepath.Join(project, ".codex", "config.toml")
+	writeTestFile(t, projectCodex, "# original\n")
+	if err := os.Chmod(projectCodex, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := testDualScopeManager(project, home, map[string]Server{
+		"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+	})
+	manager.writeFile = func(path string, data []byte, mode os.FileMode) error {
+		// .codex/config.toml sorts before .mcp.json so it commits first.
+		if strings.HasSuffix(path, "config.toml") {
+			if err := testDefaultWriteFile(path, data, mode); err != nil {
+				return err
+			}
+			// Simulate external chmod right after atomicfile.Write renames the file.
+			return os.Chmod(path, 0o600)
+		}
+		return errors.New("injected claude failure")
+	}
+
+	err := manager.Apply([]Operation{
+		{Server: "context7", Client: client.Codex, Scope: ScopeProject, Enabled: true},
+		{Server: "context7", Client: client.Claude, Scope: ScopeProject, Enabled: true},
+	})
+	if err == nil || !strings.Contains(err.Error(), "refuse to overwrite concurrently changed config during rollback") {
+		t.Fatalf("Apply() error = %v, want rollback refusal on post-write chmod drift", err)
+	}
+	info, statErr := os.Stat(projectCodex)
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("externally chmodded mode = %#o, want 0600 preserved", info.Mode().Perm())
+	}
+}

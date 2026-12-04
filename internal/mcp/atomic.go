@@ -63,10 +63,14 @@ func expectPlanState(plan *filePlan, exists bool, data []byte, mode os.FileMode,
 }
 
 func verifyUnchanged(plan *filePlan) error {
-	if !plan.changed && !plan.verifyOnly {
-		return nil
-	}
 	if err := expectPlanState(plan, plan.existed, plan.original, plan.originalMode, true); err != nil {
+		return fmt.Errorf("MCP config changed during operation: %s: %w", plan.requestedPath, err)
+	}
+	return nil
+}
+
+func verifyCommitted(plan *filePlan) error {
+	if err := expectPlanState(plan, true, plan.result, plan.writtenMode, true); err != nil {
 		return fmt.Errorf("MCP config changed during operation: %s: %w", plan.requestedPath, err)
 	}
 	return nil
