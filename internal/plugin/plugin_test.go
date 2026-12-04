@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/catalog"
 	"github.com/est7/skills-switch-tui/internal/client"
 	"github.com/est7/skills-switch-tui/internal/hooks"
@@ -2583,5 +2584,199 @@ func TestCrossStepSlotKeyAndAncestorEdgeCases(t *testing.T) {
 	agentSame := txSlotEntry{canonPath: "/cs/dir/check.md", category: slotUserResource, kind: KindAgent, id: "shared/check.md", client: "b"}
 	if slotsCoalesce(cmdLower, agentSame) {
 		t.Fatal("expected distinct resource kinds on same slot not to coalesce")
+	}
+}
+
+func TestDisableDistinctSlotsSharingSymlinkedSSOT(t *testing.T) {
+	t.Run("command and agent sharing symlinked SSOT file", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				ProjectCommandsDir: ".custom/commands",
+				ProjectAgentsDir:   ".custom/agents",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+
+		sharedSSOT := filepath.Join(f.root, "shared-prompt.md")
+		f.writeFile(sharedSSOT, "# Shared prompt\n", 0o644)
+
+		cmdSSOT := filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "alias-cmd.md")
+		agentSSOT := filepath.Join(f.layout.UserResourceRoot("agents"), "shared", "alias-agent.md")
+		for _, p := range []string{cmdSSOT, agentSSOT} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(sharedSSOT, p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.reload()
+
+		f.writePlugin("shared-ssot-target", `version: 1
+id: shared-ssot-target
+resources:
+  commands:
+    - id: shared/alias-cmd.md
+      scope: project
+  agents:
+    - id: shared/alias-agent.md
+      scope: project
+`)
+
+		mgr := f.manager()
+		enableRes, err := mgr.Apply(ApplyRequest{
+			PluginID: "shared-ssot-target",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+		})
+		if err != nil || !enableRes.Changed {
+			t.Fatalf("enable err=%v res=%+v", err, enableRes)
+		}
+		cmdTarget := filepath.Join(f.project, ".custom", "commands", "alias-cmd.md")
+		agentTarget := filepath.Join(f.project, ".custom", "agents", "alias-agent.md")
+		assertExists(t, cmdTarget)
+		assertExists(t, agentTarget)
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "shared-ssot-target",
+			Clients:  []client.ID{"custom"},
+			Enabled:  false,
+			DryRun:   true,
+		}); err != nil {
+			t.Fatalf("dry-run disable failed: %v", err)
+		}
+
+		disableRes, err := mgr.Apply(ApplyRequest{
+			PluginID: "shared-ssot-target",
+			Clients:  []client.ID{"custom"},
+			Enabled:  false,
+		})
+		if err != nil || !disableRes.Changed {
+			t.Fatalf("disable err=%v res=%+v", err, disableRes)
+		}
+		assertNotExists(t, cmdTarget)
+		assertNotExists(t, agentTarget)
+	})
+
+	t.Run("skill and command sharing symlinked SSOT ancestor dir", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				ProjectSkillsDir:   ".custom/skills",
+				ProjectCommandsDir: ".custom/commands",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+
+		skillSSOT := filepath.Join(f.layout.SkillsRoot(), "local", "shared", "bundled")
+		skillMD := filepath.Join(skillSSOT, "SKILL.md")
+		f.writeFile(skillMD, "---\nname: bundled\ndescription: Shared bundle skill\n---\n# Bundled\n", 0o644)
+
+		cmdSSOT := filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "bundled-check.md")
+		if err := os.MkdirAll(filepath.Dir(cmdSSOT), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(skillMD, cmdSSOT); err != nil {
+			t.Fatal(err)
+		}
+		f.reload()
+
+		f.writePlugin("shared-bundle-ancestor", `version: 1
+id: shared-bundle-ancestor
+resources:
+  skills:
+    - id: local-shared/bundled/bundled
+      scope: project
+  commands:
+    - id: shared/bundled-check.md
+      scope: project
+`)
+
+		mgr := f.manager()
+		enableRes, err := mgr.Apply(ApplyRequest{
+			PluginID: "shared-bundle-ancestor",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+		})
+		if err != nil || !enableRes.Changed {
+			t.Fatalf("enable err=%v res=%+v", err, enableRes)
+		}
+		skillTarget := filepath.Join(f.project, ".custom", "skills", "bundled")
+		cmdTarget := filepath.Join(f.project, ".custom", "commands", "bundled-check.md")
+		assertExists(t, skillTarget)
+		assertExists(t, cmdTarget)
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "shared-bundle-ancestor",
+			Clients:  []client.ID{"custom"},
+			Enabled:  false,
+			DryRun:   true,
+		}); err != nil {
+			t.Fatalf("dry-run disable failed: %v", err)
+		}
+		disableRes, err := mgr.Apply(ApplyRequest{
+			PluginID: "shared-bundle-ancestor",
+			Clients:  []client.ID{"custom"},
+			Enabled:  false,
+		})
+		if err != nil || !disableRes.Changed {
+			t.Fatalf("disable err=%v res=%+v", err, disableRes)
+		}
+		assertNotExists(t, skillTarget)
+		assertNotExists(t, cmdTarget)
+	})
+}
+
+func TestCanonicalSlotPathEdgeCases(t *testing.T) {
+	if _, err := canonicalSlotPath(""); err == nil {
+		t.Fatal("expected error for empty path")
+	}
+
+	root := t.TempDir()
+	realDir := filepath.Join(root, "deep", "nested")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, filepath.Join(root, "hop")); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(root, "shared-target.md")
+	if err := os.WriteFile(targetFile, []byte("shared\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	slotLink := filepath.Join(root, "deep", "Check.md")
+	if err := os.Symlink(targetFile, slotLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// hop/.. must expand hop (-> deep/nested) before popping .. (-> deep),
+	// and the leaf symlink Check.md must not be dereferenced to shared-target.md.
+	got, err := canonicalSlotPath(filepath.Join(root, "hop") + string(filepath.Separator) + ".." + string(filepath.Separator) + "Check.md")
+	if err != nil {
+		t.Fatalf("canonicalSlotPath(hop/../Check.md): %v", err)
+	}
+	canonDeep, err := atomicfile.CanonicalPath(filepath.Join(root, "deep"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLeaf := "Check.md"
+	if isCaseInsensitiveDir(t, filepath.Join(root, "deep")) {
+		wantLeaf = "check.md"
+	}
+	want := filepath.Join(canonDeep, wantLeaf)
+	if got != want {
+		t.Fatalf("canonicalSlotPath = %q, want %q", got, want)
+	}
+
+	// Regular file as parent must fail rather than silently resolving.
+	if _, err := canonicalSlotPath(filepath.Join(targetFile, "child.md")); err == nil {
+		t.Fatal("expected error when parent path is a regular file")
 	}
 }

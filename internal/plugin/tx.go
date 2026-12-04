@@ -875,7 +875,16 @@ func (m Manager) collectTransactionSlots(batches plannedBatches, mcpPrepared *mc
 	var resolveErrs []error
 
 	addSlot := func(rawPath string, category slotCategory, kind ResourceKind, id string, cid client.ID) {
-		canonPath, err := atomicfile.CanonicalPath(rawPath)
+		var (
+			canonPath string
+			err       error
+		)
+		switch category {
+		case slotMCPConfigFile, slotHookConfigFile:
+			canonPath, err = atomicfile.CanonicalPath(rawPath)
+		default:
+			canonPath, err = canonicalSlotPath(rawPath)
+		}
 		if err != nil {
 			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
 			return
@@ -1028,6 +1037,85 @@ func isSameOrAncestorPath(root, path string) bool {
 	return path == root || isStrictAncestorPath(root, path)
 }
 
+// canonicalSlotPath canonicalizes a projection slot by resolving only its parent
+// directory (and folding the leaf name's case only when that parent is
+// case-insensitive), so existing leaf symlinks are never dereferenced into
+// shared SSOT targets during disable or collision checks.
+func canonicalSlotPath(rawPath string) (string, error) {
+	if rawPath == "" {
+		return "", errors.New("path must not be empty")
+	}
+	parent, base, ok := splitRawParentAndBase(rawPath)
+	if !ok {
+		return atomicfile.CanonicalPath(rawPath)
+	}
+	canonParent, err := atomicfile.CanonicalPath(parent)
+	if err != nil {
+		return "", err
+	}
+	caseInsensitive, err := probeDirCaseInsensitive(canonParent)
+	if err != nil {
+		return "", err
+	}
+	if caseInsensitive {
+		base = strings.ToLower(base)
+	}
+	return filepath.Join(canonParent, base), nil
+}
+
+func splitRawParentAndBase(rawPath string) (string, string, bool) {
+	vol := filepath.VolumeName(rawPath)
+	rest := rawPath[len(vol):]
+	if rest == "" || os.IsPathSeparator(rest[len(rest)-1]) {
+		return "", "", false
+	}
+	lastSep := -1
+	for i := len(rest) - 1; i >= 0; i-- {
+		if os.IsPathSeparator(rest[i]) {
+			lastSep = i
+			break
+		}
+	}
+	var parent, base string
+	switch {
+	case lastSep < 0:
+		if vol == "" {
+			parent = "."
+		} else {
+			parent = vol + "."
+		}
+		base = rest
+	case lastSep == 0:
+		parent = rawPath[:len(vol)+1]
+		base = rest[1:]
+	default:
+		parent = rawPath[:len(vol)+lastSep]
+		base = rest[lastSep+1:]
+	}
+	if base == "" || base == "." || base == ".." {
+		return "", "", false
+	}
+	return parent, base, true
+}
+
+func probeDirCaseInsensitive(canonDir string) (bool, error) {
+	for idx := range 16 {
+		probe := fmt.Sprintf(".skills-switch-case-probe-%d-A", idx)
+		candidate := filepath.Join(canonDir, probe)
+		if _, err := os.Lstat(candidate); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		canonProbe, err := atomicfile.CanonicalPath(candidate)
+		if err != nil {
+			return false, err
+		}
+		return filepath.Base(canonProbe) != probe, nil
+	}
+	return false, fmt.Errorf("exhausted case-sensitivity probes under %s", canonDir)
+}
+
 func (m Manager) canonicalSSOTRoots() []string {
 	seen := make(map[string]struct{})
 	var roots []string
@@ -1066,6 +1154,9 @@ func (m Manager) plannedSkillAndHookSlots(batches plannedBatches) map[string]str
 			return
 		}
 		slots[filepath.Clean(path)] = struct{}{}
+		if slotCanon, err := canonicalSlotPath(path); err == nil {
+			slots[slotCanon] = struct{}{}
+		}
 		if canon, err := atomicfile.CanonicalPath(path); err == nil {
 			slots[canon] = struct{}{}
 		}
