@@ -272,8 +272,8 @@ func TestConfinedExecuteAndRollbackRefuseSymlinkEscape(t *testing.T) {
 		}
 
 		err = applied.Restore()
-		if err == nil || !strings.Contains(err.Error(), "escapes root") {
-			t.Fatalf("Restore() error = %v, want root escape refusal", err)
+		if err != nil {
+			t.Fatalf("Restore() error = %v, want nil when original parent was unlinked", err)
 		}
 		// Outside symlink and directory MUST remain untouched.
 		assertTarget(t, outsideTarget, source)
@@ -954,4 +954,177 @@ func TestRollbackCleansNestedDirsAcrossAliasedDeepProjectRootAndShallowHome(t *t
 	}
 	assertMissing(t, filepath.Join(realRoot, "shared", "nested"))
 	assertMissing(t, filepath.Join(realRoot, "shared"))
+}
+
+func TestRollbackUsesRetainedParentHandleWhenRealParentDirectoryIsReplaced(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("create and createdDirectory rollback operate on renamed agents-old without touching replacement agents", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		agentsDir := filepath.Join(projectRoot, ".claude", "agents")
+		if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		src := filepath.Join(t.TempDir(), "src.md")
+		otherSrc := filepath.Join(t.TempDir(), "other.md")
+		for _, p := range []string{src, otherSrc} {
+			if err := os.WriteFile(p, []byte("ok\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		target := filepath.Join(agentsDir, "sub", "bot.md")
+		applied, err := (Engine{Label: "test"}).Execute([]Change{
+			Create(target, src).WithRoot(projectRoot),
+		})
+		if err != nil {
+			t.Fatalf("Execute(Create): %v", err)
+		}
+		defer func() {
+			if closeErr := applied.Close(); closeErr != nil {
+				t.Fatalf("Close(): %v", closeErr)
+			}
+		}()
+		assertTarget(t, target, src)
+
+		// Rename agents -> agents-old and plant a replacement agents/sub/bot.md.
+		agentsOld := filepath.Join(projectRoot, ".claude", "agents-old")
+		if err := os.Rename(agentsDir, agentsOld); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(agentsDir, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		replacementLink := filepath.Join(agentsDir, "sub", "bot.md")
+		if err := os.Symlink(otherSrc, replacementLink); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := applied.Restore(); err != nil {
+			t.Fatalf("Restore(): %v", err)
+		}
+		assertMissing(t, filepath.Join(agentsOld, "sub", "bot.md"))
+		assertMissing(t, filepath.Join(agentsOld, "sub"))
+		assertTarget(t, replacementLink, otherSrc)
+
+		// Second Close must remain idempotent with zero error.
+		if err := applied.Close(); err != nil {
+			t.Fatalf("second Close(): %v", err)
+		}
+	})
+
+	t.Run("remove and replace rollback restore agents-old without touching replacement agents", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		agentsDir := filepath.Join(projectRoot, ".claude", "agents")
+		if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srcOld := filepath.Join(t.TempDir(), "old.md")
+		srcNew := filepath.Join(t.TempDir(), "new.md")
+		srcKeep := filepath.Join(t.TempDir(), "keep.md")
+		for _, p := range []string{srcOld, srcNew, srcKeep} {
+			if err := os.WriteFile(p, []byte("ok\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		remLink := filepath.Join(agentsDir, "rem.md")
+		repLink := filepath.Join(agentsDir, "rep.md")
+		if err := os.Symlink(srcOld, remLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(srcOld, repLink); err != nil {
+			t.Fatal(err)
+		}
+
+		applied, err := (Engine{Label: "test"}).Execute([]Change{
+			Remove(remLink, srcOld).WithRoot(projectRoot),
+			Replace(repLink, srcOld, srcNew).WithRoot(projectRoot),
+		})
+		if err != nil {
+			t.Fatalf("Execute(Remove, Replace): %v", err)
+		}
+
+		agentsOld := filepath.Join(projectRoot, ".claude", "agents-old")
+		if err := os.Rename(agentsDir, agentsOld); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		replacementRep := filepath.Join(agentsDir, "rep.md")
+		if err := os.Symlink(srcKeep, replacementRep); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := applied.Restore(); err != nil {
+			t.Fatalf("Restore(): %v", err)
+		}
+		assertTarget(t, filepath.Join(agentsOld, "rem.md"), srcOld)
+		assertTarget(t, filepath.Join(agentsOld, "rep.md"), srcOld)
+		assertMissing(t, filepath.Join(agentsDir, "rem.md"))
+		assertTarget(t, replacementRep, srcKeep)
+	})
+}
+
+func TestResolveAbsoluteSymlinkInsideCanonicalIsCaseSensitive(t *testing.T) {
+	t.Run("relWithinCanonicalRoot rejects case mismatch and sibling prefixes", func(t *testing.T) {
+		sep := string(filepath.Separator)
+		root := filepath.Clean(sep + "P" + sep + "Dev")
+		if rel, ok := relWithinCanonicalRoot(root, filepath.Clean(sep+"P"+sep+"dev"+sep+"items")); ok {
+			t.Fatalf("relWithinCanonicalRoot(%q, P/dev/items) = (%q, true), want false", root, rel)
+		}
+		if rel, ok := relWithinCanonicalRoot(root, filepath.Clean(sep+"P"+sep+"Dev2"+sep+"items")); ok {
+			t.Fatalf("relWithinCanonicalRoot(%q, P/Dev2/items) = (%q, true), want false", root, rel)
+		}
+		if rel, ok := relWithinCanonicalRoot(root, root); !ok || rel != "." {
+			t.Fatalf("relWithinCanonicalRoot(%q, same) = (%q, %v), want (\".\", true)", root, rel, ok)
+		}
+		if rel, ok := relWithinCanonicalRoot(root, filepath.Join(root, "items")); !ok || rel != "items" {
+			t.Fatalf("relWithinCanonicalRoot(%q, items) = (%q, %v), want (\"items\", true)", root, rel, ok)
+		}
+	})
+
+	t.Run("resolveAbsoluteSymlinkInsideCanonical handles valid, dangling, sibling, and case-sensitive paths", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require privileges on Windows")
+		}
+		base := t.TempDir()
+		devRoot := filepath.Join(base, "Dev")
+		devItems := filepath.Join(devRoot, "items")
+		siblingItems := filepath.Join(base, "Dev2", "items")
+		if err := os.MkdirAll(devItems, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(siblingItems, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		rel, broken, err := resolveAbsoluteSymlinkInsideCanonical(devRoot, devItems, devRoot, devItems)
+		if err != nil || broken || rel != "items" {
+			t.Fatalf("resolveAbsoluteSymlinkInsideCanonical(inside) = (%q, %v, %v), want (\"items\", false, nil)", rel, broken, err)
+		}
+
+		_, broken, err = resolveAbsoluteSymlinkInsideCanonical(devRoot, filepath.Join(devRoot, "missing"), devRoot, "missing")
+		if err != nil || !broken {
+			t.Fatalf("resolveAbsoluteSymlinkInsideCanonical(dangling inside) = (_, %v, %v), want broken=true, err=nil", broken, err)
+		}
+
+		if _, _, err := resolveAbsoluteSymlinkInsideCanonical(devRoot, siblingItems, devRoot, siblingItems); err == nil || !strings.Contains(err.Error(), "escapes root") {
+			t.Fatalf("resolveAbsoluteSymlinkInsideCanonical(sibling) err = %v, want escapes root", err)
+		}
+
+		// On case-sensitive filesystems, P/dev/items is distinct from P/Dev and must be rejected as an escape.
+		if _, statErr := os.Lstat(filepath.Join(base, "dev")); errors.Is(statErr, os.ErrNotExist) {
+			lowerItems := filepath.Join(base, "dev", "items")
+			if err := os.MkdirAll(lowerItems, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := resolveAbsoluteSymlinkInsideCanonical(devRoot, lowerItems, devRoot, lowerItems); err == nil || !strings.Contains(err.Error(), "escapes root") {
+				t.Fatalf("resolveAbsoluteSymlinkInsideCanonical(case-mismatch on CS dir) err = %v, want escapes root", err)
+			}
+		}
+	})
 }

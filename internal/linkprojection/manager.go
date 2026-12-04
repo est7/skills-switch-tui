@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/linktransaction"
 )
 
@@ -187,23 +188,23 @@ func (p *Prepared) Rollback() error {
 	return errors.Join(err, closeErr)
 }
 
-// Finalize releases pinned root handles after the transaction commits.
-// Finalize is idempotent.
+// Finalize releases retained parent and pinned root handles after the
+// transaction commits. Finalize is idempotent.
 func (p *Prepared) Finalize() error {
 	if p == nil {
 		return nil
 	}
 	p.finalized = true
-	return p.closeRoots()
+	return errors.Join(p.executed.Close(), p.closeRoots())
 }
 
-// Close releases any pinned root handles retained by this prepared transaction.
-// Close is idempotent.
+// Close releases any retained parent and pinned root handles retained by this
+// prepared transaction. Close is idempotent.
 func (p *Prepared) Close() error {
 	if p == nil {
 		return nil
 	}
-	return p.closeRoots()
+	return errors.Join(p.executed.Close(), p.closeRoots())
 }
 
 func (p *Prepared) closeRoots() error {
@@ -294,13 +295,13 @@ func (m Manager) PrepareChanges(disableFiles, enableFiles []File) (*Prepared, er
 
 	disableByTarget := make(map[string]File, len(disableFiles))
 	for _, file := range disableFiles {
-		target := filepath.Clean(file.TargetPath)
-		if previous, exists := disableByTarget[target]; exists && filepath.Clean(previous.SourcePath) != filepath.Clean(file.SourcePath) {
+		targetKey := canonicalSlotKey(file.TargetPath)
+		if previous, exists := disableByTarget[targetKey]; exists && canonicalSourceKey(previous.SourcePath) != canonicalSourceKey(file.SourcePath) {
 			conflicts = append(conflicts, Conflict{Path: file.TargetPath, Reason: "multiple disable sources map to the same target"})
 			continue
 		}
-		disableByTarget[target] = file
-		recordOrder(target)
+		disableByTarget[targetKey] = file
+		recordOrder(targetKey)
 	}
 
 	enableByTarget := make(map[string]File, len(enableFiles))
@@ -314,23 +315,27 @@ func (m Manager) PrepareChanges(disableFiles, enableFiles []File) (*Prepared, er
 			conflicts = append(conflicts, Conflict{Path: file.SourcePath, Reason: reason})
 			continue
 		}
-		target := filepath.Clean(file.TargetPath)
-		if previous, exists := enableByTarget[target]; exists && filepath.Clean(previous.SourcePath) != filepath.Clean(file.SourcePath) {
+		targetKey := canonicalSlotKey(file.TargetPath)
+		if previous, exists := enableByTarget[targetKey]; exists && canonicalSourceKey(previous.SourcePath) != canonicalSourceKey(file.SourcePath) {
 			conflicts = append(conflicts, Conflict{Path: file.TargetPath, Reason: "multiple sources map to the same target"})
 			continue
 		}
-		enableByTarget[target] = file
-		recordOrder(target)
+		enableByTarget[targetKey] = file
+		recordOrder(targetKey)
 	}
 
 	changes := make([]linktransaction.Change, 0, len(order))
 	expectations := make([]slotExpectation, 0, len(order))
 	targetPaths := make([]string, 0, len(order))
 
-	for _, target := range order {
-		disableFile, hasDisable := disableByTarget[target]
-		enableFile, hasEnable := enableByTarget[target]
-		targetPaths = append(targetPaths, target)
+	for _, targetKey := range order {
+		disableFile, hasDisable := disableByTarget[targetKey]
+		enableFile, hasEnable := enableByTarget[targetKey]
+		if hasEnable {
+			targetPaths = append(targetPaths, filepath.Clean(enableFile.TargetPath))
+		} else {
+			targetPaths = append(targetPaths, filepath.Clean(disableFile.TargetPath))
+		}
 
 		switch {
 		case hasDisable && hasEnable:
@@ -418,7 +423,7 @@ func planEnableTarget(roots *linktransaction.RootSet, file File) (*linktransacti
 		return &change, slotExpectation{
 			targetPath:        file.TargetPath,
 			root:              file.Root,
-			expectedTarget:    resolveLinkTarget(file.TargetPath, originalTarget),
+			expectedTarget:    resolveLinkTargetWithRoots(roots, file.Root, file.TargetPath, originalTarget),
 			validateNewSource: file.SourcePath,
 		}, nil
 	}
@@ -466,7 +471,7 @@ func planDisableTarget(roots *linktransaction.RootSet, file File) (*linktransact
 		return &change, slotExpectation{
 			targetPath:     file.TargetPath,
 			root:           file.Root,
-			expectedTarget: resolveLinkTarget(file.TargetPath, originalTarget),
+			expectedTarget: resolveLinkTargetWithRoots(roots, file.Root, file.TargetPath, originalTarget),
 		}, nil
 	}
 	if exists && matches {
@@ -478,7 +483,7 @@ func planDisableTarget(roots *linktransaction.RootSet, file File) (*linktransact
 		return &change, slotExpectation{
 			targetPath:     file.TargetPath,
 			root:           file.Root,
-			expectedTarget: resolveLinkTarget(file.TargetPath, originalTarget),
+			expectedTarget: resolveLinkTargetWithRoots(roots, file.Root, file.TargetPath, originalTarget),
 		}, nil
 	}
 	return nil, slotExpectation{
@@ -548,7 +553,7 @@ func planSwitchTarget(roots *linktransaction.RootSet, disableFile, enableFile Fi
 	return &change, slotExpectation{
 		targetPath:        enableFile.TargetPath,
 		root:              root,
-		expectedTarget:    resolveLinkTarget(enableFile.TargetPath, originalTarget),
+		expectedTarget:    resolveLinkTargetWithRoots(roots, root, enableFile.TargetPath, originalTarget),
 		validateNewSource: enableFile.SourcePath,
 	}, nil
 }
@@ -574,11 +579,90 @@ func (m Manager) newEngine() linktransaction.Engine {
 	}
 }
 
-func resolveLinkTarget(linkPath, rawTarget string) string {
-	if !filepath.IsAbs(rawTarget) {
-		rawTarget = filepath.Join(filepath.Dir(linkPath), rawTarget)
+func canonicalSlotKey(targetPath string) string {
+	if targetPath == "" {
+		return ""
 	}
-	return filepath.Clean(rawTarget)
+	clean := filepath.Clean(targetPath)
+	info, err := os.Lstat(clean)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		dir := filepath.Dir(clean)
+		canonDir, dirErr := atomicfile.CanonicalPath(dir)
+		if dirErr == nil {
+			base := filepath.Base(clean)
+			if dirIsCaseInsensitive(canonDir) {
+				base = strings.ToLower(base)
+			}
+			return filepath.Join(canonDir, base)
+		}
+	}
+	if canon, canonErr := atomicfile.CanonicalPath(clean); canonErr == nil {
+		return canon
+	}
+	return clean
+}
+
+func canonicalSourceKey(sourcePath string) string {
+	clean := filepath.Clean(sourcePath)
+	if canon, err := atomicfile.CanonicalPath(clean); err == nil {
+		return canon
+	}
+	return clean
+}
+
+func dirIsCaseInsensitive(canonDir string) bool {
+	for idx := range 16 {
+		probe := fmt.Sprintf(".skills-switch-case-probe-%d-A", idx)
+		candidate := filepath.Join(canonDir, probe)
+		if _, err := os.Lstat(candidate); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		canonProbe, err := atomicfile.CanonicalPath(candidate)
+		if err != nil {
+			return false
+		}
+		return filepath.Base(canonProbe) != probe
+	}
+	return false
+}
+
+func isRelativeTarget(target string) bool {
+	if filepath.IsAbs(target) || filepath.VolumeName(target) != "" {
+		return false
+	}
+	if os.PathSeparator == '\\' && (strings.HasPrefix(target, "/") || strings.HasPrefix(target, "\\")) {
+		return false
+	}
+	return true
+}
+
+func canonicalTargetParent(path string) string {
+	clean := filepath.Clean(path)
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if canonDir, err := atomicfile.CanonicalPath(dir); err == nil {
+		if dirIsCaseInsensitive(canonDir) {
+			base = strings.ToLower(base)
+		}
+		return filepath.Join(canonDir, base)
+	}
+	return clean
+}
+
+func resolveLinkTargetWithRoots(roots *linktransaction.RootSet, root, linkPath, rawTarget string) string {
+	resolved := rawTarget
+	if isRelativeTarget(rawTarget) {
+		parentDir := filepath.Dir(linkPath)
+		if roots != nil {
+			if realParent, err := roots.ResolveParent(root, linkPath); err == nil && realParent != "" {
+				parentDir = realParent
+			}
+		} else if canonParent, err := atomicfile.CanonicalPath(parentDir); err == nil {
+			parentDir = canonParent
+		}
+		resolved = filepath.Join(parentDir, rawTarget)
+	}
+	return canonicalTargetParent(resolved)
 }
 
 func matchingLegacySourceWithRoots(roots *linktransaction.RootSet, root, path string, sources []string) (string, bool, error) {
@@ -620,7 +704,7 @@ func inspectLinkWithRoots(roots *linktransaction.RootSet, root, path, source str
 	if err != nil {
 		return false, true, false, err
 	}
-	if resolveLinkTarget(path, target) != filepath.Clean(source) {
+	if resolveLinkTargetWithRoots(roots, root, path, target) != canonicalTargetParent(source) {
 		return false, true, true, nil
 	}
 	return true, true, false, nil

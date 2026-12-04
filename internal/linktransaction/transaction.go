@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 )
 
 type action int
@@ -64,17 +66,67 @@ type Engine struct {
 	beforeApply    func(Change)
 }
 
+type retainedParent struct {
+	root     *os.Root
+	ownsRoot bool
+	info     os.FileInfo
+	once     *sync.Once
+	closeErr error
+}
+
+func openRetainedParent(pinnedRoot *os.Root, resolvedParent string) (retainedParent, error) {
+	if resolvedParent == "" || resolvedParent == "." {
+		info, err := pinnedRoot.Stat(".")
+		if err != nil {
+			return retainedParent{}, err
+		}
+		return retainedParent{root: pinnedRoot, ownsRoot: false, info: info}, nil
+	}
+	parentRoot, err := pinnedRoot.OpenRoot(resolvedParent)
+	if err != nil {
+		return retainedParent{}, err
+	}
+	info, err := parentRoot.Stat(".")
+	if err != nil {
+		_ = parentRoot.Close()
+		return retainedParent{}, err
+	}
+	return retainedParent{
+		root:     parentRoot,
+		ownsRoot: true,
+		info:     info,
+		once:     &sync.Once{},
+	}, nil
+}
+
+func (r *retainedParent) close() error {
+	if r == nil || !r.ownsRoot || r.root == nil {
+		return nil
+	}
+	if r.once != nil {
+		r.once.Do(func() {
+			r.closeErr = r.root.Close()
+		})
+		return r.closeErr
+	}
+	return r.root.Close()
+}
+
 type createdDirectory struct {
 	path          string
 	relPath       string
 	root          string
 	canonicalPath string
+	leaf          string
+	parent        retainedParent
+	dirInfo       os.FileInfo
 }
 
 type pinnedLocation struct {
 	absRoot        string
 	resolvedParent string
 	resolvedRel    string
+	parent         retainedParent
 }
 
 type appliedChange struct {
@@ -82,6 +134,7 @@ type appliedChange struct {
 	absRoot        string
 	resolvedParent string
 	resolvedRel    string
+	parent         retainedParent
 }
 
 type pinnedRoot struct {
@@ -247,11 +300,37 @@ func (s *RootSet) Readlink(root, targetPath string) (string, error) {
 	return target, wrapRootEscapeErr(root, targetPath, err)
 }
 
+// ResolveParent resolves the canonical real parent directory for targetPath.
+// When root is non-empty, every existing ancestor between root and targetPath's
+// leaf is walked inside the pinned *os.Root.
+func (s *RootSet) ResolveParent(root, targetPath string) (string, error) {
+	if root == "" {
+		return atomicfile.CanonicalPath(filepath.Dir(targetPath))
+	}
+	pinned, absRoot, rel, err := s.resolveTarget(root, targetPath, false)
+	if err != nil {
+		return "", err
+	}
+	resolvedRel, err := resolveLeafWithinPinnedRoot(pinned, absRoot, root, targetPath, rel)
+	if err != nil {
+		return "", err
+	}
+	resolvedParent, _ := splitResolvedParentLeaf(resolvedRel)
+	parentPath := pinned.canonicalPath
+	if resolvedParent != "" {
+		parentPath = filepath.Join(pinned.canonicalPath, resolvedParent)
+	}
+	if canon, canonErr := atomicfile.CanonicalPath(parentPath); canonErr == nil {
+		return canon, nil
+	}
+	return filepath.Clean(parentPath), nil
+}
+
 // Symlink creates a symlink at linkPath pointing to target using the pinned
 // *os.Root when root is non-empty.
 func (s *RootSet) Symlink(root, target, linkPath string) error {
-	_, err := s.symlinkPinned(root, target, linkPath)
-	return err
+	loc, err := s.symlinkPinned(root, target, linkPath)
+	return errors.Join(err, loc.parent.close())
 }
 
 func (s *RootSet) symlinkPinned(root, target, linkPath string) (pinnedLocation, error) {
@@ -267,18 +346,19 @@ func (s *RootSet) symlinkPinned(root, target, linkPath string) (pinnedLocation, 
 		return pinnedLocation{}, err
 	}
 	resolvedParent, leaf := splitResolvedParentLeaf(resolvedRel)
-	parentRoot, closeParent, err := openPinnedParentRoot(pinned.root, resolvedParent)
+	parent, err := openRetainedParent(pinned.root, resolvedParent)
 	if err != nil {
 		return pinnedLocation{}, wrapRootEscapeErr(root, linkPath, err)
 	}
-	defer closeParent()
-	if err := parentRoot.Symlink(target, leaf); err != nil {
+	if err := parent.root.Symlink(target, leaf); err != nil {
+		_ = parent.close()
 		return pinnedLocation{}, wrapRootEscapeErr(root, linkPath, err)
 	}
 	return pinnedLocation{
 		absRoot:        absRoot,
 		resolvedParent: resolvedParent,
 		resolvedRel:    resolvedRel,
+		parent:         parent,
 	}, nil
 }
 
@@ -286,8 +366,8 @@ func (s *RootSet) symlinkPinned(root, target, linkPath string) (pinnedLocation, 
 // pointing to target by creating a unique sibling temporary symlink and renaming
 // it over linkPath without leaving an absent gap.
 func (s *RootSet) ReplaceSymlink(root, target, linkPath string) error {
-	_, err := s.replaceSymlinkPinned(root, target, linkPath)
-	return err
+	loc, err := s.replaceSymlinkPinned(root, target, linkPath)
+	return errors.Join(err, loc.parent.close())
 }
 
 func (s *RootSet) replaceSymlinkPinned(root, target, linkPath string) (pinnedLocation, error) {
@@ -303,25 +383,26 @@ func (s *RootSet) replaceSymlinkPinned(root, target, linkPath string) (pinnedLoc
 		return pinnedLocation{}, err
 	}
 	resolvedParent, leaf := splitResolvedParentLeaf(resolvedRel)
-	parentRoot, closeParent, err := openPinnedParentRoot(pinned.root, resolvedParent)
+	parent, err := openRetainedParent(pinned.root, resolvedParent)
 	if err != nil {
 		return pinnedLocation{}, wrapRootEscapeErr(root, linkPath, err)
 	}
-	defer closeParent()
-	if err := replaceSymlinkInRoot(parentRoot, target, leaf); err != nil {
+	if err := replaceSymlinkInRoot(parent.root, target, leaf); err != nil {
+		_ = parent.close()
 		return pinnedLocation{}, wrapRootEscapeErr(root, linkPath, err)
 	}
 	return pinnedLocation{
 		absRoot:        absRoot,
 		resolvedParent: resolvedParent,
 		resolvedRel:    resolvedRel,
+		parent:         parent,
 	}, nil
 }
 
 // Remove deletes targetPath using the pinned *os.Root when root is non-empty.
 func (s *RootSet) Remove(root, targetPath string) error {
-	_, err := s.removePinned(root, targetPath)
-	return err
+	loc, err := s.removePinned(root, targetPath)
+	return errors.Join(err, loc.parent.close())
 }
 
 func (s *RootSet) removePinned(root, targetPath string) (pinnedLocation, error) {
@@ -337,18 +418,19 @@ func (s *RootSet) removePinned(root, targetPath string) (pinnedLocation, error) 
 		return pinnedLocation{}, err
 	}
 	resolvedParent, leaf := splitResolvedParentLeaf(resolvedRel)
-	parentRoot, closeParent, err := openPinnedParentRoot(pinned.root, resolvedParent)
+	parent, err := openRetainedParent(pinned.root, resolvedParent)
 	if err != nil {
 		return pinnedLocation{}, wrapRootEscapeErr(root, targetPath, err)
 	}
-	defer closeParent()
-	if err := parentRoot.Remove(leaf); err != nil {
+	if err := parent.root.Remove(leaf); err != nil {
+		_ = parent.close()
 		return pinnedLocation{}, wrapRootEscapeErr(root, targetPath, err)
 	}
 	return pinnedLocation{
 		absRoot:        absRoot,
 		resolvedParent: resolvedParent,
 		resolvedRel:    resolvedRel,
+		parent:         parent,
 	}, nil
 }
 
@@ -358,17 +440,6 @@ func splitResolvedParentLeaf(resolvedRel string) (parentRel, leaf string) {
 		parentRel = ""
 	}
 	return parentRel, filepath.Base(resolvedRel)
-}
-
-func openPinnedParentRoot(root *os.Root, resolvedParent string) (*os.Root, func(), error) {
-	if resolvedParent == "" || resolvedParent == "." {
-		return root, func() {}, nil
-	}
-	parentRoot, err := root.OpenRoot(resolvedParent)
-	if err != nil {
-		return nil, func() {}, err
-	}
-	return parentRoot, func() { _ = parentRoot.Close() }, nil
 }
 
 func replaceSymlinkInRoot(parentRoot *os.Root, target, leaf string) error {
@@ -491,7 +562,9 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 		if !createMissing || len(created) == 0 {
 			return
 		}
-		cleanupDirectoriesWithRoots(reverseCreatedDirs(created), roots)
+		rev := reverseCreatedDirs(created)
+		cleanupDirectoriesWithRoots(rev, roots)
+		_ = closeCreatedDirectoryHandles(rev)
 	}
 
 	for len(parts) > 0 {
@@ -531,8 +604,14 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 				}
 				return filepath.Join(remaining...), nil, nil
 			}
-			mkErr := pinned.root.Mkdir(candidate, 0o755)
+			parent, parentErr := openRetainedParent(pinned.root, resolvedDir)
+			if parentErr != nil {
+				rollbackCreated()
+				return "", nil, wrapRootEscapeErr(rootLabel, filepath.Join(absRoot, candidate), parentErr)
+			}
+			mkErr := parent.root.Mkdir(comp.name, 0o755)
 			if mkErr != nil {
+				_ = parent.close()
 				if errors.Is(mkErr, os.ErrExist) && existRetries < maxExistRetries {
 					existRetries++
 					parts = append([]walkComponent{comp}, parts...)
@@ -541,11 +620,25 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 				rollbackCreated()
 				return "", nil, wrapRootEscapeErr(rootLabel, filepath.Join(absRoot, candidate), mkErr)
 			}
+			dirInfo, statErr := parent.root.Lstat(comp.name)
+			if statErr != nil {
+				_ = parent.close()
+				rollbackCreated()
+				return "", nil, wrapRootEscapeErr(rootLabel, filepath.Join(absRoot, candidate), statErr)
+			}
+			if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+				_ = parent.close()
+				rollbackCreated()
+				return "", nil, fmt.Errorf("%s exists and is not a directory", filepath.Join(rootLabel, candidate))
+			}
 			created = append(created, createdDirectory{
 				path:          filepath.Join(absRoot, candidate),
 				relPath:       candidate,
 				root:          absRoot,
 				canonicalPath: filepath.Join(pinned.canonicalPath, candidate),
+				leaf:          comp.name,
+				parent:        parent,
+				dirInfo:       dirInfo,
 			})
 			resolvedDir = candidate
 			continue
@@ -638,8 +731,16 @@ func resolveAbsoluteSymlinkInsideCanonical(canonicalRoot, linkTarget, rootLabel,
 	if evalErr != nil {
 		return "", false, fmt.Errorf("inspect %s: %w", linkTarget, evalErr)
 	}
-	relPath, relErr := filepath.Rel(canonicalRoot, resolved)
-	if relErr != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+	canonRoot, rootErr := atomicfile.CanonicalPath(canonicalRoot)
+	if rootErr != nil {
+		return "", false, fmt.Errorf("inspect %s: %w", canonicalRoot, rootErr)
+	}
+	canonResolved, resErr := atomicfile.CanonicalPath(resolved)
+	if resErr != nil {
+		return "", false, fmt.Errorf("inspect %s: %w", resolved, resErr)
+	}
+	relPath, inside := relWithinCanonicalRoot(canonRoot, canonResolved)
+	if !inside {
 		return "", false, fmt.Errorf("path %s escapes root %s", targetLabel, rootLabel)
 	}
 	if exists {
@@ -650,6 +751,25 @@ func resolveAbsoluteSymlinkInsideCanonical(canonicalRoot, linkTarget, rootLabel,
 		return "", false, fmt.Errorf("path %s escapes root %s", targetLabel, rootLabel)
 	}
 	return "", true, nil
+}
+
+// relWithinCanonicalRoot performs an exact, case-sensitive component/prefix
+// comparison instead of filepath.Rel, which folds case on Windows even beneath
+// case-sensitive parent directories.
+func relWithinCanonicalRoot(canonRoot, canonPath string) (string, bool) {
+	root := filepath.Clean(canonRoot)
+	target := filepath.Clean(canonPath)
+	if target == root {
+		return ".", true
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	if !strings.HasPrefix(target, prefix) {
+		return "", false
+	}
+	return target[len(prefix):], true
 }
 
 // evalRawAbsolutePath walks an absolute path segment-by-segment without
@@ -782,19 +902,44 @@ type Applied struct {
 func (a Applied) Restore() error {
 	err := a.engine.rollbackWithRoots(a.changes, a.roots)
 	cleanupDirectoriesWithRoots(a.createdDirectories, a.roots)
+	err = errors.Join(err, closeRetainedHandles(a.changes, a.createdDirectories))
 	if a.ownsRoots && a.roots != nil {
 		err = errors.Join(err, a.roots.Close())
 	}
 	return err
 }
 
-// Close releases any pinned *os.Root handles owned by this Applied result.
-// Close is idempotent and a no-op when the caller manages the RootSet.
+// Close releases any retained parent and pinned *os.Root handles owned by this
+// Applied result. Close is idempotent.
 func (a Applied) Close() error {
+	err := closeRetainedHandles(a.changes, a.createdDirectories)
 	if a.ownsRoots && a.roots != nil {
-		return a.roots.Close()
+		err = errors.Join(err, a.roots.Close())
 	}
-	return nil
+	return err
+}
+
+func closeCreatedDirectoryHandles(dirs []createdDirectory) error {
+	var errs []error
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := dirs[i].parent.close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func closeRetainedHandles(changes []appliedChange, dirs []createdDirectory) error {
+	var errs []error
+	for i := len(changes) - 1; i >= 0; i-- {
+		if err := changes[i].parent.close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := closeCreatedDirectoryHandles(dirs); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 func (e Engine) Execute(changes []Change) (Applied, error) {
@@ -919,16 +1064,19 @@ func (e Engine) applyWithRoots(next Change, roots *RootSet) (appliedChange, erro
 		absRoot:        loc.absRoot,
 		resolvedParent: loc.resolvedParent,
 		resolvedRel:    loc.resolvedRel,
+		parent:         loc.parent,
 	}, nil
 }
 
 func (e Engine) failWithRoots(applyErr error, executed []appliedChange, createdDirectories []createdDirectory, roots *RootSet) error {
 	rollbackErr := e.rollbackWithRoots(executed, roots)
 	cleanupDirectoriesWithRoots(createdDirectories, roots)
-	if rollbackErr == nil {
+	closeErr := closeRetainedHandles(executed, createdDirectories)
+	combinedRollback := errors.Join(rollbackErr, closeErr)
+	if combinedRollback == nil {
 		return applyErr
 	}
-	return errors.Join(applyErr, fmt.Errorf("rollback %s changes: %w", e.label(), rollbackErr))
+	return errors.Join(applyErr, fmt.Errorf("rollback %s changes: %w", e.label(), combinedRollback))
 }
 
 func (e Engine) rollbackWithRoots(changes []appliedChange, roots *RootSet) error {
@@ -950,29 +1098,28 @@ func (e Engine) rollbackWithRoots(changes []appliedChange, roots *RootSet) error
 
 func (e Engine) rollbackPinnedChange(rec appliedChange, roots *RootSet) error {
 	next := rec.change
-	pinned, ok := roots.get(rec.absRoot)
-	if !ok {
+	if _, ok := roots.get(rec.absRoot); !ok {
 		return fmt.Errorf("refuse rollback outside root for %s: root %s is not pinned", next.path, next.root)
 	}
-	parentExists, verifyErr := verifyPinnedRealParent(pinned, next.root, next.path, rec.resolvedParent)
-	if verifyErr != nil {
-		return fmt.Errorf("refuse rollback outside root for %s: %w", next.path, verifyErr)
+	if rec.parent.root == nil {
+		return fmt.Errorf("refuse rollback outside root for %s: missing retained parent root", next.path)
 	}
-	if !parentExists {
-		if next.action == createAction {
-			return nil
+	if rec.parent.info != nil {
+		curParent, statErr := rec.parent.root.Stat(".")
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) && next.action == createAction {
+				return nil
+			}
+			return fmt.Errorf("inspect %s: %w", next.path, wrapRootEscapeErr(next.root, next.path, statErr))
 		}
-		return fmt.Errorf("restore %s: %w", next.path, os.ErrNotExist)
+		if !os.SameFile(rec.parent.info, curParent) {
+			return fmt.Errorf("refuse rollback outside root for %s: parent directory identity changed", next.path)
+		}
 	}
-	parentRoot, closeParent, openErr := openPinnedParentRoot(pinned.root, rec.resolvedParent)
-	if openErr != nil {
-		return fmt.Errorf("inspect %s: %w", next.path, wrapRootEscapeErr(next.root, next.path, openErr))
-	}
-	defer closeParent()
 
 	leaf := filepath.Base(rec.resolvedRel)
 	linkPath := filepath.Join(rec.absRoot, rec.resolvedRel)
-	return e.rollbackInOps(next, linkPath, pinnedLinkOps(parentRoot, leaf, next.root, next.path))
+	return e.rollbackInOps(next, linkPath, pinnedLinkOps(rec.parent.root, leaf, next.root, next.path))
 }
 
 func (e Engine) rollbackUnconfinedChange(next Change) error {
@@ -1083,43 +1230,6 @@ func (e Engine) rollbackInOps(next Change, linkPath string, ops linkSlotOps) err
 	}
 }
 
-// verifyPinnedRealParent verifies that every component of resolvedParent inside
-// pinned.root is still a real directory (not replaced by an escaping or
-// intra-project symlink after Apply).
-func verifyPinnedRealParent(pinned pinnedRoot, rootLabel, targetLabel, resolvedParent string) (exists bool, err error) {
-	if resolvedParent == "" || resolvedParent == "." {
-		return true, nil
-	}
-	var prefix string
-	for _, seg := range strings.Split(filepath.ToSlash(resolvedParent), "/") {
-		if seg == "" || seg == "." {
-			continue
-		}
-		if prefix == "" {
-			prefix = seg
-		} else {
-			prefix = filepath.Join(prefix, seg)
-		}
-		info, lstatErr := pinned.root.Lstat(prefix)
-		if errors.Is(lstatErr, os.ErrNotExist) {
-			return false, nil
-		}
-		if lstatErr != nil {
-			return false, wrapRootEscapeErr(rootLabel, targetLabel, lstatErr)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			if _, _, walkErr := walkDirWithinPinnedRoot(pinned, "", rootLabel, targetLabel, resolvedParent, false, nil); walkErr != nil {
-				return false, walkErr
-			}
-			return false, fmt.Errorf("parent directory %s changed to symlink after apply", filepath.Join(rootLabel, prefix))
-		}
-		if !info.IsDir() {
-			return false, fmt.Errorf("%s exists and is not a directory", filepath.Join(rootLabel, prefix))
-		}
-	}
-	return true, nil
-}
-
 func (e Engine) inspectWithRoots(roots *RootSet, root, path, expectedTarget string) (matches, exists, conflict bool, err error) {
 	return e.inspectSlot(linkSlotOps{
 		lstat:    func() (os.FileInfo, error) { return roots.Lstat(root, path) },
@@ -1157,9 +1267,21 @@ func ExactTarget(_ string, actualTarget, expectedTarget string) bool {
 }
 
 func EquivalentTarget(linkPath, actualTarget, expectedTarget string) bool {
+	if actualTarget == expectedTarget {
+		return true
+	}
+	parentDir := filepath.Dir(linkPath)
+	if canonParent, err := atomicfile.CanonicalPath(parentDir); err == nil {
+		parentDir = canonParent
+	}
 	resolve := func(target string) string {
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(linkPath), target)
+		if isRelativeSymlinkTarget(target) {
+			target = filepath.Join(parentDir, target)
+		}
+		dir := filepath.Dir(target)
+		base := filepath.Base(target)
+		if canonDir, err := atomicfile.CanonicalPath(dir); err == nil {
+			return filepath.Join(canonDir, base)
 		}
 		return filepath.Clean(target)
 	}
@@ -1339,20 +1461,26 @@ func cleanupDirectoriesWithRoots(dirs []createdDirectory, roots *RootSet) {
 	})
 	for _, dir := range ordered {
 		if dir.root != "" {
-			pinned, ok := roots.get(dir.root)
-			if !ok {
+			if _, ok := roots.get(dir.root); !ok {
 				continue
 			}
-			parentRel := filepath.Dir(dir.relPath)
-			parentExists, verifyErr := verifyPinnedRealParent(pinned, dir.root, dir.path, parentRel)
-			if verifyErr != nil || !parentExists {
+			if dir.parent.root == nil || dir.leaf == "" {
 				continue
 			}
-			info, err := pinned.root.Lstat(dir.relPath)
+			if dir.parent.info != nil {
+				curParent, statErr := dir.parent.root.Stat(".")
+				if statErr != nil || !os.SameFile(dir.parent.info, curParent) {
+					continue
+				}
+			}
+			info, err := dir.parent.root.Lstat(dir.leaf)
 			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 				continue
 			}
-			_ = pinned.root.Remove(dir.relPath)
+			if dir.dirInfo != nil && !os.SameFile(dir.dirInfo, info) {
+				continue
+			}
+			_ = dir.parent.root.Remove(dir.leaf)
 			continue
 		}
 		info, err := os.Lstat(dir.path)

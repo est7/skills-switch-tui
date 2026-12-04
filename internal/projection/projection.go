@@ -660,16 +660,19 @@ func (m Manager) Apply(operations []Operation) error {
 }
 
 // RetireAndRemove atomically retires skill projections for ops and executes
-// remove on the backing SSOT path under a single exclusive lock set covering
-// every projection target and ssotPath. If remove fails, retired projections
-// are rolled back before the lock is released.
-func (m Manager) RetireAndRemove(ops []Operation, ssotPath string, remove func() error) error {
-	if remove == nil {
-		return errors.New("remove callback is required")
+// stageRemove on the backing SSOT path under a single exclusive lock set
+// covering every projection target and ssotPath. If stageRemove fails, retired
+// projections are rolled back before the lock is released. Once stageRemove
+// succeeds, projection retirement is finalized and cleanup runs without ever
+// restoring projections to a removed SSOT; any cleanup error is returned as a
+// warning.
+func (m Manager) RetireAndRemove(ops []Operation, ssotPath string, stageRemove func() (func() error, error)) (warnings []string, err error) {
+	if stageRemove == nil {
+		return nil, errors.New("stageRemove callback is required")
 	}
 	lockPaths, err := m.LockPathsForOps(ops)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if ssotPath != "" {
 		lockPaths = append(lockPaths, ssotPath)
@@ -684,7 +687,7 @@ func (m Manager) RetireAndRemove(ops []Operation, ssotPath string, remove func()
 			}
 		}
 	}
-	return filelock.WithExclusiveSet(lockPaths, func() error {
+	err = filelock.WithExclusiveSet(lockPaths, func() error {
 		prepared, planErr := m.Plan(ops)
 		if planErr != nil {
 			return planErr
@@ -695,14 +698,22 @@ func (m Manager) RetireAndRemove(ops []Operation, ssotPath string, remove func()
 		if applyErr := prepared.Apply(); applyErr != nil {
 			return applyErr
 		}
-		if removeErr := remove(); removeErr != nil {
+		cleanup, stageErr := stageRemove()
+		if stageErr != nil {
 			if rbErr := prepared.Rollback(); rbErr != nil {
-				return errors.Join(removeErr, fmt.Errorf("rollback retired projections: %w", rbErr))
+				return errors.Join(stageErr, fmt.Errorf("rollback retired projections: %w", rbErr))
 			}
-			return removeErr
+			return stageErr
 		}
-		return prepared.Finalize()
+		finErr := prepared.Finalize()
+		if cleanup != nil {
+			if cleanupErr := cleanup(); cleanupErr != nil {
+				warnings = append(warnings, fmt.Sprintf("cleanup removed resource staging directory: %v", cleanupErr))
+			}
+		}
+		return finErr
 	})
+	return warnings, err
 }
 
 // LockPathsForOps computes the conservative set of lock targets touched or

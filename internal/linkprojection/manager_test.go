@@ -364,8 +364,8 @@ func TestRootConfinementRejectsParentSymlinkEscapes(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := prepared.Rollback(); err == nil || !strings.Contains(err.Error(), "escapes root") {
-			t.Fatalf("Rollback() after symlink swap = %v, want root escape error", err)
+		if err := prepared.Rollback(); err != nil {
+			t.Fatalf("Rollback() after symlink swap = %v, want nil when original parent was unlinked", err)
 		}
 		assertSymlinkTarget(t, outsideLink, src)
 	})
@@ -447,4 +447,219 @@ func assertAbsent(t *testing.T, path string) {
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected %s to be absent, got err=%v", path, err)
 	}
+}
+
+func TestInspectAndDisableResolveRelativeTargetsAgainstRealParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	root := t.TempDir()
+	ssot := filepath.Join(root, "resources", "agents", "shared", "bot.md")
+	writeRegular(t, ssot, "ssot\n")
+	deepOther := filepath.Join(root, "deep", "resources", "agents", "shared", "bot.md")
+	writeRegular(t, deepOther, "external\n")
+
+	realAgentsDir := filepath.Join(root, "deep", "client", "agents")
+	if err := os.MkdirAll(realAgentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("deep", "client"), filepath.Join(root, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+
+	// From deep/client/agents, ../../resources/... resolves to <root>/deep/resources/...,
+	// NOT <root>/resources/... (even though from surface .claude/agents it would!).
+	relExternal := filepath.Join("..", "..", "resources", "agents", "shared", "bot.md")
+	linkPath := filepath.Join(root, ".claude", "agents", "bot.md")
+	if err := os.Symlink(relExternal, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := Manager{Label: "agent"}
+	files := []File{{SourcePath: ssot, TargetPath: linkPath, Root: root}}
+	state, err := mgr.State(files)
+	if err != nil {
+		t.Fatalf("State(): %v", err)
+	}
+	if state != StateConflict {
+		t.Fatalf("State() = %q, want %q", state, StateConflict)
+	}
+	var conflictErr *ConflictError
+	if _, err := mgr.PrepareChanges(files, nil); !errors.As(err, &conflictErr) {
+		t.Fatalf("PrepareChanges(disable) error = %v, want *ConflictError", err)
+	}
+	assertSymlinkTarget(t, linkPath, relExternal)
+
+	// Positive control: ../../../resources/... from deep/client/agents resolves to SSOT.
+	if err := os.Remove(linkPath); err != nil {
+		t.Fatal(err)
+	}
+	relSSOT := filepath.Join("..", "..", "..", "resources", "agents", "shared", "bot.md")
+	if err := os.Symlink(relSSOT, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	state, err = mgr.State(files)
+	if err != nil {
+		t.Fatalf("State(managed relative): %v", err)
+	}
+	if state != StateEnabled {
+		t.Fatalf("State(managed relative) = %q, want %q", state, StateEnabled)
+	}
+	prepared, err := mgr.PrepareChanges(files, nil)
+	if err != nil {
+		t.Fatalf("PrepareChanges(disable managed relative): %v", err)
+	}
+	defer func() { _ = prepared.Close() }()
+	if err := prepared.Verify(); err != nil {
+		t.Fatalf("Verify(): %v", err)
+	}
+	if err := prepared.Apply(); err != nil {
+		t.Fatalf("Apply(): %v", err)
+	}
+	assertAbsent(t, linkPath)
+	if err := prepared.Rollback(); err != nil {
+		t.Fatalf("Rollback(): %v", err)
+	}
+	assertSymlinkTarget(t, linkPath, relSSOT)
+}
+
+func TestPrepareChangesCanonicalDuplicateAndCaseSensitivity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("conflicting duplicate Create through symlinked parent is rejected in preflight", func(t *testing.T) {
+		root := t.TempDir()
+		srcA := filepath.Join(root, "src", "a.md")
+		srcB := filepath.Join(root, "src", "b.md")
+		writeRegular(t, srcA, "a\n")
+		writeRegular(t, srcB, "b\n")
+
+		realDir := filepath.Join(root, "real")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		symDir := filepath.Join(root, "sym")
+		if err := os.Symlink(realDir, symDir); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr := Manager{Label: "agent"}
+		var conflictErr *ConflictError
+		_, err := mgr.PrepareChanges(nil, []File{
+			{SourcePath: srcA, TargetPath: filepath.Join(symDir, "bot.md"), Root: root},
+			{SourcePath: srcB, TargetPath: filepath.Join(realDir, "bot.md"), Root: root},
+		})
+		if !errors.As(err, &conflictErr) {
+			t.Fatalf("PrepareChanges(conflicting symlink alias) error = %v, want *ConflictError", err)
+		}
+		assertAbsent(t, filepath.Join(realDir, "bot.md"))
+	})
+
+	t.Run("identical duplicate Create through symlinked parent deduplicates cleanly", func(t *testing.T) {
+		root := t.TempDir()
+		srcA := filepath.Join(root, "src", "a.md")
+		writeRegular(t, srcA, "a\n")
+
+		realDir := filepath.Join(root, "real")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		symDir := filepath.Join(root, "sym")
+		if err := os.Symlink(realDir, symDir); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr := Manager{Label: "agent"}
+		prepared, err := mgr.PrepareChanges(nil, []File{
+			{SourcePath: srcA, TargetPath: filepath.Join(symDir, "bot.md"), Root: root},
+			{SourcePath: srcA, TargetPath: filepath.Join(realDir, "bot.md"), Root: root},
+		})
+		if err != nil {
+			t.Fatalf("PrepareChanges(identical symlink alias): %v", err)
+		}
+		defer func() { _ = prepared.Close() }()
+		if len(prepared.TargetPaths()) != 1 {
+			t.Fatalf("TargetPaths() = %v, want deduplicated len 1", prepared.TargetPaths())
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatalf("Apply(): %v", err)
+		}
+		if err := prepared.Finalize(); err != nil {
+			t.Fatalf("Finalize(): %v", err)
+		}
+		assertSymlinkTarget(t, filepath.Join(realDir, "bot.md"), srcA)
+	})
+
+	t.Run("distinct symlink slots pointing to same source are not collapsed on disable", func(t *testing.T) {
+		root := t.TempDir()
+		srcA := filepath.Join(root, "src", "a.md")
+		writeRegular(t, srcA, "a\n")
+		slot1 := filepath.Join(root, ".claude", "agents", "bot.md")
+		slot2 := filepath.Join(root, ".opencode", "agents", "bot.md")
+		for _, slot := range []string{slot1, slot2} {
+			if err := os.MkdirAll(filepath.Dir(slot), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(srcA, slot); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		mgr := Manager{Label: "agent"}
+		prepared, err := mgr.PrepareChanges([]File{
+			{SourcePath: srcA, TargetPath: slot1, Root: root},
+			{SourcePath: srcA, TargetPath: slot2, Root: root},
+		}, nil)
+		if err != nil {
+			t.Fatalf("PrepareChanges(disable distinct slots): %v", err)
+		}
+		defer func() { _ = prepared.Close() }()
+		if len(prepared.TargetPaths()) != 2 {
+			t.Fatalf("TargetPaths() = %v, want len 2", prepared.TargetPaths())
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatalf("Apply(): %v", err)
+		}
+		if err := prepared.Finalize(); err != nil {
+			t.Fatalf("Finalize(): %v", err)
+		}
+		assertAbsent(t, slot1)
+		assertAbsent(t, slot2)
+	})
+
+	t.Run("case-variant targets respect directory case sensitivity", func(t *testing.T) {
+		root := t.TempDir()
+		srcA := filepath.Join(root, "src", "a.md")
+		srcB := filepath.Join(root, "src", "b.md")
+		writeRegular(t, srcA, "a\n")
+		writeRegular(t, srcB, "b\n")
+
+		targetDir := filepath.Join(root, "out")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr := Manager{Label: "command"}
+		files := []File{
+			{SourcePath: srcA, TargetPath: filepath.Join(targetDir, "check.md"), Root: root},
+			{SourcePath: srcB, TargetPath: filepath.Join(targetDir, "CHECK.md"), Root: root},
+		}
+		if dirIsCaseInsensitive(targetDir) {
+			var conflictErr *ConflictError
+			if _, err := mgr.PrepareChanges(nil, files); !errors.As(err, &conflictErr) {
+				t.Fatalf("PrepareChanges(case-insensitive dir) error = %v, want *ConflictError", err)
+			}
+			return
+		}
+		prepared, err := mgr.PrepareChanges(nil, files)
+		if err != nil {
+			t.Fatalf("PrepareChanges(case-sensitive dir): %v", err)
+		}
+		defer func() { _ = prepared.Close() }()
+		if len(prepared.TargetPaths()) != 2 {
+			t.Fatalf("TargetPaths() = %v, want len 2", prepared.TargetPaths())
+		}
+	})
 }

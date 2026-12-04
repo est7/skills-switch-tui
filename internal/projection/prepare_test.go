@@ -502,9 +502,12 @@ func TestRetireAndRemoveRollbackOnFailure(t *testing.T) {
 	originalCopy := readDirTreeBytes(t, agentsSlot)
 
 	sentinelErr := errors.New("simulated ssot remove failure")
-	err := manager.RetireAndRemove(manager.DisableEverywhere([]catalog.Skill{skill}), skill.Path, func() error {
-		return sentinelErr
+	warnings, err := manager.RetireAndRemove(manager.DisableEverywhere([]catalog.Skill{skill}), skill.Path, func() (func() error, error) {
+		return nil, sentinelErr
 	})
+	if len(warnings) != 0 {
+		t.Fatalf("RetireAndRemove() warnings = %v, want empty", warnings)
+	}
 	if !errors.Is(err, sentinelErr) {
 		t.Fatalf("RetireAndRemove() error = %v, want %v", err, sentinelErr)
 	}
@@ -570,10 +573,10 @@ func TestConcurrentRetireAndRemoveAndEnableLeavesNoOrphanedProjections(t *testin
 			go func() {
 				defer wg.Done()
 				<-start
-				retireErr = manager.RetireAndRemove(
+				_, retireErr = manager.RetireAndRemove(
 					manager.DisableEverywhere(loaded.Sources[0].Skills),
 					ssotPath,
-					func() error { return catalog.RemoveLocalResource(loaded.Root, ssotPath) },
+					func() (func() error, error) { return catalog.StageRemoveLocalResource(loaded.Root, ssotPath) },
 				)
 			}()
 			go func() {
@@ -776,11 +779,14 @@ func TestRetireAndRemovePreservesSSOTSkillMDWhenParentDirIsReadOnly(t *testing.T
 	}
 	t.Cleanup(func() { _ = os.Chmod(groupDir, 0o755) })
 
-	err = manager.RetireAndRemove(manager.DisableEverywhere([]catalog.Skill{skill}), skill.Path, func() error {
-		return catalog.RemoveLocalResource(loaded.Root, skill.Path)
+	warnings, err := manager.RetireAndRemove(manager.DisableEverywhere([]catalog.Skill{skill}), skill.Path, func() (func() error, error) {
+		return catalog.StageRemoveLocalResource(loaded.Root, skill.Path)
 	})
 	if err == nil {
 		t.Fatal("RetireAndRemove() succeeded despite read-only SSOT parent directory")
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("RetireAndRemove() warnings = %v, want empty on stage failure", warnings)
 	}
 
 	assertLinkTarget(t, claudeSlot, skill.Path)
@@ -796,4 +802,85 @@ func TestRetireAndRemovePreservesSSOTSkillMDWhenParentDirIsReadOnly(t *testing.T
 	if string(gotSkillMD) != wantContent {
 		t.Fatalf("SSOT SKILL.md = %q, want %q", gotSkillMD, wantContent)
 	}
+	assertNoStagingEntries(t, groupDir)
+}
+
+func TestRetireAndRemoveCommitsStageAndWarnsWhenCleanupFailsWithoutDanglingSibling(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o555 enforcement requires non-root POSIX")
+	}
+
+	skillsRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+
+	scopeRoot := filepath.Join(skillsRoot, "local", "shared")
+	groupDir := filepath.Join(scopeRoot, "core")
+	alphaDir := filepath.Join(groupDir, "alpha")
+	betaDir := filepath.Join(groupDir, "beta")
+	for _, entry := range []struct {
+		dir  string
+		name string
+	}{
+		{alphaDir, "alpha"},
+		{betaDir, "beta"},
+	} {
+		if err := os.MkdirAll(entry.dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(entry.dir, "SKILL.md"), []byte("---\nname: "+entry.name+"\ndescription: Test.\n---\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(scopeRoot, func(path string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(path, 0o755)
+			}
+			return nil
+		})
+	})
+
+	loaded, err := catalog.Load(skillsRoot, client.DefaultRegistry())
+	if err != nil {
+		t.Fatalf("catalog.Load(): %v", err)
+	}
+	manager := NewWithUserHome(projectRoot, userHome, loaded)
+	skills := loaded.Sources[0].Skills
+	if len(skills) != 2 {
+		t.Fatalf("loaded skills = %d, want 2", len(skills))
+	}
+
+	if err := manager.Apply([]Operation{
+		{Skills: skills, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+		{Skills: skills, Client: catalog.ClientAgy, Enabled: true, Scope: ScopeProject},
+		{Skills: skills, Client: catalog.ClientPi, Enabled: true, Scope: ScopeGlobal},
+	}); err != nil {
+		t.Fatalf("setup Apply(): %v", err)
+	}
+
+	if err := os.Chmod(alphaDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	warnings, err := manager.RetireAndRemove(manager.DisableEverywhere(skills), groupDir, func() (func() error, error) {
+		return catalog.StageRemoveLocalResource(loaded.Root, groupDir)
+	})
+	if err != nil {
+		t.Fatalf("RetireAndRemove() error = %v, want nil with warning", err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], ".skills-switch-rm-") {
+		t.Fatalf("RetireAndRemove() warnings = %v, want warning naming staging dir", warnings)
+	}
+
+	if _, statErr := os.Lstat(groupDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("groupDir survived or was restored after staged remove: %v", statErr)
+	}
+	for _, name := range []string{"alpha", "beta"} {
+		assertMissing(t, filepath.Join(projectRoot, ".claude", "skills", name))
+		assertMissing(t, filepath.Join(projectRoot, ".agents", "skills", name))
+		assertMissing(t, filepath.Join(userHome, ".pi", "agent", "skills", name))
+	}
+	assertNoStagingEntries(t, filepath.Join(projectRoot, ".agents", "skills"))
 }

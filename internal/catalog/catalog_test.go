@@ -1436,13 +1436,17 @@ func TestRemoveLocalResourcePreservesSSOTContentsWhenParentIsReadOnly(t *testing
 	skillContent := "---\nname: alpha\ndescription: Preserved on delete error.\n---\n# alpha\n"
 	writeSkill(t, skillDir, skillContent)
 	siblingDir := filepath.Join(groupDir, "beta")
-	writeSkill(t, siblingDir, "---\nname: beta\ndescription: Sibling.\n---\n")
+	betaContent := "---\nname: beta\ndescription: Sibling.\n---\n"
+	writeSkill(t, siblingDir, betaContent)
 
 	if err := os.Chmod(groupDir, 0o555); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(groupDir, 0o755) })
 
+	if cleanup, err := StageRemoveLocalResource(sourcesRoot, skillDir); err == nil || cleanup != nil {
+		t.Fatalf("StageRemoveLocalResource() = (cleanupNonNil=%t, %v), want nil cleanup and error", cleanup != nil, err)
+	}
 	if err := RemoveLocalResource(sourcesRoot, skillDir); err == nil {
 		t.Fatal("RemoveLocalResource() succeeded despite read-only parent directory")
 	}
@@ -1453,6 +1457,17 @@ func TestRemoveLocalResourcePreservesSSOTContentsWhenParentIsReadOnly(t *testing
 	}
 	if string(got) != skillContent {
 		t.Fatalf("SKILL.md content = %q, want %q", got, skillContent)
+	}
+	gotBeta, betaErr := os.ReadFile(filepath.Join(siblingDir, "SKILL.md"))
+	if betaErr != nil || string(gotBeta) != betaContent {
+		t.Fatalf("sibling beta damaged when RemoveLocalResource failed: %q, %v", gotBeta, betaErr)
+	}
+	groupEntries, err := os.ReadDir(groupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groupEntries) != 2 {
+		t.Fatalf("groupDir entries after failed stage = %v, want [alpha beta]", groupEntries)
 	}
 
 	if err := os.Chmod(groupDir, 0o755); err != nil {
@@ -1473,7 +1488,7 @@ func TestRemoveLocalResourcePreservesSSOTContentsWhenParentIsReadOnly(t *testing
 	}
 }
 
-func TestRemoveLocalResourceRestoresAndErrorsWhenTrashCleanupFails(t *testing.T) {
+func TestRemoveLocalResourceCommitsStageWithoutRestoringWhenTrashCleanupFails(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("chmod 0o555 enforcement requires non-root POSIX")
 	}
@@ -1481,35 +1496,73 @@ func TestRemoveLocalResourceRestoresAndErrorsWhenTrashCleanupFails(t *testing.T)
 	sourcesRoot := t.TempDir()
 	scopeRoot := filepath.Join(sourcesRoot, "local", "shared")
 	groupDir := filepath.Join(scopeRoot, "core")
-	skillDir := filepath.Join(groupDir, "alpha")
-	skillContent := "---\nname: alpha\ndescription: Preserved when trash cleanup fails.\n---\n# alpha\n"
-	writeSkill(t, skillDir, skillContent)
+	alphaDir := filepath.Join(groupDir, "alpha")
+	betaDir := filepath.Join(groupDir, "beta")
+	writeSkill(t, alphaDir, "---\nname: alpha\ndescription: Read-only child.\n---\n# alpha\n")
+	writeSkill(t, betaDir, "---\nname: beta\ndescription: Writable sibling.\n---\n# beta\n")
 
-	// Make a nested directory read-only while keeping the deleted target
-	// (groupDir) writable so os.Rename into the staging directory succeeds and
-	// os.RemoveAll(trashDir) is the step that fails.
-	if err := os.Chmod(skillDir, 0o555); err != nil {
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(scopeRoot, func(path string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(path, 0o755)
+			}
+			return nil
+		})
+	})
+
+	// Make alpha read-only while keeping scopeRoot and groupDir writable so
+	// os.Rename into staging succeeds and os.RemoveAll(trashDir) deletes beta
+	// before failing on alpha.
+	if err := os.Chmod(alphaDir, 0o555); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(skillDir, 0o755) })
 
-	if err := RemoveLocalResource(sourcesRoot, groupDir); err == nil {
+	err := RemoveLocalResource(sourcesRoot, groupDir)
+	if err == nil {
 		t.Fatal("RemoveLocalResource() succeeded despite unremovable 0o555 child directory")
 	}
+	if !strings.Contains(err.Error(), deleteStagingPrefix) {
+		t.Fatalf("RemoveLocalResource() error = %v, want staging dir path in error", err)
+	}
 
-	got, readErr := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+	if _, statErr := os.Lstat(groupDir); !os.IsNotExist(statErr) {
+		t.Fatalf("groupDir was restored gutted instead of staying removed: stat err = %v", statErr)
+	}
+
+	entries, readErr := os.ReadDir(scopeRoot)
 	if readErr != nil {
-		t.Fatalf("SKILL.md was not restored after failed trash cleanup: %v", readErr)
+		t.Fatal(readErr)
 	}
-	if string(got) != skillContent {
-		t.Fatalf("SKILL.md content = %q, want %q", got, skillContent)
+	if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), deleteStagingPrefix) {
+		t.Fatalf("scopeRoot entries = %v, want only leftover staging dir", entries)
 	}
 
-	entries, err := os.ReadDir(scopeRoot)
-	if err != nil {
+	loaded, loadErr := Load(sourcesRoot, client.DefaultRegistry())
+	if loadErr != nil {
+		t.Fatalf("Load() after committed stage remove: %v", loadErr)
+	}
+	if len(loaded.Sources) != 0 {
+		t.Fatalf("loaded sources = %v, want 0 after committed stage remove", loaded.Sources)
+	}
+
+	// Verify StageRemoveLocalResource directly separates rename commit from cleanup.
+	group2 := filepath.Join(scopeRoot, "core2")
+	alpha2 := filepath.Join(group2, "alpha2")
+	writeSkill(t, alpha2, "---\nname: alpha2\ndescription: Read-only child.\n---\n")
+	if err := os.Chmod(alpha2, 0o555); err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "core" {
-		t.Fatalf("scopeRoot entries = %v, want only [core] without staging dir", entries)
+	cleanup, stageErr := StageRemoveLocalResource(sourcesRoot, group2)
+	if stageErr != nil {
+		t.Fatalf("StageRemoveLocalResource(core2): %v", stageErr)
+	}
+	if _, statErr := os.Lstat(group2); !os.IsNotExist(statErr) {
+		t.Fatalf("group2 still exists after StageRemoveLocalResource: %v", statErr)
+	}
+	if cleanupErr := cleanup(); cleanupErr == nil || !strings.Contains(cleanupErr.Error(), deleteStagingPrefix) {
+		t.Fatalf("cleanup() error = %v, want staging dir path in error", cleanupErr)
+	}
+	if _, statErr := os.Lstat(group2); !os.IsNotExist(statErr) {
+		t.Fatalf("group2 restored after cleanup failure: %v", statErr)
 	}
 }

@@ -402,65 +402,69 @@ func configPermissions(path string) (os.FileMode, error) {
 	return info.Mode().Perm(), nil
 }
 
+// StageRemoveLocalResource validates that targetPath is a local group or Skill
+// directory rooted under <resourcesRoot>/local (never a scope root) and
+// atomically moves it into a staging directory out of the catalog. Once the
+// rename succeeds, the resource is removed from the catalog and the returned
+// cleanup function deletes the staging directory without restoring a partially
+// deleted tree on failure.
+func StageRemoveLocalResource(resourcesRoot, targetPath string) (cleanup func() error, err error) {
+	absRoot, err := filepath.Abs(resourcesRoot)
+	if err != nil {
+		return nil, fmt.Errorf("resolve sources root: %w", err)
+	}
+	localRoot := filepath.Join(absRoot, string(SourceLocal))
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve delete target: %w", err)
+	}
+	relative, err := filepath.Rel(localRoot, absTarget)
+	if err != nil {
+		return nil, fmt.Errorf("resolve delete target: %w", err)
+	}
+	relative = filepath.ToSlash(relative)
+	if relative == "." || relative == ".." || strings.HasPrefix(relative, "../") {
+		return nil, fmt.Errorf("refusing to remove path outside local resources: %s", targetPath)
+	}
+	if len(strings.Split(relative, "/")) < 2 {
+		return nil, fmt.Errorf("refusing to remove local scope root: %s", targetPath)
+	}
+	info, err := os.Lstat(absTarget)
+	if err != nil {
+		return nil, fmt.Errorf("inspect delete target: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("delete target is not a directory: %s", targetPath)
+	}
+	parentDir := filepath.Dir(absTarget)
+	trashDir, err := os.MkdirTemp(parentDir, deleteStagingPrefix+"*")
+	if err != nil {
+		return nil, fmt.Errorf("stage delete target: %w", err)
+	}
+	stagedTarget := filepath.Join(trashDir, filepath.Base(absTarget))
+	if err := os.Rename(absTarget, stagedTarget); err != nil {
+		_ = os.Remove(trashDir)
+		return nil, fmt.Errorf("remove local resource: %w", err)
+	}
+	return func() error {
+		if rmErr := os.RemoveAll(trashDir); rmErr != nil {
+			return fmt.Errorf("remove staged local resource %s: %w", trashDir, rmErr)
+		}
+		return nil
+	}, nil
+}
+
 // RemoveLocalResource deletes a local group or Skill directory rooted under
 // <root>/local. It refuses any target outside the local tree and refuses to
 // remove a scope root (e.g. local/shared), which would drop an entire client
 // scope. Vendor and archived sources are managed elsewhere and are never
 // removable through this path.
 func RemoveLocalResource(root, target string) error {
-	absRoot, err := filepath.Abs(root)
+	cleanup, err := StageRemoveLocalResource(root, target)
 	if err != nil {
-		return fmt.Errorf("resolve sources root: %w", err)
+		return err
 	}
-	localRoot := filepath.Join(absRoot, string(SourceLocal))
-	absTarget, err := filepath.Abs(target)
-	if err != nil {
-		return fmt.Errorf("resolve delete target: %w", err)
-	}
-	relative, err := filepath.Rel(localRoot, absTarget)
-	if err != nil {
-		return fmt.Errorf("resolve delete target: %w", err)
-	}
-	relative = filepath.ToSlash(relative)
-	if relative == "." || relative == ".." || strings.HasPrefix(relative, "../") {
-		return fmt.Errorf("refusing to remove path outside local resources: %s", target)
-	}
-	if len(strings.Split(relative, "/")) < 2 {
-		return fmt.Errorf("refusing to remove local scope root: %s", target)
-	}
-	info, err := os.Lstat(absTarget)
-	if err != nil {
-		return fmt.Errorf("inspect delete target: %w", err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("delete target is not a directory: %s", target)
-	}
-	parentDir := filepath.Dir(absTarget)
-	trashDir, err := os.MkdirTemp(parentDir, deleteStagingPrefix+"*")
-	if err != nil {
-		return fmt.Errorf("stage delete target: %w", err)
-	}
-	stagedTarget := filepath.Join(trashDir, filepath.Base(absTarget))
-	if err := os.Rename(absTarget, stagedTarget); err != nil {
-		_ = os.Remove(trashDir)
-		return fmt.Errorf("remove local resource: %w", err)
-	}
-	if err := os.RemoveAll(trashDir); err != nil {
-		if restoreErr := os.Rename(stagedTarget, absTarget); restoreErr != nil {
-			return errors.Join(
-				fmt.Errorf("remove local resource: %w", err),
-				fmt.Errorf("restore staged local resource %s to %s: %w", stagedTarget, absTarget, restoreErr),
-			)
-		}
-		if cleanupErr := os.Remove(trashDir); cleanupErr != nil {
-			return errors.Join(
-				fmt.Errorf("remove local resource: %w", err),
-				fmt.Errorf("remove staging directory %s: %w", trashDir, cleanupErr),
-			)
-		}
-		return fmt.Errorf("remove local resource: %w", err)
-	}
-	return nil
+	return cleanup()
 }
 
 type LocalSkillTarget struct {

@@ -136,6 +136,9 @@ func (m Manager) adoptSkill(path, scope, group string) (Adoption, error) {
 		}
 	}
 	if operationErr == nil {
+		if appliedLink != nil {
+			_ = appliedLink.Close()
+		}
 		result.Status = AdoptionAdopted
 		return result, nil
 	}
