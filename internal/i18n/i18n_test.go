@@ -70,6 +70,7 @@ func TestAllClientToggleStringsRender(t *testing.T) {
 		EnabledSourceAllClients, DisabledSourceAllClients,
 		EnabledMCPAllClients, DisabledMCPAllClients,
 		EnabledHookBundleAllClients, DisabledHookBundleAllClients,
+		EnabledPluginAllClients, DisabledPluginAllClients,
 	}
 	for _, language := range []Language{English, Chinese} {
 		translator := New(language)

@@ -51,6 +51,10 @@ func runTUI(options *rootOptions) error {
 			Bundles:       hookBundles,
 			LoadErr:       hookBundlesErr,
 		},
+		Plugins: tui.PluginSet{
+			ResourcesRoot: runtime.resources.Root,
+			PluginsRoot:   runtime.resources.PluginsRoot(),
+		},
 		UserHome: runtime.userHome,
 	})
 	return tui.Run(model)
@@ -493,6 +497,20 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				}
 			}
 		}
+	}
+	pluginReport, err := pluginManagerFromRuntime(runtime).ValidateAll()
+	if err != nil {
+		return doctorOutput{}, err
+	}
+	for _, issue := range pluginReport.Issues {
+		result.Healthy = false
+		result.Issues = append(result.Issues, doctorIssue{
+			Kind:     "plugin",
+			Resource: issue.Plugin,
+			State:    "invalid",
+			Path:     pluginIssuePath(runtime.resources.PluginsRoot(), issue.Plugin),
+			Detail:   pluginIssueDetail(issue),
+		})
 	}
 	return result, nil
 }

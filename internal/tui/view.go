@@ -14,6 +14,7 @@ import (
 	"github.com/est7/skills-switch-tui/internal/hooks"
 	"github.com/est7/skills-switch-tui/internal/i18n"
 	"github.com/est7/skills-switch-tui/internal/mcp"
+	"github.com/est7/skills-switch-tui/internal/plugin"
 	"github.com/est7/skills-switch-tui/internal/projection"
 	"github.com/est7/skills-switch-tui/internal/systemprompt"
 	"github.com/est7/skills-switch-tui/internal/userresource"
@@ -172,6 +173,8 @@ func (m Model) renderTable() string {
 		content = m.renderMCPTable()
 	case tabSystemPrompts:
 		content = m.renderPromptTable()
+	case tabPlugins:
+		content = m.renderPluginTable()
 	default:
 		content = m.renderSkillsTable()
 	}
@@ -324,6 +327,49 @@ func (m Model) renderDiscoverDetail() string {
 		m.styles.subtle.Render(m.translator.Text(i18n.DiscoverHint)),
 	}
 	return m.styles.detail.Width(m.contentWidth()).Render(strings.Join(lines, "\n"))
+}
+
+func (m Model) renderPluginTable() string {
+	if m.pluginsErr != nil && len(m.plugins) == 0 {
+		clientStart, clientEnd := m.visibleClientRange()
+		visibleClientCount := clientEnd - clientStart
+		tableWidth := m.tableWidth()
+		labelWidth := max(16, tableWidth-2-clientColumnWidth*visibleClientCount)
+		header := m.styles.tableHeader.Width(tableWidth).Render(
+			"  " + lipgloss.NewStyle().Width(labelWidth).Background(m.styles.tableHeader.GetBackground()).Render(m.translator.Text(i18n.PluginHeader)) + m.renderClientHeaders(clientStart, clientEnd),
+		)
+		message := truncate(m.translator.Text(i18n.PluginLoadFailed)+": "+strings.ReplaceAll(m.pluginsErr.Error(), "\n", "; "), max(16, tableWidth-4))
+		return header + "\n" + m.styles.issue.Padding(1, 2).Render(message)
+	}
+	items := m.filteredPlugins()
+	labels := make([]string, len(items))
+	for index, item := range items {
+		labels[index] = item.ID
+	}
+	return m.renderResourceTableWithHeader(m.translator.Text(i18n.PluginHeader), labels, func(name string, clientID catalog.Client) (string, lipgloss.Style) {
+		summary, err := m.pluginSummary(name, clientID)
+		if err != nil {
+			return "!", m.styles.issue
+		}
+		switch summary.State {
+		case plugin.StateEnabled:
+			return "●", m.styles.enabled
+		case plugin.StateDisabled:
+			return "○", m.styles.disabled
+		case plugin.StatePartial:
+			return fmt.Sprintf("%d/%d", summary.Enabled, summary.Applicable), m.styles.issue
+		case plugin.StateStale:
+			return "↻", m.styles.issue
+		case plugin.StateBroken:
+			return "×", m.styles.issue
+		case plugin.StateConflict:
+			return "!", m.styles.issue
+		case plugin.StateIncompatible:
+			return "·", m.styles.incompatible
+		default:
+			return "!", m.styles.issue
+		}
+	})
 }
 
 func (m Model) renderMCPTable() string {
@@ -664,6 +710,8 @@ func (m Model) renderDetail() string {
 		return m.renderMCPDetail()
 	case tabSystemPrompts:
 		return m.renderPromptDetail()
+	case tabPlugins:
+		return m.renderPluginDetail()
 	}
 	selected, ok := m.selectedRow()
 	if !ok {
@@ -928,6 +976,38 @@ func (m Model) renderFormCard() string {
 	return m.modalCard(m.active.form.View())
 }
 
+func (m Model) renderPluginDetail() string {
+	items := m.filteredPlugins()
+	if len(items) == 0 || m.cursor < 0 || m.cursor >= len(items) {
+		return m.styles.detail.Width(m.contentWidth()).Render(m.translator.Text(i18n.NoSelection))
+	}
+	item := items[m.cursor]
+	headline := m.styles.accent.Render(item.ID)
+	if item.Description != "" {
+		headline += "  " + m.styles.subtle.Render(truncate(item.Description, max(12, m.detailTextWidth()-len([]rune(item.ID))-2)))
+	}
+	members := make([]string, 0, len(item.Plugin.Members))
+	for _, member := range item.Plugin.Members {
+		members = append(members, fmt.Sprintf("%s:%s(%s)", member.Kind, member.ID, member.Scope))
+	}
+	meta := strings.Join(members, ", ")
+	if clientID := m.currentClient(); clientID != "" {
+		if summary, err := m.pluginSummary(item.ID, clientID); err == nil {
+			clientMeta := fmt.Sprintf("%s %d/%d", clientID, summary.Enabled, summary.Applicable)
+			if summary.Skipped > 0 {
+				clientMeta += fmt.Sprintf(" (%d skipped)", summary.Skipped)
+			}
+			meta = clientMeta + " · " + meta
+		}
+	}
+	lines := []string{
+		headline,
+		m.styles.subtle.Render(truncate(meta, m.detailTextWidth())),
+		m.styles.subtle.Render(truncate(item.Path, m.detailTextWidth())),
+	}
+	return m.styles.detail.Width(m.contentWidth()).Render(strings.Join(lines, "\n"))
+}
+
 func (m Model) renderMCPDetail() string {
 	names := m.mcpNames()
 	if len(names) == 0 || m.cursor >= len(names) {
@@ -1031,6 +1111,8 @@ func (m Model) tabCount(tab resourceTab) int {
 		return len(m.mcpCatalog.Servers)
 	case tabSystemPrompts:
 		return len(m.prompts.Groups)
+	case tabPlugins:
+		return len(m.plugins)
 	default:
 		count := 0
 		for _, source := range m.catalog.Sources {

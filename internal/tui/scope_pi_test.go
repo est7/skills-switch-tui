@@ -225,7 +225,7 @@ func TestTUICommandsAndAgentsScopeSymmetryAndSingleScopeNoOp(t *testing.T) {
 		}
 		userResources[descriptor.Kind] = UserResourceSet{
 			Catalog: cat,
-			Manager: userresource.NewManagerWithBases(projectRoot, userHome, registry),
+			Manager: userresource.NewManager(projectRoot, userHome, registry),
 		}
 	}
 	prompts, err := systemprompt.Discover(filepath.Join(resourcesRoot, "system-prompts"), registry)

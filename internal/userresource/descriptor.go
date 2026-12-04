@@ -14,15 +14,6 @@ const (
 	ScopeGlobal  Scope = "global"
 )
 
-// TargetScope is retained temporarily for existing CLI/TUI callers until
-// Stage 3 migrates them to Scope, DefaultScope, and Scopes.
-type TargetScope string
-
-const (
-	TargetProject TargetScope = "project"
-	TargetUser    TargetScope = "user"
-)
-
 // ScopeTarget binds one supported projection scope to its client capability
 // and target-directory resolver.
 type ScopeTarget struct {
@@ -42,8 +33,6 @@ type Descriptor struct {
 	Capability     client.Capability
 	DefaultScope   Scope
 	Scopes         []ScopeTarget
-	// TargetScope mirrors DefaultScope for existing callers until Stage 3 removes it.
-	TargetScope    TargetScope
 	BootstrapScope string
 }
 
@@ -55,7 +44,6 @@ var descriptors = []Descriptor{
 		CommandSummary: "Manage project and user-global command files",
 		Capability:     client.CapabilityCommands,
 		DefaultScope:   ScopeProject,
-		TargetScope:    TargetProject,
 		BootstrapScope: "shared",
 		Scopes: []ScopeTarget{
 			{
@@ -77,7 +65,6 @@ var descriptors = []Descriptor{
 		CommandSummary: "Manage project hook files, hook bundles, policy, and audit",
 		Capability:     client.CapabilityHooks,
 		DefaultScope:   ScopeProject,
-		TargetScope:    TargetProject,
 		BootstrapScope: "shared",
 		Scopes: []ScopeTarget{
 			{
@@ -94,7 +81,6 @@ var descriptors = []Descriptor{
 		CommandSummary: "Manage user-global and project agent files",
 		Capability:     client.CapabilityAgents,
 		DefaultScope:   ScopeGlobal,
-		TargetScope:    TargetUser,
 		BootstrapScope: "shared",
 		Scopes: []ScopeTarget{
 			{
@@ -116,7 +102,6 @@ var descriptors = []Descriptor{
 		CommandSummary: "Manage user-global output style files",
 		Capability:     client.CapabilityOutputStyles,
 		DefaultScope:   ScopeGlobal,
-		TargetScope:    TargetUser,
 		BootstrapScope: "claude-only",
 		Scopes: []ScopeTarget{
 			{

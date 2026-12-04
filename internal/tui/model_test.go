@@ -1249,8 +1249,8 @@ func TestResourceTabsToggleMCPCommandsHooksAndSystemPrompts(t *testing.T) {
 		Prompts:       prompts,
 		PromptManager: systemprompt.NewManager(userHome, loaded.Clients),
 		UserResources: map[userresource.Kind]UserResourceSet{
-			userresource.KindCommand: {Catalog: commands, Manager: userresource.NewManager(projectRoot, loaded.Clients)},
-			userresource.KindHook:    {Catalog: hooks, Manager: userresource.NewManager(projectRoot, loaded.Clients)},
+			userresource.KindCommand: {Catalog: commands, Manager: userresource.NewManager(projectRoot, projectRoot, loaded.Clients)},
+			userresource.KindHook:    {Catalog: hooks, Manager: userresource.NewManager(projectRoot, projectRoot, loaded.Clients)},
 		},
 		UserHome: userHome,
 	})
@@ -1316,8 +1316,9 @@ func TestResourceTabsToggleMCPCommandsHooksAndSystemPrompts(t *testing.T) {
 	if _, err := os.Readlink(filepath.Join(userHome, ".claude", "CLAUDE.md")); err != nil {
 		t.Fatalf("System Prompts tab did not project CLAUDE.md: %v", err)
 	}
+	model.width = 120
 	view := model.View().Content
-	for _, label := range []string{"Skills", "MCP", "Commands", "Hooks", "Agents", "Output Styles", "System Prompts"} {
+	for _, label := range []string{"Skills", "MCP", "Commands", "Hooks", "Agents", "Output Styles", "System Prompts", "Plugins"} {
 		if !strings.Contains(view, label) {
 			t.Fatalf("tab bar is missing %q:\n%s", label, view)
 		}

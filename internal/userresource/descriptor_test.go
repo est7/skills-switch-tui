@@ -26,7 +26,7 @@ func TestDescriptorsAreCompleteAndUnique(t *testing.T) {
 			t.Fatalf("command %q is shared by %s and %s", descriptor.Command, previous, descriptor.Kind)
 		}
 		seenCommands[descriptor.Command] = descriptor.Kind
-		if descriptor.Capability == "" || descriptor.DefaultScope == "" || descriptor.TargetScope == "" || descriptor.BootstrapScope == "" || len(descriptor.Scopes) == 0 {
+		if descriptor.Capability == "" || descriptor.DefaultScope == "" || descriptor.BootstrapScope == "" || len(descriptor.Scopes) == 0 {
 			t.Fatalf("descriptor %s is incomplete: %+v", descriptor.Kind, descriptor)
 		}
 		if !descriptor.SupportsScope(descriptor.DefaultScope) {

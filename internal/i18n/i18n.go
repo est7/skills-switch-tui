@@ -25,6 +25,7 @@ const (
 	TabAgents                      Key = "tab_agents"
 	TabOutputStyles                Key = "tab_output_styles"
 	TabSystemPrompts               Key = "tab_system_prompts"
+	TabPlugins                     Key = "tab_plugins"
 	ProjectLabel                   Key = "project_label"
 	UserLabel                      Key = "user_label"
 	FilterAll                      Key = "filter_all"
@@ -379,6 +380,29 @@ const (
 	HooksBundleWarningsNotice      Key = "hooks_bundle_warnings_notice"
 	HooksBundleShiftDetail         Key = "hooks_bundle_shift_detail"
 	NoticePanelTitle               Key = "notice_panel_title"
+	PluginCommandShort             Key = "plugin_command_short"
+	PluginListShort                Key = "plugin_list_short"
+	PluginShowShort                Key = "plugin_show_short"
+	PluginValidateShort            Key = "plugin_validate_short"
+	PluginEnableShort              Key = "plugin_enable_short"
+	PluginDisableShort             Key = "plugin_disable_short"
+	PluginClientFlag               Key = "plugin_client_flag"
+	PluginDryRunFlag               Key = "plugin_dry_run_flag"
+	PluginHeader                   Key = "plugin_header"
+	PluginItemsHeader              Key = "plugin_items_header"
+	PluginRootLabel                Key = "plugin_root_label"
+	PluginEmpty                    Key = "plugin_empty"
+	PluginLoadFailed               Key = "plugin_load_failed"
+	EnabledPluginAllClients        Key = "enabled_plugin_all_clients"
+	DisabledPluginAllClients       Key = "disabled_plugin_all_clients"
+	PluginAlreadyEnabled           Key = "plugin_already_enabled"
+	PluginAlreadyDisabled          Key = "plugin_already_disabled"
+	PluginDryRunEnable             Key = "plugin_dry_run_enable"
+	PluginDryRunDisable            Key = "plugin_dry_run_disable"
+	PluginValid                    Key = "plugin_valid"
+	PluginSharedWithHeader         Key = "plugin_shared_with_header"
+	PluginWarning                  Key = "plugin_warning"
+	PluginDisableShifts            Key = "plugin_disable_shifts"
 )
 
 type Translator struct {
@@ -396,6 +420,7 @@ var messages = map[Language]map[Key]string{
 		TabAgents:                      "Agents",
 		TabOutputStyles:                "Output Styles",
 		TabSystemPrompts:               "System Prompts",
+		TabPlugins:                     "Plugins",
 		ProjectLabel:                   "project",
 		UserLabel:                      "user",
 		FilterAll:                      "all",
@@ -750,6 +775,29 @@ var messages = map[Language]map[Key]string{
 		HooksBundleWarningsNotice:      "%d cleanup warning(s)",
 		HooksBundleShiftDetail:         "Codex index shift (re-approve trust): %s",
 		NoticePanelTitle:               "Notices",
+		PluginCommandShort:             "Manage composite plugins across skills, MCP, hooks, and file resources",
+		PluginListShort:                "List composite plugins and client state",
+		PluginShowShort:                "Inspect one composite plugin, its resources, and per-client status",
+		PluginValidateShort:            "Validate one or all composite plugin manifests and SSOT references",
+		PluginEnableShort:              "Atomically enable a composite plugin across selected or compatible clients",
+		PluginDisableShort:             "Atomically disable a composite plugin across selected or compatible clients",
+		PluginClientFlag:               "target client (repeatable; default every compatible client)",
+		PluginDryRunFlag:               "preflight and print planned changes without modifying disk",
+		PluginHeader:                   "PLUGIN",
+		PluginItemsHeader:              "ITEMS",
+		PluginRootLabel:                "Plugins: %s",
+		PluginEmpty:                    "no plugins",
+		PluginLoadFailed:               "Could not load plugins",
+		EnabledPluginAllClients:        "Enabled %s for all %d compatible clients",
+		DisabledPluginAllClients:       "Disabled %s for all %d compatible clients",
+		PluginAlreadyEnabled:           "%s is already enabled for %s",
+		PluginAlreadyDisabled:          "%s is already disabled for %s",
+		PluginDryRunEnable:             "Would enable %s for %s",
+		PluginDryRunDisable:            "Would disable %s for %s",
+		PluginValid:                    "valid",
+		PluginSharedWithHeader:         "Shared with",
+		PluginWarning:                  "Warning: %s",
+		PluginDisableShifts:            "Disabling this plugin shifts %d Codex hook group index(es); Codex approvals at the shifted indices will need re-review:",
 	},
 	Chinese: {
 		Ready:                          "就绪",
@@ -761,6 +809,7 @@ var messages = map[Language]map[Key]string{
 		TabAgents:                      "Agents",
 		TabOutputStyles:                "输出样式",
 		TabSystemPrompts:               "系统提示词",
+		TabPlugins:                     "插件",
 		ProjectLabel:                   "项目",
 		UserLabel:                      "用户",
 		FilterAll:                      "全部",
@@ -1115,6 +1164,29 @@ var messages = map[Language]map[Key]string{
 		HooksBundleWarningsNotice:      "%d 条清理警告",
 		HooksBundleShiftDetail:         "Codex 索引移动（需重新确认信任）：%s",
 		NoticePanelTitle:               "提示详情",
+		PluginCommandShort:             "跨 Skills、MCP、Hooks 与文件资源管理复合插件",
+		PluginListShort:                "列出复合插件及客户端状态",
+		PluginShowShort:                "查看一个复合插件的资源明细与各客户端状态",
+		PluginValidateShort:            "校验单个或全部复合插件清单及 SSOT 引用",
+		PluginEnableShort:              "为选定或全部兼容客户端原子启用一个复合插件",
+		PluginDisableShort:             "为选定或全部兼容客户端原子停用一个复合插件",
+		PluginClientFlag:               "目标客户端（可重复；默认全部兼容客户端）",
+		PluginDryRunFlag:               "仅执行预检并输出计划变更，不改动磁盘",
+		PluginHeader:                   "插件",
+		PluginItemsHeader:              "条目",
+		PluginRootLabel:                "插件目录：%s",
+		PluginEmpty:                    "无插件",
+		PluginLoadFailed:               "无法加载插件",
+		EnabledPluginAllClients:        "已在全部 %[2]d 个兼容客户端启用 %[1]s",
+		DisabledPluginAllClients:       "已在全部 %[2]d 个兼容客户端停用 %[1]s",
+		PluginAlreadyEnabled:           "%[1]s 已在 %[2]s 启用（无变更）",
+		PluginAlreadyDisabled:          "%[1]s 已在 %[2]s 停用（无变更）",
+		PluginDryRunEnable:             "将要为 %[2]s 启用 %[1]s",
+		PluginDryRunDisable:            "将要为 %[2]s 停用 %[1]s",
+		PluginValid:                    "有效",
+		PluginSharedWithHeader:         "共享插件",
+		PluginWarning:                  "警告：%s",
+		PluginDisableShifts:            "停用该插件将移动 %d 个 Codex Hook 分组索引，移动后的 Codex 信任审批需要重新确认：",
 	},
 }
 

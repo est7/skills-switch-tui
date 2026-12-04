@@ -8,6 +8,7 @@ import (
 	"github.com/est7/skills-switch-tui/internal/client"
 	"github.com/est7/skills-switch-tui/internal/hooks"
 	"github.com/est7/skills-switch-tui/internal/mcp"
+	"github.com/est7/skills-switch-tui/internal/plugin"
 	"github.com/est7/skills-switch-tui/internal/projection"
 	"github.com/est7/skills-switch-tui/internal/systemprompt"
 	"github.com/est7/skills-switch-tui/internal/userresource"
@@ -58,6 +59,16 @@ type hookBundleStateKey struct {
 	client client.ID
 }
 
+type pluginStateKey struct {
+	plugin string
+	client client.ID
+}
+
+type cachedPluginState struct {
+	summary plugin.ClientSummary
+	err     error
+}
+
 type stateCache struct {
 	skills       map[skillStateKey]cachedState[projection.State]
 	skillsByName map[string][]catalog.Skill
@@ -65,6 +76,7 @@ type stateCache struct {
 	userResource map[userResourceStateKey]cachedState[userresource.State]
 	hookBundles  map[hookBundleStateKey]cachedState[hooks.BundleState]
 	prompts      map[string]cachedState[systemprompt.State]
+	plugins      map[pluginStateKey]cachedPluginState
 }
 
 var cachedSkillScopes = [...]struct {
@@ -91,6 +103,7 @@ func (m *Model) rebuildStateCache() {
 		userResource: make(map[userResourceStateKey]cachedState[userresource.State]),
 		hookBundles:  make(map[hookBundleStateKey]cachedState[hooks.BundleState]),
 		prompts:      make(map[string]cachedState[systemprompt.State]),
+		plugins:      make(map[pluginStateKey]cachedPluginState),
 	}
 
 	skills := make([]catalog.Skill, 0)
@@ -108,6 +121,7 @@ func (m *Model) rebuildStateCache() {
 	}
 	m.refreshHookBundleStates(m.hookBundles)
 	m.refreshSystemPromptStates(m.prompts.Groups)
+	m.refreshPluginStates()
 }
 
 func (m *Model) refreshSkillStates(skills []catalog.Skill, clients []client.ID) {
@@ -326,4 +340,39 @@ func (m Model) hookBundleState(bundleID string, clientID client.ID) (hooks.Bundl
 		return "", fmt.Errorf("hook bundle state cache missing %s for client %s", bundleID, clientID)
 	}
 	return state.value, state.err
+}
+
+func (m *Model) refreshPluginStates() {
+	m.stateCache.plugins = make(map[pluginStateKey]cachedPluginState)
+	manager, ok := m.pluginManager()
+	if !ok {
+		m.plugins = nil
+		m.pluginsErr = nil
+		return
+	}
+	items, err := manager.List()
+	if err != nil {
+		m.plugins = nil
+		m.pluginsErr = err
+		return
+	}
+	m.plugins = items
+	m.pluginsErr = nil
+	for _, item := range items {
+		for _, cid := range m.catalog.Clients.IDs() {
+			summary, exists := item.Summaries[cid]
+			if !exists {
+				summary = plugin.ClientSummary{State: item.Clients[cid]}
+			}
+			m.stateCache.plugins[pluginStateKey{plugin: item.ID, client: cid}] = cachedPluginState{summary: summary}
+		}
+	}
+}
+
+func (m Model) pluginSummary(pluginID string, clientID client.ID) (plugin.ClientSummary, error) {
+	cached, ok := m.stateCache.plugins[pluginStateKey{plugin: pluginID, client: clientID}]
+	if !ok {
+		return plugin.ClientSummary{}, fmt.Errorf("plugin state cache missing %s for client %s", pluginID, clientID)
+	}
+	return cached.summary, cached.err
 }

@@ -107,6 +107,7 @@ func NewRootCommand(version string) *cobra.Command {
 	for _, descriptor := range userresource.Descriptors() {
 		command.AddCommand(newUserResourceCommand(options, descriptor))
 	}
+	command.AddCommand(newPluginCommand(options))
 	command.AddCommand(newDoctorCommand(options))
 	command.AddCommand(newTUICommand(options))
 	command.AddCommand(newVersionCommand(version))
@@ -386,7 +387,7 @@ func loadRuntime(options *rootOptions) (runtime, error) {
 		}
 		userResources[descriptor.Kind] = managedUserResource{
 			catalog: resources,
-			manager: userresource.NewManagerWithBases(projectRoot, userHome, base.catalog.Clients),
+			manager: userresource.NewManager(projectRoot, userHome, base.catalog.Clients),
 		}
 	}
 	return runtime{
@@ -496,7 +497,7 @@ func loadUserResourceRuntime(options *rootOptions, kind userresource.Kind, scope
 		catalog:    base.catalog,
 		translator: base.translator,
 		resources:  resources,
-		manager:    userresource.NewManagerWithBases(projectRoot, userHome, base.catalog.Clients),
+		manager:    userresource.NewManager(projectRoot, userHome, base.catalog.Clients),
 	}, nil
 }
 
@@ -680,6 +681,9 @@ func localizeCommandTree(root *cobra.Command, translator i18n.Translator) {
 		case "prompt":
 			command.Short = translator.Text(i18n.PromptCommandShort)
 			localizeResourceCommands(command, translator)
+		case "plugin":
+			command.Short = translator.Text(i18n.PluginCommandShort)
+			localizePluginCommands(command, translator)
 		case "help":
 			command.Short = translator.Text(i18n.HelpCommandShort)
 		}

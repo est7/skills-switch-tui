@@ -1,0 +1,340 @@
+package cli
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/hooks"
+	"github.com/est7/skills-switch-tui/internal/plugin"
+)
+
+func writePluginTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setupFakeRunner(t *testing.T) {
+	t.Helper()
+	binDir := t.TempDir()
+	fakeBin := filepath.Join(binDir, "skills-switch")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func writeTestHookBundle(t *testing.T, resourcesRoot, id string) {
+	t.Helper()
+	dir := filepath.Join(resourcesRoot, "hooks", ".bundles", id)
+	writePluginTestFile(t, filepath.Join(dir, "check.sh"), "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(filepath.Join(dir, "check.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writePluginTestFile(t, filepath.Join(dir, "bundle.yaml"), `id: `+id+`
+description: Test hook bundle
+handlers:
+  - id: pre-bash
+    argv: ["./check.sh"]
+    fallback: run
+fragments:
+  claude-json: claude.json
+  codex-json: codex.json
+  agy-plugin-dir: agy
+  pi-extension: pi.ts
+`)
+	frag := `{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"./check.sh"}]}]}}`
+	writePluginTestFile(t, filepath.Join(dir, "claude.json"), frag)
+	writePluginTestFile(t, filepath.Join(dir, "codex.json"), frag)
+	writePluginTestFile(t, filepath.Join(dir, "agy", "plugin.json"), `{"name":"`+id+`","version":"1.0.0"}`)
+	writePluginTestFile(t, filepath.Join(dir, "agy", "hooks.json"), `{"guard-hook":{"enabled":true,"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"./check.sh"}]}]}}`)
+	writePluginTestFile(t, filepath.Join(dir, "pi.ts"), "export default function () {}\n")
+}
+
+func TestPluginCLIListShowValidateEnableDisableAndDryRun(t *testing.T) {
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	setupFakeRunner(t)
+	resourceRoot, projectRoot, base := mutationFixture(t)
+
+	writePluginTestFile(t, filepath.Join(resourceRoot, "mcp", "mcp.json"), `{"mcpServers":{"docs":{"type":"http","url":"https://mcp.example.com/mcp"}}}`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "commands", "shared", "build.md"), "# build\n")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "output-styles", "claude-only", "concise.md"), "# concise\n")
+	writeTestHookBundle(t, resourceRoot, "guard")
+
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "dev-kit.yaml"), `version: 1
+id: dev-kit
+description: Full developer kit
+resources:
+  skills:
+    - id: local-shared/core/alpha
+      scope: global
+  mcp:
+    - server: docs
+      scope: global
+  hookBundles:
+    - guard
+  commands:
+    - id: shared/build.md
+      scope: project
+  outputStyles:
+    - claude-only/concise.md
+`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "shared-kit.yaml"), `version: 1
+id: shared-kit
+description: Shares alpha skill
+resources:
+  skills:
+    - id: local-shared/core/alpha
+      scope: global
+`)
+
+	// 1. plugin list --json + human.
+	out, err := execute(t, append(base, "plugin", "list", "--json")...)
+	if err != nil {
+		t.Fatalf("plugin list --json: %v", err)
+	}
+	listed := decodeJSON[pluginListOutput](t, out)
+	if listed.Root != filepath.Join(resourceRoot, "plugins") || listed.Project != projectRoot || len(listed.Plugins) != 2 {
+		t.Fatalf("plugin list = %+v", listed)
+	}
+	if listed.Plugins[0].ID != "dev-kit" || listed.Plugins[0].ResourceCount != 5 || listed.Plugins[0].Clients[client.Claude] != plugin.StateDisabled {
+		t.Fatalf("dev-kit list item = %+v", listed.Plugins[0])
+	}
+	humanList, err := execute(t, append(base, "plugin", "list")...)
+	if err != nil || !strings.Contains(string(humanList), "dev-kit") || !strings.Contains(string(humanList), "Full developer kit") {
+		t.Fatalf("human plugin list = %s, err=%v", humanList, err)
+	}
+
+	// 2. plugin show dev-kit --json + human.
+	out, err = execute(t, append(base, "plugin", "show", "dev-kit", "--json")...)
+	if err != nil {
+		t.Fatalf("plugin show --json: %v", err)
+	}
+	inspected := decodeJSON[plugin.Inspection](t, out)
+	if inspected.ID != "dev-kit" || len(inspected.Resources) != 5 {
+		t.Fatalf("plugin show = %+v", inspected)
+	}
+	if got := inspected.SharedWith["skill:local-shared/core/alpha"]; len(got) != 1 || got[0] != "shared-kit" {
+		t.Fatalf("sharedWith = %+v, want shared-kit", inspected.SharedWith)
+	}
+	humanShow, err := execute(t, append(base, "plugin", "show", "dev-kit")...)
+	if err != nil || !strings.Contains(string(humanShow), "shared-kit") || !strings.Contains(string(humanShow), "claude-only/concise.md") {
+		t.Fatalf("human plugin show = %s, err=%v", humanShow, err)
+	}
+
+	// 3. plugin validate --json.
+	out, err = execute(t, append(base, "plugin", "validate", "--json")...)
+	if err != nil {
+		t.Fatalf("plugin validate --json: %v", err)
+	}
+	valReport := decodeJSON[plugin.ValidationReport](t, out)
+	if !valReport.Valid || len(valReport.Issues) != 0 {
+		t.Fatalf("validate report = %+v", valReport)
+	}
+
+	// 4. plugin enable --dry-run touches nothing on disk.
+	out, err = execute(t, append(base, "plugin", "enable", "dev-kit", "--dry-run", "--json")...)
+	if err != nil {
+		t.Fatalf("plugin enable --dry-run: %v", err)
+	}
+	dryResult := decodeJSON[plugin.ApplyResult](t, out)
+	if !dryResult.DryRun || !dryResult.Changed {
+		t.Fatalf("dry-run result = %+v", dryResult)
+	}
+	if _, err := os.Lstat(filepath.Join(userHome, ".claude", "skills", "alpha")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run mutated ~/.claude/skills/alpha: %v", err)
+	}
+
+	// 5. Real atomic enable across all 4 clients.
+	out, err = execute(t, append(base, "plugin", "enable", "dev-kit", "--json")...)
+	if err != nil {
+		t.Fatalf("plugin enable --json: %v", err)
+	}
+	enableResult := decodeJSON[plugin.ApplyResult](t, out)
+	if enableResult.DryRun || !enableResult.Changed || len(enableResult.Clients) != 4 {
+		t.Fatalf("enable result = %+v", enableResult)
+	}
+	for _, link := range []string{
+		filepath.Join(userHome, ".claude", "skills", "alpha"),
+		filepath.Join(userHome, ".agents", "skills", "alpha"),
+		filepath.Join(userHome, ".gemini", "config", "skills", "alpha"),
+		filepath.Join(userHome, ".pi", "agent", "skills", "alpha"),
+		filepath.Join(projectRoot, ".claude", "commands", "build.md"),
+		filepath.Join(projectRoot, ".codex", "prompts", "build.md"),
+		filepath.Join(projectRoot, ".pi", "prompts", "build.md"),
+		filepath.Join(userHome, ".claude", "output-styles", "concise.md"),
+		filepath.Join(userHome, ".pi", "agent", "extensions", "skills-switch-guard.ts"),
+	} {
+		if _, err := os.Readlink(link); err != nil {
+			t.Fatalf("missing enabled symlink %s: %v", link, err)
+		}
+	}
+	for _, cfg := range []string{
+		filepath.Join(userHome, ".claude.json"),
+		filepath.Join(userHome, ".codex", "config.toml"),
+		filepath.Join(userHome, ".gemini", "config", "mcp_config.json"),
+		filepath.Join(userHome, ".pi", "agent", "mcp.json"),
+	} {
+		if data, err := os.ReadFile(cfg); err != nil || !strings.Contains(string(data), "docs") {
+			t.Fatalf("missing MCP entry in %s: err=%v\n%s", cfg, err, data)
+		}
+	}
+
+	// Append a user hook group after guard in ~/.codex/hooks.json so disabling dev-kit causes a Codex IndexShift.
+	codexHooksPath := filepath.Join(userHome, ".codex", "hooks.json")
+	codexBytes, err := os.ReadFile(codexHooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchedCodex := strings.Replace(string(codexBytes), "]\n  }\n}", `,{"hooks":[{"type":"command","command":"/bin/true"}]}]`+"\n  }\n}", 1)
+	if patchedCodex == string(codexBytes) {
+		// Fallback for compact or different formatting: decode/re-encode with trailing user group.
+		t.Fatalf("unexpected codex hooks.json layout:\n%s", codexBytes)
+	}
+	if err := os.WriteFile(codexHooksPath, []byte(patchedCodex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Disable dev-kit (human): prints Codex IndexShift notice and sharedWith warning.
+	cmd := NewRootCommand("test")
+	var stdout, stderr strings.Builder
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs(append(base, "plugin", "disable", "dev-kit"))
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("plugin disable dev-kit: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "shifts 1 Codex hook group") || !strings.Contains(stdout.String(), "1 -> 0") {
+		t.Fatalf("disable stdout missing Codex shift notice:\n%s", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "shared-kit") {
+		t.Fatalf("disable stderr missing sharedWith warning:\n%s", stderr.String())
+	}
+	if _, err := os.Lstat(filepath.Join(userHome, ".claude", "skills", "alpha")); !os.IsNotExist(err) {
+		t.Fatalf("alpha skill still present after plugin disable: %v", err)
+	}
+}
+
+func TestPluginCLINonGitGlobalOnlyAndProjectRequired(t *testing.T) {
+	userHome := t.TempDir()
+	resourceRoot := t.TempDir()
+	nonGitDir := t.TempDir()
+	t.Setenv("HOME", userHome)
+	// Empty PATH proves lazy RunnerProgram does not block plugins without hookBundles.
+	t.Setenv("PATH", "")
+	t.Chdir(nonGitDir)
+
+	writeCLISkill(t, filepath.Join(resourceRoot, "skills", "local", "shared", "core", "alpha"), "alpha")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "mcp", "mcp.json"), `{"mcpServers":{"docs":{"url":"https://mcp.example.com/mcp"}}}`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "global-only.yaml"), `version: 1
+id: global-only
+description: Works without a project
+resources:
+  skills:
+    - id: local-shared/core/alpha
+      scope: global
+  mcp:
+    - server: docs
+      scope: global
+`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "project-only.yaml"), `version: 1
+id: project-only
+description: Needs a project
+resources:
+  skills:
+    - id: local-shared/core/alpha
+      scope: project
+`)
+
+	base := []string{"--resources", resourceRoot}
+
+	// plugin list outside a Git repo lists both, marking project-only as requiresProject.
+	out, err := execute(t, append(base, "plugin", "list", "--json")...)
+	if err != nil {
+		t.Fatalf("plugin list --json outside git repo: %v", err)
+	}
+	listed := decodeJSON[pluginListOutput](t, out)
+	if listed.Project != "" || len(listed.Plugins) != 2 {
+		t.Fatalf("unexpected non-git plugin list: %+v", listed)
+	}
+	if listed.Plugins[0].ID != "global-only" || listed.Plugins[0].RequiresProject {
+		t.Fatalf("global-only item = %+v", listed.Plugins[0])
+	}
+	if listed.Plugins[1].ID != "project-only" || !listed.Plugins[1].RequiresProject {
+		t.Fatalf("project-only item = %+v", listed.Plugins[1])
+	}
+	humanList, err := execute(t, append(base, "plugin", "list")...)
+	if err != nil || !strings.Contains(string(humanList), "needs-project") {
+		t.Fatalf("human list outside git repo missing needs-project:\n%s, err=%v", humanList, err)
+	}
+
+	// Enabling global-only succeeds outside any Git repo and with empty PATH.
+	out, err = execute(t, append(base, "plugin", "enable", "global-only", "--client", "claude", "--json")...)
+	if err != nil {
+		t.Fatalf("enable global-only outside git repo: %v", err)
+	}
+	res := decodeJSON[plugin.ApplyResult](t, out)
+	if !res.Changed || len(res.Shifts) != 0 {
+		t.Fatalf("unexpected global-only result: %+v", res)
+	}
+	if _, err := os.Readlink(filepath.Join(userHome, ".claude", "skills", "alpha")); err != nil {
+		t.Fatalf("missing ~/.claude/skills/alpha: %v", err)
+	}
+
+	// Enabling project-only outside a Git repo fails cleanly with ErrProjectRootRequired.
+	if _, err := execute(t, append(base, "plugin", "enable", "project-only", "--client", "claude")...); err == nil || !strings.Contains(err.Error(), "project root is required") {
+		t.Fatalf("expected project root required error, got: %v", err)
+	}
+}
+
+func TestPluginValidateFailureExitCodeAndDoctorSurface(t *testing.T) {
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	resourceRoot, _, base := mutationFixture(t)
+
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "dangling.yaml"), `version: 1
+id: dangling
+resources:
+  skills:
+    - id: local-shared/missing/nope
+      scope: global
+`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "bad-syntax.yaml"), "version: [broken\n")
+
+	// plugin validate --json outputs full report AND exits with code 1.
+	out, err := execute(t, append(base, "plugin", "validate", "--json")...)
+	if ExitCode(err) != 1 {
+		t.Fatalf("plugin validate exit code = %d (err=%v), want 1", ExitCode(err), err)
+	}
+	report := decodeJSON[plugin.ValidationReport](t, out)
+	if report.Valid || len(report.Issues) < 2 {
+		t.Fatalf("validate report = %+v, want invalid with >=2 issues", report)
+	}
+
+	// doctor --json surfaces both invalid plugins as kind:"plugin", state:"invalid".
+	out, err = execute(t, append(base, "doctor", "--json")...)
+	if err == nil {
+		t.Fatal("doctor unexpectedly reported healthy with invalid plugins")
+	}
+	doc := decodeJSON[doctorOutput](t, out)
+	seen := map[string]bool{}
+	for _, issue := range doc.Issues {
+		if issue.Kind == "plugin" && issue.State == "invalid" {
+			seen[issue.Resource] = true
+		}
+	}
+	if !seen["dangling"] || !seen["bad-syntax"] {
+		t.Fatalf("doctor missing plugin issues: %+v", doc.Issues)
+	}
+}
+
+// Keep unused import check satisfied if hooks.IndexShift is referenced in assertions.
+var _ hooks.IndexShift

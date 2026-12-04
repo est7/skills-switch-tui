@@ -179,7 +179,7 @@ func NewManager(cfg Config) Manager {
 		userResources:   userRes,
 		projection:      projection.NewWithUserHome(cfg.ProjectRoot, cfg.UserHome, skillsCat),
 		mcpManager:      mcp.NewManagerWithUserHome(cfg.ProjectRoot, cfg.UserHome, cfg.MCP, cfg.Clients),
-		userResourceMgr: userresource.NewManagerWithBases(cfg.ProjectRoot, cfg.UserHome, cfg.Clients),
+		userResourceMgr: userresource.NewManager(cfg.ProjectRoot, cfg.UserHome, cfg.Clients),
 		runnerProgram:   runner,
 	}
 }

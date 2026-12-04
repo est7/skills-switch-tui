@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"charm.land/bubbles/v2/help"
@@ -16,6 +17,7 @@ import (
 	"github.com/est7/skills-switch-tui/internal/hooks"
 	"github.com/est7/skills-switch-tui/internal/i18n"
 	"github.com/est7/skills-switch-tui/internal/mcp"
+	"github.com/est7/skills-switch-tui/internal/plugin"
 	"github.com/est7/skills-switch-tui/internal/projection"
 	"github.com/est7/skills-switch-tui/internal/source"
 	"github.com/est7/skills-switch-tui/internal/systemprompt"
@@ -32,6 +34,7 @@ const (
 	tabAgents
 	tabOutputStyles
 	tabSystemPrompts
+	tabPlugins
 )
 
 type tabDescriptor struct {
@@ -50,6 +53,7 @@ var tabDescriptors = []tabDescriptor{
 	{tab: tabAgents, label: i18n.TabAgents, userResource: true, resourceKind: userresource.KindAgent},
 	{tab: tabOutputStyles, label: i18n.TabOutputStyles, userResource: true, resourceKind: userresource.KindOutputStyle},
 	{tab: tabSystemPrompts, capability: client.CapabilitySystemPrompts, label: i18n.TabSystemPrompts},
+	{tab: tabPlugins, label: i18n.TabPlugins},
 }
 
 func describeTab(tab resourceTab) tabDescriptor {
@@ -185,11 +189,16 @@ type Model struct {
 	prompts           systemprompt.Catalog
 	promptMgr         systemprompt.Manager
 	userResourceSets  map[userresource.Kind]UserResourceSet
-	hookBundlesRoot   string
-	hookBundles       []hooks.Bundle
-	hookBundlesErr    error
-	hookRunnerProgram string
-	stateCache        stateCache
+	hookBundlesRoot     string
+	hookBundles         []hooks.Bundle
+	hookBundlesErr      error
+	hookRunnerProgram   string
+	pluginResourcesRoot string
+	pluginsRoot         string
+	pluginRunnerProgram string
+	plugins             []plugin.ListItem
+	pluginsErr          error
+	stateCache          stateCache
 	updater           *source.Manager
 	tab                resourceTab
 	skillScope         projection.Scope
@@ -235,7 +244,15 @@ type Resources struct {
 	PromptManager systemprompt.Manager
 	UserResources map[userresource.Kind]UserResourceSet
 	HookBundles   HookBundleSet
+	Plugins       PluginSet
 	UserHome      string
+}
+
+type PluginSet struct {
+	ResourcesRoot string
+	PluginsRoot   string
+	// RunnerProgram overrides hooks.RunnerProgram() when non-empty.
+	RunnerProgram string
 }
 
 type HookBundleSet struct {
@@ -308,6 +325,15 @@ func NewModel(loaded catalog.Catalog, projectRoot string, manager projection.Man
 		if model.hookBundlesRoot != "" && model.hookBundles == nil && model.hookBundlesErr == nil {
 			model.hookBundles, model.hookBundlesErr = hooks.LoadBundles(model.hookBundlesRoot)
 		}
+		model.pluginResourcesRoot = resources[0].Plugins.ResourcesRoot
+		if model.pluginResourcesRoot == "" {
+			model.pluginResourcesRoot = model.hookBundlesRoot
+		}
+		model.pluginsRoot = resources[0].Plugins.PluginsRoot
+		if model.pluginsRoot == "" && resources[0].Plugins.ResourcesRoot != "" {
+			model.pluginsRoot = filepath.Join(resources[0].Plugins.ResourcesRoot, "plugins")
+		}
+		model.pluginRunnerProgram = resources[0].Plugins.RunnerProgram
 		model.userHome = resources[0].UserHome
 	}
 	model.rebuildStateCache()
@@ -1044,6 +1070,9 @@ func (m *Model) toggleSelection() {
 	case tabSystemPrompts:
 		m.togglePromptSelection()
 		return
+	case tabPlugins:
+		m.togglePluginSelection()
+		return
 	}
 	m.toggleSkillSelection()
 }
@@ -1123,6 +1152,7 @@ func (m *Model) toggleSkillSelection() {
 	}
 	err := m.projection.SetEnabledAt(skills, client, enable, m.skillScope)
 	m.refreshSkillStates(skills, []catalog.Client{client})
+	m.refreshPluginStates()
 	if err != nil {
 		m.err = err
 		m.status = m.translator.Text(i18n.NoChangesApplied)
@@ -1186,6 +1216,9 @@ func (m *Model) toggleAllClients() {
 		return
 	case tabSystemPrompts:
 		m.status = m.translator.Text(i18n.AllClientsNotForPrompts)
+		return
+	case tabPlugins:
+		m.toggleAllClientsPlugin()
 		return
 	}
 	selected, ok := m.selectedRow()
@@ -1298,6 +1331,7 @@ func (m *Model) toggleAllClients() {
 	}
 	err := m.projection.Apply(operations)
 	m.refreshSkillOperationStates(operations)
+	m.refreshPluginStates()
 	if err != nil {
 		m.err = err
 		m.status = m.translator.Text(i18n.NoChangesApplied)
@@ -1347,6 +1381,7 @@ func (m *Model) toggleMCPSelection() {
 	operations := []mcp.Operation{{Server: name, Client: clientID, Enabled: enable, Scope: m.mcpScope}}
 	err = m.mcpManager.Apply(operations)
 	m.refreshMCPOperationStates(operations)
+	m.refreshPluginStates()
 	if err != nil {
 		m.err = err
 		m.status = m.translator.Text(i18n.NoChangesApplied)
@@ -1434,6 +1469,7 @@ func (m *Model) toggleAllClientsMCP() {
 	if len(operations) > 0 {
 		err := m.mcpManager.Apply(operations)
 		m.refreshMCPOperationStates(operations)
+		m.refreshPluginStates()
 		if err != nil {
 			m.err = err
 			m.status = m.translator.Text(i18n.NoChangesApplied)
@@ -1473,6 +1509,7 @@ func (m *Model) toggleUserResourceSelection() {
 	operations := []userresource.Operation{{Resource: resource, Client: clientID, Enabled: enable, Scope: scope}}
 	err = manager.Apply(operations)
 	m.refreshUserResourceOperationStates(operations)
+	m.refreshPluginStates()
 	if err != nil {
 		m.err = err
 		m.status = m.translator.Text(i18n.NoChangesApplied)
@@ -1531,6 +1568,7 @@ func (m *Model) toggleAllClientsUserResource() {
 	}
 	err := manager.Apply(operations)
 	m.refreshUserResourceOperationStates(operations)
+	m.refreshPluginStates()
 	if err != nil {
 		m.err = err
 		m.status = m.translator.Text(i18n.NoChangesApplied)
@@ -1599,6 +1637,7 @@ func (m *Model) toggleHookBundleSelection() {
 	operations := []hooks.BundleOperation{{Bundle: bundle.ID, Client: clientID, Enabled: enable}}
 	result, err := manager.Apply(operations)
 	m.refreshHookBundleStates([]hooks.Bundle{bundle})
+	m.refreshPluginStates()
 	m.clampCursor()
 	if err != nil {
 		m.err = err
@@ -1671,6 +1710,7 @@ func (m *Model) toggleAllClientsHookBundle() {
 	}
 	result, err := manager.Apply(operations)
 	m.refreshHookBundleStates([]hooks.Bundle{bundle})
+	m.refreshPluginStates()
 	m.clampCursor()
 	if err != nil {
 		m.err = err
@@ -1727,6 +1767,230 @@ func (m Model) newHookBundleManager() (hooks.BundleManager, error) {
 		return hooks.BundleManager{}, err
 	}
 	return hooks.NewBundleManager(m.userHome, m.hookBundlesRoot, m.catalog.Clients, program)
+}
+
+func (m Model) pluginManager() (plugin.Manager, bool) {
+	if m.pluginsRoot == "" {
+		return plugin.Manager{}, false
+	}
+	resourcesRoot := m.pluginResourcesRoot
+	if resourcesRoot == "" {
+		resourcesRoot = filepath.Dir(m.pluginsRoot)
+	}
+	userResCatalogs := make(map[userresource.Kind]userresource.Catalog, len(m.userResourceSets))
+	for kind, set := range m.userResourceSets {
+		userResCatalogs[kind] = set.Catalog
+	}
+	runner := m.resolveHookRunnerProgram
+	if m.pluginRunnerProgram != "" {
+		override := m.pluginRunnerProgram
+		runner = func() (string, error) { return override, nil }
+	}
+	return plugin.NewManager(plugin.Config{
+		ResourcesRoot:  resourcesRoot,
+		PluginsRoot:    m.pluginsRoot,
+		ProjectRoot:    m.project,
+		UserHome:       m.userHome,
+		Clients:        m.catalog.Clients,
+		Skills:         m.catalog,
+		MCP:            m.mcpCatalog,
+		HookBundles:    m.hookBundles,
+		HookBundlesErr: m.hookBundlesErr,
+		UserResources:  userResCatalogs,
+		RunnerProgram:  runner,
+	}), true
+}
+
+func (m Model) filteredPlugins() []plugin.ListItem {
+	query := strings.ToLower(strings.TrimSpace(m.search.Value()))
+	result := make([]plugin.ListItem, 0, len(m.plugins))
+	for _, item := range m.plugins {
+		if query != "" && !pluginMatchesQuery(item, query) {
+			continue
+		}
+		if !m.pluginMatchesFilter(item) {
+			continue
+		}
+		result = append(result, item)
+	}
+	return result
+}
+
+func pluginMatchesQuery(item plugin.ListItem, query string) bool {
+	if containsFold(item.ID, query) || containsFold(item.Description, query) {
+		return true
+	}
+	for _, member := range item.Plugin.Members {
+		if containsFold(member.ID, query) || containsFold(string(member.Kind), query) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m Model) pluginMatchesFilter(item plugin.ListItem) bool {
+	if m.filter == filterAll {
+		return true
+	}
+	for _, cid := range m.clientsForTab() {
+		summary, err := m.pluginSummary(item.ID, cid)
+		if err != nil {
+			return m.filter == filterIssues
+		}
+		if m.filter == filterEnabled && summary.State == plugin.StateEnabled {
+			return true
+		}
+		if m.filter == filterIssues && isPluginIssueState(summary.State) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPluginIssueState(state plugin.ClientState) bool {
+	switch state {
+	case plugin.StatePartial, plugin.StateConflict, plugin.StateBroken, plugin.StateStale:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Model) togglePluginSelection() {
+	if m.pluginsErr != nil {
+		m.err = m.pluginsErr
+		m.status = m.translator.Text(i18n.PluginLoadFailed)
+		return
+	}
+	items := m.filteredPlugins()
+	if len(items) == 0 || m.cursor < 0 || m.cursor >= len(items) {
+		m.status = m.translator.Text(i18n.NoSelection)
+		return
+	}
+	item := items[m.cursor]
+	clientID := m.currentClient()
+	if clientID == "" {
+		m.status = m.translator.Text(i18n.NoCompatibleClients, item.ID)
+		return
+	}
+	summary, err := m.pluginSummary(item.ID, clientID)
+	if err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.InspectProjectFailed)
+		return
+	}
+	if summary.State == plugin.StateIncompatible {
+		m.err = errors.New(m.translator.Text(i18n.ResourceIncompatible, item.ID, clientID))
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
+	manager, ok := m.pluginManager()
+	if !ok {
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
+	enable := summary.State != plugin.StateEnabled
+	result, err := manager.Apply(plugin.ApplyRequest{
+		PluginID: item.ID,
+		Clients:  []client.ID{clientID},
+		Enabled:  enable,
+	})
+	m.rebuildStateCache()
+	m.clampCursor()
+	if err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
+	var key i18n.Key
+	switch {
+	case enable && result.Changed:
+		key = i18n.EnabledResource
+	case enable:
+		key = i18n.PluginAlreadyEnabled
+	case result.Changed:
+		key = i18n.DisabledResource
+	default:
+		key = i18n.PluginAlreadyDisabled
+	}
+	m.applyPluginResultNotices(m.translator.Text(key, item.ID, clientID), result)
+}
+
+func (m *Model) toggleAllClientsPlugin() {
+	if m.pluginsErr != nil {
+		m.err = m.pluginsErr
+		m.status = m.translator.Text(i18n.PluginLoadFailed)
+		return
+	}
+	items := m.filteredPlugins()
+	if len(items) == 0 || m.cursor < 0 || m.cursor >= len(items) {
+		m.status = m.translator.Text(i18n.NoSelection)
+		return
+	}
+	item := items[m.cursor]
+	clients := m.clientsForTab()
+	compatible := make([]client.ID, 0, len(clients))
+	enable := false
+	for _, cid := range clients {
+		summary, err := m.pluginSummary(item.ID, cid)
+		if err != nil {
+			m.err = err
+			m.status = m.translator.Text(i18n.InspectProjectFailed)
+			return
+		}
+		if summary.State == plugin.StateIncompatible {
+			continue
+		}
+		compatible = append(compatible, cid)
+		if summary.State != plugin.StateEnabled {
+			enable = true
+		}
+	}
+	if len(compatible) == 0 {
+		m.status = m.translator.Text(i18n.NoCompatibleClients, item.ID)
+		return
+	}
+	manager, ok := m.pluginManager()
+	if !ok {
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
+	result, err := manager.Apply(plugin.ApplyRequest{
+		PluginID: item.ID,
+		Clients:  compatible,
+		Enabled:  enable,
+	})
+	m.rebuildStateCache()
+	m.clampCursor()
+	if err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return
+	}
+	key := i18n.DisabledPluginAllClients
+	if enable {
+		key = i18n.EnabledPluginAllClients
+	}
+	m.applyPluginResultNotices(m.translator.Text(key, item.ID, len(compatible)), result)
+}
+
+func (m *Model) applyPluginResultNotices(baseStatus string, result plugin.ApplyResult) {
+	m.err = nil
+	m.notices = nil
+	parts := []string{baseStatus}
+	if len(result.Shifts) > 0 {
+		parts = append(parts, m.translator.Text(i18n.HooksBundleShiftsNotice, len(result.Shifts)))
+		for _, shift := range result.Shifts {
+			m.notices = append(m.notices, m.translator.Text(i18n.HooksBundleShiftDetail, shift.String()))
+		}
+	}
+	if len(result.Warnings) > 0 {
+		parts = append(parts, m.translator.Text(i18n.HooksBundleWarningsNotice, len(result.Warnings)))
+		for _, warning := range result.Warnings {
+			m.notices = append(m.notices, m.translator.Text(i18n.PluginWarning, warning))
+		}
+	}
+	m.status = strings.Join(parts, " · ")
 }
 
 func (m *Model) togglePromptSelection() {
@@ -1857,6 +2121,9 @@ func (m Model) clientsForTab() []client.ID {
 	if m.showingHookBundles() {
 		return m.catalog.Clients.IDsFor(client.CapabilityUserHooks)
 	}
+	if m.tab == tabPlugins {
+		return m.catalog.Clients.IDs()
+	}
 	tab := describeTab(m.tab)
 	capability := tab.capability
 	if tab.userResource {
@@ -1913,6 +2180,8 @@ func (m Model) activeRowCount() int {
 		return len(m.mcpNames())
 	case tabSystemPrompts:
 		return len(m.promptGroups())
+	case tabPlugins:
+		return len(m.filteredPlugins())
 	default:
 		return len(m.rows())
 	}

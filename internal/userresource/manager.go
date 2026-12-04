@@ -31,16 +31,9 @@ type Manager struct {
 	clients     client.Registry
 }
 
-// NewManager creates a Manager using targetBase for both project and global
-// scopes. Retained for existing single-scope callers until Stage 3 migrates
-// CLI/TUI to NewManagerWithBases.
-func NewManager(targetBase string, clients client.Registry) Manager {
-	return NewManagerWithBases(targetBase, targetBase, clients)
-}
-
-// NewManagerWithBases creates a Manager that projects project-scoped resources
-// under projectRoot and global-scoped resources under userHome.
-func NewManagerWithBases(projectRoot, userHome string, clients client.Registry) Manager {
+// NewManager creates a Manager that projects project-scoped resources under
+// projectRoot and global-scoped resources under userHome.
+func NewManager(projectRoot, userHome string, clients client.Registry) Manager {
 	return Manager{projectRoot: projectRoot, userHome: userHome, clients: clients}
 }
 

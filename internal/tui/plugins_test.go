@@ -1,0 +1,257 @@
+package tui
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/est7/skills-switch-tui/internal/catalog"
+	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/hooks"
+	"github.com/est7/skills-switch-tui/internal/i18n"
+	"github.com/est7/skills-switch-tui/internal/mcp"
+	"github.com/est7/skills-switch-tui/internal/plugin"
+	"github.com/est7/skills-switch-tui/internal/projection"
+	"github.com/est7/skills-switch-tui/internal/userresource"
+)
+
+func writePluginFixtureFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTUIPluginsTabShiftTabRenderDetailCrossTabSyncAndNotices(t *testing.T) {
+	resourcesRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+
+	writeSkill(t, filepath.Join(resourcesRoot, "skills", "local", "shared", "core", "alpha"), "alpha")
+	mcpPath := filepath.Join(resourcesRoot, "mcp", "mcp.json")
+	writePluginFixtureFile(t, mcpPath, `{"mcpServers":{"docs":{"type":"http","url":"https://mcp.example.com/mcp"}}}`)
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "commands", "shared", "build.md"), "# build\n")
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "output-styles", "claude-only", "concise.md"), "# concise\n")
+
+	bundleDir := filepath.Join(resourcesRoot, "hooks", ".bundles", "guard")
+	writePluginFixtureFile(t, filepath.Join(bundleDir, "check.sh"), "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(filepath.Join(bundleDir, "check.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writePluginFixtureFile(t, filepath.Join(bundleDir, "bundle.yaml"), `id: guard
+description: Guard hook bundle
+handlers:
+  - id: pre-bash
+    argv: ["./check.sh"]
+    fallback: run
+fragments:
+  claude-json: claude.json
+  codex-json: codex.json
+`)
+	frag := `{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"./check.sh"}]}]}}`
+	writePluginFixtureFile(t, filepath.Join(bundleDir, "claude.json"), frag)
+	writePluginFixtureFile(t, filepath.Join(bundleDir, "codex.json"), frag)
+
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "plugins", "dev-kit.yaml"), `version: 1
+id: dev-kit
+description: Developer bundle
+resources:
+  skills:
+    - id: local-shared/core/alpha
+      scope: global
+  mcp:
+    - server: docs
+      scope: global
+  hookBundles:
+    - guard
+  commands:
+    - id: shared/build.md
+      scope: project
+  outputStyles:
+    - claude-only/concise.md
+`)
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "plugins", "shared-kit.yaml"), `version: 1
+id: shared-kit
+description: Shares alpha skill
+resources:
+  skills:
+    - id: local-shared/core/alpha
+      scope: global
+`)
+
+	fakeRunner := filepath.Join(t.TempDir(), "skills-switch")
+	if err := os.WriteFile(fakeRunner, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	registry := client.DefaultRegistry()
+	loaded, err := catalog.Load(filepath.Join(resourcesRoot, "skills"), registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpCatalog, err := mcp.LoadCatalog(mcpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userResources := make(map[userresource.Kind]UserResourceSet)
+	for _, descriptor := range userresource.Descriptors() {
+		cat, err := userresource.Discover(filepath.Join(resourcesRoot, descriptor.Directory), descriptor.Kind, registry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		userResources[descriptor.Kind] = UserResourceSet{
+			Catalog: cat,
+			Manager: userresource.NewManager(projectRoot, userHome, registry),
+		}
+	}
+	bundles, err := hooks.LoadBundles(resourcesRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model := NewModel(loaded, projectRoot, projection.NewWithUserHome(projectRoot, userHome, loaded), nil, i18n.New(i18n.English), Resources{
+		MCPCatalog:    mcpCatalog,
+		MCPManager:    mcp.NewManagerWithUserHome(projectRoot, userHome, mcpCatalog, registry),
+		UserResources: userResources,
+		HookBundles: HookBundleSet{
+			ResourcesRoot: resourcesRoot,
+			Bundles:       bundles,
+			RunnerProgram: fakeRunner,
+		},
+		Plugins: PluginSet{
+			ResourcesRoot: resourcesRoot,
+			PluginsRoot:   filepath.Join(resourcesRoot, "plugins"),
+			RunnerProgram: fakeRunner,
+		},
+		UserHome: userHome,
+	})
+	model.width = 160
+
+	// Shift+Tab from tabSkills lands on tabPlugins in 1 keypress.
+	updated, _ := model.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	model = updated.(Model)
+	if model.tab != tabPlugins {
+		t.Fatalf("Shift+Tab from tabSkills landed on tab %d, want tabPlugins (%d)", model.tab, tabPlugins)
+	}
+	if model.keys.Scope.Enabled() {
+		t.Fatal("s scope key should be disabled on Plugins tab")
+	}
+	if !slices.Equal(model.clientsForTab(), registry.IDs()) {
+		t.Fatalf("Plugins tab clients = %v, want %v", model.clientsForTab(), registry.IDs())
+	}
+
+	// Render check: table + detail pane show plugin id, description, members with scopes, client counts, and manifest path.
+	model = selectClient(model, client.Claude)
+	rendered := ansi.Strip(model.View().Content)
+	for _, fragment := range []string{"PLUGIN", "dev-kit", "Developer bundle", "skill:local-shared/core/alpha(global)", "claude 0/5", filepath.Join(resourcesRoot, "plugins", "dev-kit.yaml")} {
+		if !strings.Contains(rendered, fragment) {
+			t.Fatalf("Plugins view missing %q:\n%s", fragment, rendered)
+		}
+	}
+
+	// Space toggles dev-kit atomically for claude and updates ALL cross-tab caches.
+	updated, _ = model.Update(tea.KeyPressMsg{Code: tea.KeySpace})
+	model = updated.(Model)
+	if model.err != nil {
+		t.Fatalf("plugin Space enable failed: %v", model.err)
+	}
+	if summary, err := model.pluginSummary("dev-kit", client.Claude); err != nil || summary.State != plugin.StateEnabled {
+		t.Fatalf("dev-kit claude summary = %+v, %v; want enabled", summary, err)
+	}
+
+	// Verify cross-tab cache sync WITHOUT calling reloadCatalog.
+	model = switchToTab(model, tabSkills)
+	updated, _ = model.Update(tea.KeyPressMsg{Code: 's', Text: "s"}) // global skill scope
+	model = updated.(Model)
+	skill := loaded.Sources[0].Skills[0]
+	if state, err := model.skillState(skill, client.Claude); err != nil || state != projection.StateEnabled {
+		t.Fatalf("cross-tab skill cache not updated after plugin enable: %q, %v", state, err)
+	}
+	model = switchToTab(model, tabMCP)
+	updated, _ = model.Update(tea.KeyPressMsg{Code: 's', Text: "s"}) // global mcp scope
+	model = updated.(Model)
+	if state, err := model.mcpState("docs", client.Claude); err != nil || state != mcp.StateEnabled {
+		t.Fatalf("cross-tab mcp cache not updated after plugin enable: %q, %v", state, err)
+	}
+
+	// Reverse cross-tab sync: disable the skill individually on tabSkills -> tabPlugins immediately shows partial (4/5)!
+	model = switchToTab(model, tabSkills)
+	model = selectClient(model, client.Claude)
+	updated, _ = model.Update(tea.KeyPressMsg{Code: tea.KeySpace})
+	model = updated.(Model)
+	if model.err != nil {
+		t.Fatalf("skill disable failed: %v", model.err)
+	}
+	model = switchToTab(model, tabPlugins)
+	summary, err := model.pluginSummary("dev-kit", client.Claude)
+	if err != nil || summary.State != plugin.StatePartial || summary.Enabled != 4 || summary.Applicable != 5 {
+		t.Fatalf("reverse cross-tab plugin summary = %+v, %v; want partial 4/5", summary, err)
+	}
+	if table := ansi.Strip(model.renderPluginTable()); !strings.Contains(table, "4/5") {
+		t.Fatalf("partial plugin table missing 4/5 cell:\n%s", table)
+	}
+	model.filter = filterIssues
+	if items := model.filteredPlugins(); len(items) != 1 || items[0].ID != "dev-kit" {
+		t.Fatalf("filterIssues on partial plugin = %+v, want [dev-kit]", items)
+	}
+	model.filter = filterAll
+
+	// Search by member ID filters plugins.
+	model.search.SetValue("concise.md")
+	if items := model.filteredPlugins(); len(items) != 1 || items[0].ID != "dev-kit" {
+		t.Fatalf("member search filteredPlugins = %+v, want [dev-kit]", items)
+	}
+	model.search.SetValue("")
+
+	// 'a' enables all compatible clients atomically.
+	updated, _ = model.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	model = updated.(Model)
+	if model.err != nil {
+		t.Fatalf("plugin 'a' enable all failed: %v", model.err)
+	}
+	for _, cid := range registry.IDs() {
+		if s, err := model.pluginSummary("dev-kit", cid); err != nil || s.State != plugin.StateEnabled {
+			t.Fatalf("after 'a', %s summary = %+v, %v; want enabled", cid, s, err)
+		}
+	}
+
+	// Append a trailing Codex hook group so disabling dev-kit emits a Codex IndexShift AND sharedWith warning.
+	codexHooksPath := filepath.Join(userHome, ".codex", "hooks.json")
+	codexBytes, err := os.ReadFile(codexHooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchedCodex := strings.Replace(string(codexBytes), "]\n  }\n}", `,{"hooks":[{"type":"command","command":"/bin/true"}]}]`+"\n  }\n}", 1)
+	if patchedCodex == string(codexBytes) {
+		t.Fatalf("unexpected codex hooks.json layout:\n%s", codexBytes)
+	}
+	if err := os.WriteFile(codexHooksPath, []byte(patchedCodex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 'a' disables dev-kit across all clients and populates m.notices with shift + sharedWith warning.
+	updated, _ = model.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	model = updated.(Model)
+	if model.err != nil {
+		t.Fatalf("plugin 'a' disable all failed: %v", model.err)
+	}
+	joinedNotices := strings.Join(model.notices, "\n")
+	if !strings.Contains(joinedNotices, "1 -> 0") || !strings.Contains(joinedNotices, "shared-kit") {
+		t.Fatalf("expected Codex shift and shared-kit warning in notices, got:\n%s", joinedNotices)
+	}
+
+	// Pressing 'e' opens the notice panel displaying both notices.
+	updated, _ = model.Update(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	model = updated.(Model)
+	panel := ansi.Strip(model.View().Content)
+	if !model.showErrorPanel || !strings.Contains(panel, "1 -> 0") || !strings.Contains(panel, "shared-kit") {
+		t.Fatalf("notice panel missing shift or shared-kit warning:\n%s", panel)
+	}
+}

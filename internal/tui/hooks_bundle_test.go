@@ -135,7 +135,7 @@ func (f hooksTUIFixture) newModel(t *testing.T, runnerProgram string) Model {
 		UserResources: map[userresource.Kind]UserResourceSet{
 			userresource.KindHook: {
 				Catalog: projectHooks,
-				Manager: userresource.NewManager(f.projectRoot, loaded.Clients),
+				Manager: userresource.NewManager(f.projectRoot, f.userHome, loaded.Clients),
 			},
 		},
 		HookBundles: HookBundleSet{

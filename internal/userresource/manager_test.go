@@ -29,7 +29,7 @@ func TestDiscoverScopedCommandsAndProjectSharedAndClientOnlyFiles(t *testing.T) 
 	if !ok {
 		t.Fatal("Claude-only command was not discovered")
 	}
-	manager := NewManager(userHome, client.DefaultRegistry())
+	manager := NewManager(userHome, userHome, client.DefaultRegistry())
 	if err := manager.Apply([]Operation{
 		{Resource: shared, Client: client.Claude, Enabled: true},
 		{Resource: shared, Client: client.Codex, Enabled: true},
@@ -72,7 +72,7 @@ func TestDualScopeCommandsIndependentCoexistenceAcrossClients(t *testing.T) {
 		t.Fatal("pi-only/quick.md not discovered")
 	}
 
-	manager := NewManagerWithBases(projectRoot, userHome, registry)
+	manager := NewManager(projectRoot, userHome, registry)
 
 	// Enable in BOTH project and global scopes across claude, codex, and pi.
 	if err := manager.Apply([]Operation{
@@ -151,7 +151,7 @@ func TestDualScopeAgentsCoexistenceAndSingleScopeClientDiscovery(t *testing.T) {
 		t.Fatal("agy-only/inspector.md not discovered")
 	}
 
-	manager := NewManagerWithBases(projectRoot, userHome, registry)
+	manager := NewManager(projectRoot, userHome, registry)
 
 	// Default empty Scope on agent Operation resolves to global.
 	if err := manager.Apply([]Operation{
@@ -243,7 +243,7 @@ func TestManagerRequiresBaseDirectoryOnlyForTargetedScope(t *testing.T) {
 	cmd, _ := catalog.Resource("shared/remember.md")
 
 	// Global operations succeed with empty projectRoot (outside any Git repo).
-	globalOnly := NewManagerWithBases("", userHome, client.DefaultRegistry())
+	globalOnly := NewManager("", userHome, client.DefaultRegistry())
 	if err := globalOnly.Apply([]Operation{{Resource: cmd, Client: client.Pi, Scope: ScopeGlobal, Enabled: true}}); err != nil {
 		t.Fatalf("global apply with empty projectRoot: %v", err)
 	}
@@ -285,7 +285,7 @@ func TestPrepareVerifyApplyAndRollbackMixedScopes(t *testing.T) {
 	cmd, _ := cmds.Resource("shared/deploy.md")
 	agent, _ := agents.Resource("shared/architect.md")
 
-	manager := NewManagerWithBases(projectRoot, userHome, registry)
+	manager := NewManager(projectRoot, userHome, registry)
 	// Pre-enable global agent so disabling it in the batch is also verified on rollback.
 	if err := manager.Apply([]Operation{
 		{Resource: agent, Client: client.Claude, Scope: ScopeGlobal, Enabled: true},
@@ -376,7 +376,7 @@ func TestHookConflictPreventsPartialProjection(t *testing.T) {
 		operations = append(operations, Operation{Resource: resource, Client: client.Claude, Enabled: true})
 	}
 
-	err = NewManager(userHome, client.DefaultRegistry()).Apply(operations)
+	err = NewManager(userHome, userHome, client.DefaultRegistry()).Apply(operations)
 	if err == nil {
 		t.Fatal("hook conflict unexpectedly succeeded")
 	}
