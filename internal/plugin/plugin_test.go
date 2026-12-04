@@ -3656,7 +3656,7 @@ resources:
 				Enabled:  tc.enabled,
 				DryRun:   tc.dryRun,
 			})
-			if err == nil || !strings.Contains(err.Error(), "resolves inside SSOT") {
+			if err == nil || (!strings.Contains(err.Error(), "resolves inside SSOT") && !strings.Contains(err.Error(), "aliases MCP catalog")) {
 				t.Fatalf("enabled=%v dryRun=%v expected SSOT conflict, got %v", tc.enabled, tc.dryRun, err)
 			}
 			got, readErr := os.ReadFile(outsideMCP)
@@ -3665,6 +3665,66 @@ resources:
 			}
 			if string(got) != initialJSON {
 				t.Fatalf("enabled=%v dryRun=%v mutated external MCP catalog:\ngot:\n%s\nwant:\n%s", tc.enabled, tc.dryRun, string(got), initialJSON)
+			}
+		}
+	})
+
+	t.Run("hook config and mcp.json symlinked to same external file without mcp member", func(t *testing.T) {
+		f := newTestFixture(t)
+		outsideHookCfg := filepath.Join(f.root, "outside", "shared-hook-settings.json")
+		initialJSON := "{\n  \"hooks\": {}\n}\n"
+		f.writeFile(outsideHookCfg, initialJSON, 0o644)
+
+		mcpCatalogPath := f.layout.MCPCatalogFile()
+		if err := os.Remove(mcpCatalogPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideHookCfg, mcpCatalogPath); err != nil {
+			t.Fatal(err)
+		}
+
+		claudeSettings := filepath.Join(f.home, ".claude", "settings.json")
+		if err := os.MkdirAll(filepath.Dir(claudeSettings), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideHookCfg, claudeSettings); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plugin has ONLY hookBundles (no mcp member) so plugin's checkConfigTargetSSOT
+		// must reject the mcp.json alias directly.
+		f.writePlugin("hook-only-shared-external", `version: 1
+id: hook-only-shared-external
+resources:
+  hookBundles:
+    - guard
+`)
+
+		mgr := f.manager()
+		for _, tc := range []struct {
+			enabled bool
+			dryRun  bool
+		}{
+			{enabled: false, dryRun: true},
+			{enabled: false, dryRun: false},
+			{enabled: true, dryRun: true},
+			{enabled: true, dryRun: false},
+		} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "hook-only-shared-external",
+				Clients:  []client.ID{client.Claude},
+				Enabled:  tc.enabled,
+				DryRun:   tc.dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "resolves inside SSOT") {
+				t.Fatalf("enabled=%v dryRun=%v expected SSOT conflict, got %v", tc.enabled, tc.dryRun, err)
+			}
+			got, readErr := os.ReadFile(outsideHookCfg)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(got) != initialJSON {
+				t.Fatalf("enabled=%v dryRun=%v mutated external file:\ngot:\n%s\nwant:\n%s", tc.enabled, tc.dryRun, string(got), initialJSON)
 			}
 		}
 	})
@@ -4135,4 +4195,159 @@ resources:
 	assertNotExists(t, filepath.Join(dotfilesClaude, "commands", "global-cmd.md"))
 	assertNotExists(t, filepath.Join(dotfilesClaude, "agents", "reviewer.md"))
 	assertNotExists(t, filepath.Join(dotfilesClaude, "output-styles", "concise.md"))
+}
+
+func TestReadOnlyOppositeScopeSentinelHopRetargetingAbortsBeforeUnlinkR10B1(t *testing.T) {
+	f := newTestFixture(t)
+	outsideClaude := filepath.Join(f.root, "outside", "claude.json")
+	outsideInitial := "{\n  \"mcpServers\": {}\n}\n"
+	f.writeFile(outsideClaude, outsideInitial, 0o644)
+
+	claudeGlobalCfg := filepath.Join(f.home, ".claude.json")
+	if err := os.Symlink(outsideClaude, claudeGlobalCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+	rtkSkill, ok := f.skills.Skill("local-shared/rtk/rtk")
+	if !ok {
+		t.Fatal("missing rtk skill")
+	}
+	if err := projMgr.Apply([]projection.Operation{{
+		Skills:  []catalog.Skill{rtkSkill},
+		Client:  client.Claude,
+		Enabled: true,
+		Scope:   projection.ScopeProject,
+	}}); err != nil {
+		t.Fatalf("seed project skill: %v", err)
+	}
+	projectSkillSlot := filepath.Join(f.project, ".claude", "skills", "rtk")
+	if info, err := os.Lstat(projectSkillSlot); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected seeded project skill symlink at %s, err=%v", projectSkillSlot, err)
+	}
+
+	// Project MCP treats global ~/.claude.json as a read-only sentinel, while
+	// Global Skill auto-promotes and retires projectSkillSlot.
+	f.writePlugin("proj-mcp-global-skill", `version: 1
+id: proj-mcp-global-skill
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: project
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+`)
+
+	retargeted := projectSkillSlot + filepath.FromSlash("/../../../../outside/claude.json")
+	mgr := f.manager()
+	_, err := mgr.Apply(ApplyRequest{
+		PluginID: "proj-mcp-global-skill",
+		Clients:  []client.ID{client.Claude},
+		Enabled:  true,
+		BeforeCommit: func(ApplyResult) error {
+			if err := os.Remove(claudeGlobalCfg); err != nil {
+				return err
+			}
+			return os.Symlink(retargeted, claudeGlobalCfg)
+		},
+	})
+	if err == nil {
+		t.Fatal("expected Apply to abort when BeforeCommit retargets read-only opposite-scope sentinel through auto-promoted skill slot")
+	}
+
+	info, lstatErr := os.Lstat(projectSkillSlot)
+	if lstatErr != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected project skill symlink %s to remain intact after abort, err=%v", projectSkillSlot, lstatErr)
+	}
+	assertNotExists(t, filepath.Join(f.home, ".claude", "skills", "rtk"))
+	assertNotExists(t, filepath.Join(f.project, ".mcp.json"))
+
+	gotOutside, readErr := os.ReadFile(outsideClaude)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(gotOutside) != outsideInitial {
+		t.Fatalf("expected %s to remain untouched after abort:\ngot:\n%s\nwant:\n%s", outsideClaude, string(gotOutside), outsideInitial)
+	}
+}
+
+func TestPreExistingConfigDotDotTraversingCopyModeSkillSlotFailsPreflightR10B2(t *testing.T) {
+	f := newTestFixture(t)
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		"custom": {
+			ProjectSkillsDir:  ".custom/skills",
+			ProjectSkillsMode: client.SkillModeCopy,
+			ProjectMCPFile:    ".custom/mcp.json",
+			ProjectMCPFormat:  client.MCPClaudeJSON,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clients = registry
+	f.reload()
+
+	// Seed a real copy-mode skill directory inside the project via projection.
+	projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+	reviewSkill, ok := f.skills.Skill("local-shared/review/review")
+	if !ok {
+		t.Fatal("missing review skill")
+	}
+	if err := projMgr.Apply([]projection.Operation{{
+		Skills:  []catalog.Skill{reviewSkill},
+		Client:  "custom",
+		Enabled: true,
+		Scope:   projection.ScopeProject,
+	}}); err != nil {
+		t.Fatalf("seed copy skill: %v", err)
+	}
+	skillSlot := filepath.Join(f.project, ".custom", "skills", "review")
+	skillMD := filepath.Join(skillSlot, "SKILL.md")
+	info, err := os.Lstat(skillSlot)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected real copy-mode skill directory at %s, info=%v err=%v", skillSlot, info, err)
+	}
+
+	outsideCfg := filepath.Join(f.root, "outside", "custom-mcp.json")
+	outsideInitial := "{\n  \"mcpServers\": {\n    \"proj-mcp\": {\n      \"type\": \"http\",\n      \"url\": \"https://example.invalid/mcp\"\n    }\n  }\n}\n"
+	f.writeFile(outsideCfg, outsideInitial, 0o644)
+
+	// Pre-existing config symlink enters copy-mode skillSlot then pops back out via "..".
+	customCfg := filepath.Join(f.project, ".custom", "mcp.json")
+	if err := os.Symlink(skillSlot+filepath.FromSlash("/../../../../outside/custom-mcp.json"), customCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	f.writePlugin("custom-mcp-skill-preexisting", `version: 1
+id: custom-mcp-skill-preexisting
+resources:
+  mcp:
+    - server: proj-mcp
+      scope: project
+  skills:
+    - id: local-shared/review/review
+      scope: project
+`)
+
+	mgr := f.manager()
+	for _, dryRun := range []bool{true, false} {
+		_, applyErr := mgr.Apply(ApplyRequest{
+			PluginID: "custom-mcp-skill-preexisting",
+			Clients:  []client.ID{"custom"},
+			Enabled:  false,
+			DryRun:   dryRun,
+		})
+		if applyErr == nil || !strings.Contains(applyErr.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("dryRun=%v expected preflight cross-resource target slot conflict, got %v", dryRun, applyErr)
+		}
+		assertExists(t, skillMD)
+		gotOutside, readErr := os.ReadFile(outsideCfg)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(gotOutside) != outsideInitial {
+			t.Fatalf("dryRun=%v mutated external config:\ngot:\n%s\nwant:\n%s", dryRun, string(gotOutside), outsideInitial)
+		}
+	}
 }

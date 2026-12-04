@@ -1002,7 +1002,7 @@ func (m Manager) collectTransactionSlots(
 		if includeAlias {
 			addSlot(rawPath, category, kind, "", cid)
 		}
-		resolvedPath, hops, err := atomicfile.ResolveChain(rawPath)
+		trace, err := atomicfile.ResolveTrace(rawPath)
 		if err != nil {
 			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
 			return
@@ -1011,8 +1011,9 @@ func (m Manager) collectTransactionSlots(
 			raw   string
 			canon string
 		}
-		canonHops := make([]hopEntry, 0, len(hops))
-		for _, hop := range hops {
+		canonHops := make([]hopEntry, 0, len(trace.Hops))
+		seenDirHops := make(map[string]struct{}, len(trace.Hops)+len(trace.TraversedDirs))
+		for _, hop := range trace.Hops {
 			canonHop, hopErr := canonicalSlotPath(hop)
 			if hopErr != nil {
 				resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s symlink hop %s: %w", kind, hop, hopErr))
@@ -1023,12 +1024,24 @@ func (m Manager) collectTransactionSlots(
 			}
 			canonHops = append(canonHops, hopEntry{raw: hop, canon: canonHop})
 		}
-		canonResolved, err := atomicfile.CanonicalPath(resolvedPath)
+		canonTraversed := make([]hopEntry, 0, len(trace.TraversedDirs))
+		for _, dir := range trace.TraversedDirs {
+			canonDir, dirErr := canonicalSlotPath(dir)
+			if dirErr != nil {
+				resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s traversed directory %s: %w", kind, dir, dirErr))
+				return
+			}
+			if checkConfigRootSSOT(dir, canonDir, kind) {
+				return
+			}
+			canonTraversed = append(canonTraversed, hopEntry{raw: dir, canon: canonDir})
+		}
+		canonResolved, err := atomicfile.CanonicalPath(trace.Resolved)
 		if err != nil {
-			resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s target path %s: %w", kind, resolvedPath, err))
+			resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s target path %s: %w", kind, trace.Resolved, err))
 			return
 		}
-		if checkConfigRootSSOT(resolvedPath, canonResolved, kind) {
+		if checkConfigRootSSOT(trace.Resolved, canonResolved, kind) {
 			return
 		}
 		for _, h := range canonHops {
@@ -1040,15 +1053,28 @@ func (m Manager) collectTransactionSlots(
 				// a skill-dir symlink inside the workspace) are checked against
 				// SSOT roots above and as slotConfigDirHop below so OS parent links
 				// like /var are never treated as ancestors of unrelated project slots.
-				appendSlot(h.raw, h.canon, slotConfigDirHop, kind, "", cid)
+				if _, seen := seenDirHops[h.canon]; !seen {
+					seenDirHops[h.canon] = struct{}{}
+					appendSlot(h.raw, h.canon, slotConfigDirHop, kind, "", cid)
+				}
 				continue
 			}
 			appendSlot(h.raw, h.canon, category, kind, "", cid)
 		}
-		if checkConfigTargetSSOT(resolvedPath, canonResolved, kind) {
+		for _, d := range canonTraversed {
+			if _, seen := seenDirHops[d.canon]; seen {
+				continue
+			}
+			if checkConfigTargetSSOT(d.raw, d.canon, kind) {
+				return
+			}
+			seenDirHops[d.canon] = struct{}{}
+			appendSlot(d.raw, d.canon, slotConfigDirHop, kind, "", cid)
+		}
+		if checkConfigTargetSSOT(trace.Resolved, canonResolved, kind) {
 			return
 		}
-		appendSlot(resolvedPath, canonResolved, category, kind, "", cid)
+		appendSlot(trace.Resolved, canonResolved, category, kind, "", cid)
 	}
 
 	for _, op := range batches.skillOps {
@@ -1658,6 +1684,13 @@ func (m Manager) configTargetSpecs(
 				kind:     KindMCP,
 			})
 		}
+		for _, path := range mcpPrepared.ReadOnlyTargetPaths() {
+			specs = append(specs, configTargetSpec{
+				rawPath:  path,
+				category: slotMCPConfigFile,
+				kind:     KindMCP,
+			})
+		}
 	}
 	return specs, errs
 }
@@ -1701,16 +1734,16 @@ func (m Manager) captureConfigChainBaseline(
 }
 
 func snapshotConfigChain(rawPath string) (configChainSnapshot, error) {
-	resolved, hops, err := atomicfile.ResolveChain(rawPath)
+	trace, err := atomicfile.ResolveTrace(rawPath)
 	if err != nil {
 		return configChainSnapshot{}, err
 	}
-	canonResolved, err := atomicfile.CanonicalPath(resolved)
+	canonResolved, err := atomicfile.CanonicalPath(trace.Resolved)
 	if err != nil {
 		return configChainSnapshot{}, err
 	}
-	hopTargets := make([]string, len(hops))
-	for i, hop := range hops {
+	hopTargets := make([]string, len(trace.Hops))
+	for i, hop := range trace.Hops {
 		target, readErr := os.Readlink(hop)
 		if readErr != nil {
 			return configChainSnapshot{}, fmt.Errorf("read symlink %s: %w", hop, readErr)
@@ -1720,7 +1753,7 @@ func snapshotConfigChain(rawPath string) (configChainSnapshot, error) {
 	return configChainSnapshot{
 		rawPath:       rawPath,
 		canonResolved: canonResolved,
-		hops:          hops,
+		hops:          trace.Hops,
 		hopTargets:    hopTargets,
 	}, nil
 }
@@ -1783,11 +1816,11 @@ func (m Manager) plannedSkillAndHookSlots(
 	}
 	addConfigSlotPaths := func(rawPath string) {
 		addPath(rawPath)
-		resolved, hops, resErr := atomicfile.ResolveChain(rawPath)
+		trace, resErr := atomicfile.ResolveTrace(rawPath)
 		if resErr != nil {
 			return
 		}
-		for _, hop := range hops {
+		for _, hop := range trace.Hops {
 			if statInfo, statErr := os.Stat(hop); statErr == nil && statInfo.IsDir() {
 				// Exclude slotConfigDirHop directory hops (e.g. ~/.claude -> ~/dotfiles/claude)
 				// so pre-existing client root symlinks can host sibling user resources.
@@ -1795,7 +1828,7 @@ func (m Manager) plannedSkillAndHookSlots(
 			}
 			addPath(hop)
 		}
-		addPath(resolved)
+		addPath(trace.Resolved)
 	}
 	for _, op := range batches.skillOps {
 		for _, skill := range op.Skills {
