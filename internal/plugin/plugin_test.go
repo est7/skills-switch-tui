@@ -4530,3 +4530,93 @@ resources:
 		}
 	}
 }
+
+func TestCrossClientAliasedMCPWritablePlanOverlapR13B1(t *testing.T) {
+	f := newTestFixture(t)
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		"agy-peer": {
+			ProjectMCPFile:   ".agy-peer-mcp.json",
+			ProjectMCPFormat: client.MCPAgyJSON,
+			UserMCPFile:      ".agy-peer-global.json",
+			UserMCPFormat:    client.MCPAgyJSON,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clients = registry
+	f.reload()
+
+	projMCP := filepath.Join(f.project, ".agents", "mcp_config.json")
+	initialProjMCP := "{\n  \"mcpServers\": {}\n}\n"
+	f.writeFile(projMCP, initialProjMCP, 0o644)
+
+	projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+	rtkSkill, ok := f.skills.Skill("local-shared/rtk/rtk")
+	if !ok {
+		t.Fatal("missing rtk skill")
+	}
+	if err := projMgr.Apply([]projection.Operation{{
+		Skills:  []catalog.Skill{rtkSkill},
+		Client:  client.Agy,
+		Enabled: true,
+		Scope:   projection.ScopeProject,
+	}}); err != nil {
+		t.Fatalf("seed project skill: %v", err)
+	}
+	projectSkillSlot := filepath.Join(f.project, ".agents", "skills", "rtk")
+	if info, err := os.Lstat(projectSkillSlot); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected copy-mode project skill directory at %s, info=%v err=%v", projectSkillSlot, info, err)
+	}
+
+	// Unselected dual-scope peer client routes ~/.agy-peer-global.json through
+	// <proj>/.agents/skills/rtk to <proj>/.agents/mcp_config.json.
+	peerGlobalCfg := filepath.Join(f.home, ".agy-peer-global.json")
+	if err := os.Symlink(projectSkillSlot+filepath.FromSlash("/../../../.agents/mcp_config.json"), peerGlobalCfg); err != nil {
+		t.Fatal(err)
+	}
+	wantResolved, err := atomicfile.Resolve(projMCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotResolved, err := atomicfile.Resolve(peerGlobalCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotResolved != wantResolved {
+		t.Fatalf("aliased peer global config resolved to %q, want %q", gotResolved, wantResolved)
+	}
+
+	f.writePlugin("cross-client-aliased-mcp-skill", `version: 1
+id: cross-client-aliased-mcp-skill
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: project
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+`)
+
+	mgr := f.manager()
+	for _, dryRun := range []bool{true, false} {
+		_, applyErr := mgr.Apply(ApplyRequest{
+			PluginID: "cross-client-aliased-mcp-skill",
+			Clients:  []client.ID{client.Agy},
+			Enabled:  true,
+			DryRun:   dryRun,
+		})
+		if applyErr == nil || !strings.Contains(applyErr.Error(), "is targeted by both") || strings.Contains(applyErr.Error(), "SSOT") {
+			t.Fatalf("dryRun=%v expected preflight slot-overlap conflict (non-SSOT), got %v", dryRun, applyErr)
+		}
+		assertExists(t, filepath.Join(projectSkillSlot, "SKILL.md"))
+		assertNotExists(t, filepath.Join(f.home, ".gemini", "config", "skills", "rtk"))
+		gotMCP, readErr := os.ReadFile(projMCP)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(gotMCP) != initialProjMCP {
+			t.Fatalf("dryRun=%v mutated %s:\ngot:\n%s\nwant:\n%s", dryRun, projMCP, string(gotMCP), initialProjMCP)
+		}
+	}
+}
