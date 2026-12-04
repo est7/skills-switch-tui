@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/est7/skills-switch-tui/internal/atomicfile"
 )
@@ -73,6 +74,31 @@ func verifyCommitted(plan *filePlan) error {
 	if err := expectPlanState(plan, true, plan.result, plan.writtenMode, true); err != nil {
 		return fmt.Errorf("MCP config changed during operation: %s: %w", plan.requestedPath, err)
 	}
+	if err := verifyWrittenIdentity(plan); err != nil {
+		return fmt.Errorf("MCP config changed during operation: %s: %w", plan.requestedPath, err)
+	}
+	return nil
+}
+
+func verifyWrittenIdentity(plan *filePlan) error {
+	if plan.writtenParentInfo != nil {
+		parentInfo, err := os.Stat(filepath.Dir(plan.resolvedPath))
+		if err != nil {
+			return err
+		}
+		if !parentInfo.IsDir() || !os.SameFile(parentInfo, plan.writtenParentInfo) {
+			return errors.New("parent directory identity changed")
+		}
+	}
+	if plan.writtenFileInfo != nil {
+		fileInfo, err := os.Lstat(plan.resolvedPath)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(fileInfo, plan.writtenFileInfo) {
+			return errors.New("file identity changed")
+		}
+	}
 	return nil
 }
 
@@ -84,6 +110,10 @@ func rollbackPlans(plans []*filePlan) error {
 			continue
 		}
 		if err := expectPlanState(plan, true, plan.result, plan.writtenMode, false); err != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("refuse to overwrite concurrently changed config during rollback: %s: %w", plan.requestedPath, err))
+			continue
+		}
+		if err := verifyWrittenIdentity(plan); err != nil {
 			rollbackErrors = append(rollbackErrors, fmt.Errorf("refuse to overwrite concurrently changed config during rollback: %s: %w", plan.requestedPath, err))
 			continue
 		}

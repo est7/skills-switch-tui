@@ -388,23 +388,25 @@ func (m Manager) sameResolvedTarget(clientID client.ID) (bool, error) {
 }
 
 type filePlan struct {
-	requestedPath  string
-	requestedPaths []string
-	resolvedPath   string
-	canonicalPath  string
-	format         client.MCPFormat
-	original       []byte
-	originalMode   os.FileMode
-	defaultMode    os.FileMode
-	writtenMode    os.FileMode
-	existed        bool
-	document       configDocument
-	result         []byte
-	changed        bool
-	verifyOnly     bool
-	targeted       bool
-	createdDirs    []string
-	rolledBack     bool
+	requestedPath     string
+	requestedPaths    []string
+	resolvedPath      string
+	canonicalPath     string
+	format            client.MCPFormat
+	original          []byte
+	originalMode      os.FileMode
+	defaultMode       os.FileMode
+	writtenMode       os.FileMode
+	writtenParentInfo os.FileInfo
+	writtenFileInfo   os.FileInfo
+	existed           bool
+	document          configDocument
+	result            []byte
+	changed           bool
+	verifyOnly        bool
+	targeted          bool
+	createdDirs       []string
+	rolledBack        bool
 }
 
 type aliasInvariant struct {
@@ -471,6 +473,11 @@ func (p *PreparedApply) ReadOnlyTargetPaths() []string {
 	}
 	for _, plan := range p.plans {
 		if plan.targeted || plan.changed {
+			if len(plan.requestedPaths) > 1 {
+				for _, reqPath := range plan.requestedPaths {
+					addPath(reqPath)
+				}
+			}
 			continue
 		}
 		for _, reqPath := range plan.requestedPaths {
@@ -777,6 +784,16 @@ func (p *PreparedApply) Apply() error {
 		plan.writtenMode = atomicfile.NormalizePerm(mode)
 		p.committed = append(p.committed, plan)
 		committed[plan] = true
+		parentInfo, statErr := os.Stat(filepath.Dir(plan.resolvedPath))
+		if statErr != nil {
+			return p.failWithRollback(fmt.Errorf("inspect written MCP config parent %s: %w", plan.requestedPath, statErr))
+		}
+		fileInfo, lstatErr := os.Lstat(plan.resolvedPath)
+		if lstatErr != nil {
+			return p.failWithRollback(fmt.Errorf("inspect written MCP config %s: %w", plan.requestedPath, lstatErr))
+		}
+		plan.writtenParentInfo = parentInfo
+		plan.writtenFileInfo = fileInfo
 	}
 	if len(committed) > 0 {
 		if err := p.verifyPending(committed); err != nil {
@@ -1225,7 +1242,7 @@ func (m Manager) recordCanonicalPlanAliases(plans map[string]*filePlan, index ca
 			}
 		}
 		for _, binding := range bindings {
-			if slices.Contains(plan.requestedPaths, binding.path) {
+			if binding.path == plan.requestedPath {
 				continue
 			}
 			if scopes := byClient[binding.clientID]; len(scopes) == 2 {

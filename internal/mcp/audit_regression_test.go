@@ -3394,3 +3394,158 @@ func TestReadOnlyTargetPathsExposesAliasesOnDisableR12B2(t *testing.T) {
 		}
 	})
 }
+
+// R13-B1: ReadOnlyTargetPaths must also expose aliased requestedPaths
+// appended onto an existing writable filePlan (e.g. agy Project MCP enabled
+// while an unselected dual-scope peer client's global config aliases
+// <proj>/.agents/mcp_config.json through <proj>/.agents/skills/rtk).
+func TestReadOnlyTargetPathsExposesCrossClientAliasOnWritablePlanR13B1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	root := t.TempDir()
+	project := filepath.Join(root, "project")
+	home := filepath.Join(root, "home")
+	for _, dir := range []string{filepath.Join(project, ".agents", "skills"), home} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	agyProjectCfg := filepath.Join(project, ".agents", "mcp_config.json")
+	writeTestFile(t, agyProjectCfg, "{}\n")
+
+	// Route ~/.peer.json through <proj>/.agents/skills/rtk -> <proj>/.agents/mcp_config.json.
+	rtkHop := filepath.Join(project, ".agents", "skills", "rtk")
+	if err := os.Symlink(filepath.Join(project, ".agents"), rtkHop); err != nil {
+		t.Fatal(err)
+	}
+	peerGlobalCfg := filepath.Join(home, ".peer.json")
+	if err := os.Symlink(filepath.Join(rtkHop, "mcp_config.json"), peerGlobalCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		"peer": {
+			ProjectMCPFile:   ".peer-mcp.json",
+			ProjectMCPFormat: client.MCPAgyJSON,
+			UserMCPFile:      ".peer.json",
+			UserMCPFormat:    client.MCPAgyJSON,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	manager := NewManagerWithUserHome(project, home, Catalog{Servers: map[string]Server{
+		"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+	}}, registry)
+	prepared, err := manager.Prepare([]Operation{{
+		Server:  "srv",
+		Client:  client.Agy,
+		Scope:   ScopeProject,
+		Enabled: true,
+	}})
+	if err != nil {
+		t.Fatalf("Prepare(agy ScopeProject enable with aliased unselected peer): %v", err)
+	}
+
+	wantResolved, err := atomicfile.Resolve(agyProjectCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := prepared.TargetPaths(); len(got) != 1 || got[0] != wantResolved {
+		t.Fatalf("TargetPaths() = %v, want [%q]", got, wantResolved)
+	}
+
+	gotReadOnly := prepared.ReadOnlyTargetPaths()
+	if !slices.Contains(gotReadOnly, peerGlobalCfg) {
+		t.Fatalf("ReadOnlyTargetPaths() = %v, missing aliased unselected endpoint %q", gotReadOnly, peerGlobalCfg)
+	}
+	if slices.Contains(gotReadOnly, wantResolved) {
+		t.Fatalf("ReadOnlyTargetPaths() = %v, must not overlap TargetPaths() %q", gotReadOnly, wantResolved)
+	}
+	seen := make(map[string]struct{}, len(gotReadOnly))
+	for _, p := range gotReadOnly {
+		if _, dup := seen[p]; dup {
+			t.Fatalf("ReadOnlyTargetPaths() = %v contains duplicate %q", gotReadOnly, p)
+		}
+		seen[p] = struct{}{}
+	}
+
+	// Verify must also detect drift if ~/.peer.json is repointed after Prepare.
+	otherCfg := filepath.Join(home, "other.json")
+	writeTestFile(t, otherCfg, "{}\n")
+	if err := os.Remove(peerGlobalCfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherCfg, peerGlobalCfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "alias changed") {
+		t.Fatalf("Verify() after repointing unselected peer alias = %v, want alias changed error", err)
+	}
+}
+
+// R13-S2: Rollback must verify both the parent directory and written file
+// identities recorded right after writeFile succeeds, refusing to overwrite
+// an externally swapped non-symlink parent directory even when the replacement
+// file has identical bytes and mode.
+func TestRollbackRefusesWhenResolvedParentDirectoryReplacedR13S2(t *testing.T) {
+	project := t.TempDir()
+	home := t.TempDir()
+
+	codexDir := filepath.Join(project, ".codex")
+	originalContent := "# original codex config\n"
+	codexCfg := filepath.Join(codexDir, "config.toml")
+	writeTestFile(t, codexCfg, originalContent)
+
+	manager := testDualScopeManager(project, home, map[string]Server{
+		"alpha": {Name: "alpha", Transport: TransportStdio, Command: "alpha-bin"},
+	})
+	prepared, err := manager.Prepare([]Operation{{
+		Server:  "alpha",
+		Client:  client.Codex,
+		Scope:   ScopeProject,
+		Enabled: true,
+	}})
+	if err != nil {
+		t.Fatalf("Prepare(): %v", err)
+	}
+	if err := prepared.Apply(); err != nil {
+		t.Fatalf("Apply(): %v", err)
+	}
+
+	writtenBytes, err := os.ReadFile(codexCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writtenInfo, err := os.Lstat(codexCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace the non-symlink parent directory .codex with a fresh directory
+	// containing a config.toml with identical bytes and mode.
+	backupDir := filepath.Join(project, ".codex.orig")
+	if err := os.Rename(codexDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexCfg, writtenBytes, writtenInfo.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+
+	rbErr := prepared.Rollback()
+	if rbErr == nil || !strings.Contains(rbErr.Error(), "refuse to overwrite concurrently changed config during rollback") {
+		t.Fatalf("Rollback() after parent directory replacement = %v, want rollback refusal error", rbErr)
+	}
+	if got := readTestFile(t, codexCfg); got != string(writtenBytes) {
+		t.Fatalf("swapped directory config.toml was overwritten:\ngot:\n%s\nwant:\n%s", got, string(writtenBytes))
+	}
+	if got := readTestFile(t, filepath.Join(backupDir, "config.toml")); got != string(writtenBytes) {
+		t.Fatalf("original directory config.toml was unexpectedly altered:\ngot:\n%s\nwant:\n%s", got, string(writtenBytes))
+	}
+}

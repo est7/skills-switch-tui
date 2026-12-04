@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -608,6 +609,7 @@ type slotIntent struct {
 	removeSymlink  bool
 	removeCopy     bool
 	retireForPromo bool
+	promoRawPaths  []string
 }
 
 // projectPeersSharingDir returns every registered client whose project skills
@@ -919,9 +921,13 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 			projectMode := m.skillModeAt(operation.Client, ScopeProject)
 			for _, skill := range operation.Skills {
 				projectPath := filepath.Join(projectDir, skill.Name)
+				cleanProjectPath := filepath.Clean(projectPath)
 				intent := getIntent(projectPath, ScopeProject, projectDir)
 				intent.hasDisable = true
 				intent.retireForPromo = true
+				if !slices.Contains(intent.promoRawPaths, cleanProjectPath) {
+					intent.promoRawPaths = append(intent.promoRawPaths, cleanProjectPath)
+				}
 				intent.disableSkills[canonicalPath(skill.Path)] = skill
 				if projectMode == client.SkillModeSymlink {
 					intent.removeSymlink = true
@@ -1025,12 +1031,12 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 	absentSlotChecks := make([]absentSlotCheck, 0)
 	for _, path := range paths {
 		intent := intents[path]
-		planned, absentCheck, intentConflicts := m.planSlotIntent(intent)
+		planned, absentChecks, intentConflicts := m.planSlotIntent(intent)
 		if planned != nil {
 			changes = append(changes, *planned)
 		}
-		if absentCheck != nil {
-			absentSlotChecks = append(absentSlotChecks, *absentCheck)
+		if len(absentChecks) > 0 {
+			absentSlotChecks = append(absentSlotChecks, absentChecks...)
 		}
 		conflicts = append(conflicts, intentConflicts...)
 	}
@@ -1055,7 +1061,7 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 	}, nil
 }
 
-func (m Manager) planSlotIntent(intent *slotIntent) (*slotChange, *absentSlotCheck, []Conflict) {
+func (m Manager) planSlotIntent(intent *slotIntent) (*slotChange, []absentSlotCheck, []Conflict) {
 	if intent.hasEnable && intent.hasDisable {
 		cleanEnable := canonicalPath(intent.enableSkill.Path)
 		if _, sameSkill := intent.disableSkills[cleanEnable]; sameSkill {
@@ -1089,11 +1095,19 @@ func (m Manager) planSlotIntent(intent *slotIntent) (*slotChange, *absentSlotChe
 	}
 	if change == nil {
 		if !intent.hasEnable && intent.retireForPromo && entry.kind == entryAbsent {
-			parentBaseline, err := captureSlotParentBaseline(intent.path)
-			if err != nil {
-				return nil, nil, []Conflict{{Path: intent.path, Reason: err.Error()}}
+			rawPaths := intent.promoRawPaths
+			if len(rawPaths) == 0 {
+				rawPaths = []string{intent.path}
 			}
-			return nil, &absentSlotCheck{path: intent.path, parentBaseline: parentBaseline}, nil
+			checks := make([]absentSlotCheck, 0, len(rawPaths))
+			for _, rawPath := range rawPaths {
+				parentBaseline, err := captureSlotParentBaseline(rawPath)
+				if err != nil {
+					return nil, nil, []Conflict{{Path: rawPath, Reason: err.Error()}}
+				}
+				checks = append(checks, absentSlotCheck{path: rawPath, parentBaseline: parentBaseline})
+			}
+			return nil, checks, nil
 		}
 		return nil, nil, nil
 	}

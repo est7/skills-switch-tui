@@ -1518,3 +1518,254 @@ func TestGlobalAutoPromotionVerifiesAbsentProjectSlotParentR12S1(t *testing.T) {
 		assertMissing(t, filepath.Join(userHome, ".claude", "skills", "rtk"))
 	})
 }
+
+// R13-B2: ensureProjectionDirectory must pin and verify parentBaseline via
+// *os.Root and record only directories actually created by its own Mkdir,
+// never deleting pre-existing directories in a swapped target on rollback.
+func TestEnsureProjectionDirectorySwappedParentPreservesPreExistingDirR13B2(t *testing.T) {
+	t.Run("swapped .claude -> B with pre-existing empty B/skills before Apply preserves B/skills", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require privileges on Windows")
+		}
+		_, _, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		base := t.TempDir()
+		dirA := filepath.Join(base, "A")
+		dirB := filepath.Join(base, "B")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirBSkills := filepath.Join(dirB, "skills")
+		if err := os.MkdirAll(dirBSkills, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		claudeRoot := filepath.Join(userHome, ".claude")
+		if err := os.Symlink(dirA, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		prepared, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+
+		prepared.beforeApply = func(slotChange) error {
+			if err := os.Remove(claudeRoot); err != nil {
+				return err
+			}
+			return os.Symlink(dirB, claudeRoot)
+		}
+
+		applyErr := prepared.Apply()
+		var conflict *ConflictError
+		if !errors.As(applyErr, &conflict) {
+			t.Fatalf("Apply() after parent symlink swap = %v, want *ConflictError", applyErr)
+		}
+		info, statErr := os.Lstat(dirBSkills)
+		if statErr != nil || !info.IsDir() {
+			t.Fatalf("pre-existing B/skills was unexpectedly deleted or altered: info=%v, err=%v", info, statErr)
+		}
+	})
+
+	t.Run("direct ensureProjectionDirectory rejects swapped parentBaseline and skips pre-existing ErrExist dirs", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require privileges on Windows")
+		}
+		base := t.TempDir()
+		dirA := filepath.Join(base, "A")
+		dirB := filepath.Join(base, "B")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirBSkills := filepath.Join(dirB, "skills")
+		if err := os.MkdirAll(dirBSkills, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		claudeRoot := filepath.Join(base, ".claude")
+		if err := os.Symlink(dirA, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+		slotPath := filepath.Join(claudeRoot, "skills", "rtk")
+		baseline, err := captureSlotParentBaseline(slotPath)
+		if err != nil {
+			t.Fatalf("captureSlotParentBaseline(): %v", err)
+		}
+
+		// Swap .claude -> B (with pre-existing empty B/skills) right before ensureProjectionDirectory.
+		if err := os.Remove(claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirB, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		created, ensureErr := ensureProjectionDirectory(slotPath, baseline)
+		var conflict *ConflictError
+		if !errors.As(ensureErr, &conflict) {
+			t.Fatalf("ensureProjectionDirectory() after swap = %v, want *ConflictError", ensureErr)
+		}
+		if len(created) != 0 {
+			t.Fatalf("ensureProjectionDirectory() recorded %d dirs after swap, want 0", len(created))
+		}
+		if cleanupErr := cleanupCreatedDirs(created); cleanupErr != nil {
+			t.Fatalf("cleanupCreatedDirs(): %v", cleanupErr)
+		}
+		info, statErr := os.Lstat(dirBSkills)
+		if statErr != nil || !info.IsDir() {
+			t.Fatalf("pre-existing B/skills deleted after swap: info=%v, err=%v", info, statErr)
+		}
+
+		// Even without a baseline, an already-existing segment (ErrExist) must not be
+		// recorded in createdDirs or deleted on cleanup.
+		subSlot := filepath.Join(claudeRoot, "skills", "nested", "rtk")
+		createdSub, err := ensureProjectionDirectory(subSlot, nil)
+		if err != nil {
+			t.Fatalf("ensureProjectionDirectory(nested): %v", err)
+		}
+		if len(createdSub) != 1 || createdSub[0].leaf != "nested" {
+			t.Fatalf("createdSub = %+v, want only newly created 'nested'", createdSub)
+		}
+		if cleanupErr := cleanupCreatedDirs(createdSub); cleanupErr != nil {
+			t.Fatalf("cleanupCreatedDirs(createdSub): %v", cleanupErr)
+		}
+		if _, statErr := os.Lstat(dirBSkills); statErr != nil {
+			t.Fatalf("pre-existing B/skills deleted during nested cleanup: %v", statErr)
+		}
+		assertMissing(t, filepath.Join(dirBSkills, "nested"))
+	})
+
+	t.Run("multi-level creation records all created dirs deepest-first and cleans them up", func(t *testing.T) {
+		base := t.TempDir()
+		newParent := filepath.Join(base, "fresh")
+		slotPath := filepath.Join(newParent, "skills", "rtk")
+
+		created, err := ensureProjectionDirectory(slotPath, nil)
+		if err != nil {
+			t.Fatalf("ensureProjectionDirectory(multi-level): %v", err)
+		}
+		if len(created) != 2 {
+			t.Fatalf("len(created) = %d, want 2", len(created))
+		}
+		if created[0].leaf != "skills" || created[1].leaf != "fresh" {
+			t.Fatalf("created order = [%s, %s], want deepest-first [skills, fresh]", created[0].leaf, created[1].leaf)
+		}
+		if cleanupErr := cleanupCreatedDirs(created); cleanupErr != nil {
+			t.Fatalf("cleanupCreatedDirs(): %v", cleanupErr)
+		}
+		assertMissing(t, newParent)
+	})
+}
+
+// R13-S1: Global auto-promotion must record absentSlotCheck for every distinct
+// raw projectPath touched by retireForPromo, even when multiple clients share
+// the same canonical project directory at Plan time.
+func TestGlobalAutoPromotionDetectsSwappedPeerCanonicalSymlinkR13S1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	setupSharedPeerTest := func(t *testing.T) (projectRoot, userHome string, skill catalog.Skill, manager Manager, agentsSkills, dirB string) {
+		t.Helper()
+		_, projectRoot, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill = loaded.Sources[0].Skills[0]
+
+		base := t.TempDir()
+		dirA := filepath.Join(base, "A")
+		dirB = filepath.Join(base, "B")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dirB, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(skill.Path, filepath.Join(dirB, "rtk")); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, parent := range []string{filepath.Join(projectRoot, ".claude"), filepath.Join(projectRoot, ".agents")} {
+			if err := os.MkdirAll(parent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		claudeSkills := filepath.Join(projectRoot, ".claude", "skills")
+		agentsSkills = filepath.Join(projectRoot, ".agents", "skills")
+		if err := os.Symlink(dirA, claudeSkills); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirA, agentsSkills); err != nil {
+			t.Fatal(err)
+		}
+		return projectRoot, userHome, skill, manager, agentsSkills, dirB
+	}
+
+	t.Run("swap .agents/skills -> B after Plan fails Verify and Apply with ConflictError", func(t *testing.T) {
+		_, userHome, skill, manager, agentsSkills, dirB := setupSharedPeerTest(t)
+
+		prepared, err := manager.Plan([]Operation{
+			{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeGlobal},
+			{Skills: []catalog.Skill{skill}, Client: catalog.ClientCodex, Enabled: true, Scope: ScopeGlobal},
+		})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+
+		if err := os.Remove(agentsSkills); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirB, agentsSkills); err != nil {
+			t.Fatal(err)
+		}
+
+		verifyErr := prepared.Verify()
+		var verifyConflict *ConflictError
+		if !errors.As(verifyErr, &verifyConflict) {
+			t.Fatalf("Verify() after peer symlink swap = %v, want *ConflictError", verifyErr)
+		}
+
+		applyErr := prepared.Apply()
+		var applyConflict *ConflictError
+		if !errors.As(applyErr, &applyConflict) {
+			t.Fatalf("Apply() after peer symlink swap = %v, want *ConflictError", applyErr)
+		}
+		assertMissing(t, filepath.Join(userHome, ".claude", "skills", "rtk"))
+		assertMissing(t, filepath.Join(userHome, ".agents", "skills", "rtk"))
+	})
+
+	t.Run("swap .agents/skills -> B between Verify and Apply fails Apply with zero global writes", func(t *testing.T) {
+		_, userHome, skill, manager, agentsSkills, dirB := setupSharedPeerTest(t)
+
+		prepared, err := manager.Plan([]Operation{
+			{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeGlobal},
+			{Skills: []catalog.Skill{skill}, Client: catalog.ClientCodex, Enabled: true, Scope: ScopeGlobal},
+		})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+		if err := prepared.Verify(); err != nil {
+			t.Fatalf("Verify(): %v", err)
+		}
+
+		prepared.beforeApply = func(slotChange) error {
+			if err := os.Remove(agentsSkills); err != nil {
+				return err
+			}
+			return os.Symlink(dirB, agentsSkills)
+		}
+
+		applyErr := prepared.Apply()
+		var applyConflict *ConflictError
+		if !errors.As(applyErr, &applyConflict) {
+			t.Fatalf("Apply() after late peer symlink swap = %v, want *ConflictError", applyErr)
+		}
+		assertMissing(t, filepath.Join(userHome, ".claude", "skills", "rtk"))
+		assertMissing(t, filepath.Join(userHome, ".agents", "skills", "rtk"))
+	})
+}

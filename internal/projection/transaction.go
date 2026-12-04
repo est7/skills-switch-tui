@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/catalog"
@@ -222,6 +223,15 @@ func (p *PreparedApply) Finalize() error {
 	return p.applied.Commit()
 }
 
+// Close releases any retained directory handles held by this prepared apply.
+// Close is idempotent.
+func (p *PreparedApply) Close() error {
+	if p == nil {
+		return nil
+	}
+	return p.applied.Close()
+}
+
 type slotKind int
 
 const (
@@ -263,8 +273,30 @@ type executedSlotChange struct {
 	stashPath   string
 }
 
+type retainedDirParent struct {
+	root     *os.Root
+	info     os.FileInfo
+	once     *sync.Once
+	closeErr error
+}
+
+func (r *retainedDirParent) close() error {
+	if r == nil || r.root == nil {
+		return nil
+	}
+	if r.once != nil {
+		r.once.Do(func() {
+			r.closeErr = r.root.Close()
+		})
+		return r.closeErr
+	}
+	return r.root.Close()
+}
+
 type createdDir struct {
 	path           string
+	leaf           string
+	parent         retainedDirParent
 	dirInfo        os.FileInfo
 	parentBaseline *slotParentBaseline
 }
@@ -313,7 +345,17 @@ func (a *appliedTransaction) Commit() error {
 			a.changes[index].stashPath = ""
 		}
 	}
+	if closeErr := closeCreatedDirHandles(a.createdDirectories); closeErr != nil {
+		errs = append(errs, closeErr)
+	}
 	return errors.Join(errs...)
+}
+
+func (a *appliedTransaction) Close() error {
+	if a == nil {
+		return nil
+	}
+	return closeCreatedDirHandles(a.createdDirectories)
 }
 
 func executeSlotChanges(changes []slotChange, keepStashes bool) (*appliedTransaction, error) {
@@ -366,11 +408,11 @@ func executeSlotChangesWithChecks(changes []slotChange, keepStashes bool, before
 			return fail(err)
 		}
 		if next.expected.kind == slotAbsent && next.desired.kind != slotAbsent {
-			created, err := ensureProjectionDirectory(filepath.Dir(next.path))
+			created, err := ensureProjectionDirectory(next.path, next.parentBaseline)
+			createdDirs = append(createdDirs, created...)
 			if err != nil {
 				return fail(fmt.Errorf("create skill projection directory: %w", err))
 			}
-			createdDirs = append(createdDirs, created...)
 			if err := validateSlotChange(next); err != nil {
 				return fail(err)
 			}
@@ -758,76 +800,224 @@ func reserveStashPath(dir string) (string, error) {
 	return name, nil
 }
 
-func ensureProjectionDirectory(path string) ([]createdDir, error) {
-	missing := make([]string, 0)
-	for current := path; ; current = filepath.Dir(current) {
-		info, err := os.Stat(current)
-		if err == nil {
-			if !info.IsDir() {
-				return nil, fmt.Errorf("%s exists and is not a directory", current)
-			}
-			break
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		missing = append(missing, current)
-		parent := filepath.Dir(current)
-		if parent == current {
-			break
-		}
+func reverseCreatedProjectionDirs(items []createdDir) []createdDir {
+	out := make([]createdDir, len(items))
+	for i := range items {
+		out[i] = items[len(items)-1-i]
 	}
-	if err := os.MkdirAll(path, 0o755); err != nil {
-		return nil, err
-	}
-	if len(missing) == 0 {
-		return nil, nil
-	}
-	created := make([]createdDir, 0, len(missing))
-	for _, dirPath := range missing {
-		info, err := os.Lstat(dirPath)
-		if err != nil {
-			return nil, err
-		}
-		parentBaseline, err := captureSlotParentBaseline(dirPath)
-		if err != nil {
-			return nil, err
-		}
-		created = append(created, createdDir{
-			path:           dirPath,
-			dirInfo:        info,
-			parentBaseline: parentBaseline,
-		})
-	}
-	return created, nil
+	return out
 }
 
-func cleanupCreatedDirs(dirs []createdDir) error {
-	var errs []error
-	for _, dir := range dirs {
-		if dir.parentBaseline != nil {
-			if err := verifySlotParentBaseline(dir.path, dir.parentBaseline); err != nil {
-				errs = append(errs, &ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: err.Error()}}})
+func ensureProjectionDirectory(slotPath string, parentBaseline *slotParentBaseline) ([]createdDir, error) {
+	parentDir := filepath.Dir(filepath.Clean(slotPath))
+	var (
+		ancestorPath string
+		ancestorInfo os.FileInfo
+		err          error
+	)
+	if parentBaseline != nil {
+		if err := verifySlotParentBaseline(slotPath, parentBaseline); err != nil {
+			return nil, &ConflictError{Conflicts: []Conflict{{Path: slotPath, Reason: err.Error()}}}
+		}
+		ancestorPath = parentBaseline.ancestorPath
+		ancestorInfo = parentBaseline.ancestorInfo
+	}
+	if ancestorPath == "" {
+		ancestorPath, ancestorInfo, err = deepestExistingParentDir(parentDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	rel, err := filepath.Rel(ancestorPath, parentDir)
+	if err != nil {
+		return nil, err
+	}
+	if rel == "." {
+		return nil, nil
+	}
+	rawSegs := strings.Split(filepath.ToSlash(rel), "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return nil, fmt.Errorf("invalid projection directory %s under ancestor %s", parentDir, ancestorPath)
+		}
+		segs = append(segs, seg)
+	}
+	if len(segs) == 0 {
+		return nil, nil
+	}
+
+	canonAncestor, err := atomicfile.EvalPath(ancestorPath)
+	if err != nil {
+		return nil, err
+	}
+	baseRoot, err := os.OpenRoot(canonAncestor)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = baseRoot.Close() }()
+
+	rootInfo, err := baseRoot.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	if ancestorInfo != nil && !os.SameFile(rootInfo, ancestorInfo) {
+		return nil, &ConflictError{Conflicts: []Conflict{{Path: slotPath, Reason: fmt.Sprintf("parent ancestor identity changed after preflight at %s", ancestorPath)}}}
+	}
+
+	created := make([]createdDir, 0, len(segs))
+	resolvedRel := ""
+	for _, seg := range segs {
+		candidate := seg
+		if resolvedRel != "" {
+			candidate = filepath.Join(resolvedRel, seg)
+		}
+		openRel := resolvedRel
+		if openRel == "" {
+			openRel = "."
+		}
+		parentRoot, openErr := baseRoot.OpenRoot(openRel)
+		if openErr != nil {
+			return reverseCreatedProjectionDirs(created), openErr
+		}
+		parentInfo, statErr := parentRoot.Stat(".")
+		if statErr != nil {
+			_ = parentRoot.Close()
+			return reverseCreatedProjectionDirs(created), statErr
+		}
+		parent := retainedDirParent{
+			root: parentRoot,
+			info: parentInfo,
+			once: &sync.Once{},
+		}
+		if mkErr := parent.root.Mkdir(seg, 0o755); mkErr != nil {
+			if errors.Is(mkErr, os.ErrExist) {
+				existingInfo, lstatErr := parent.root.Lstat(seg)
+				_ = parent.close()
+				if lstatErr != nil {
+					return reverseCreatedProjectionDirs(created), lstatErr
+				}
+				if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.IsDir() {
+					return reverseCreatedProjectionDirs(created), fmt.Errorf("%s exists and is not a directory", filepath.Join(ancestorPath, candidate))
+				}
+				resolvedRel = candidate
 				continue
 			}
+			_ = parent.close()
+			return reverseCreatedProjectionDirs(created), mkErr
 		}
-		info, err := os.Lstat(dir.path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+		dirInfo, lstatErr := parent.root.Lstat(seg)
+		if lstatErr != nil {
+			_ = parent.close()
+			return reverseCreatedProjectionDirs(created), lstatErr
 		}
-		if err != nil {
-			errs = append(errs, &ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: err.Error()}}})
-			continue
+		if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+			_ = parent.close()
+			return reverseCreatedProjectionDirs(created), fmt.Errorf("%s exists and is not a directory", filepath.Join(ancestorPath, candidate))
 		}
-		if !info.IsDir() || (dir.dirInfo != nil && !os.SameFile(info, dir.dirInfo)) {
-			errs = append(errs, &ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: "created directory identity changed after preflight"}}})
-			continue
+		dirPath := filepath.Join(ancestorPath, candidate)
+		created = append(created, createdDir{
+			path:    dirPath,
+			leaf:    seg,
+			parent:  parent,
+			dirInfo: dirInfo,
+		})
+		dirBaseline, baseErr := captureSlotParentBaseline(dirPath)
+		if baseErr != nil {
+			return reverseCreatedProjectionDirs(created), baseErr
 		}
-		if err := os.Remove(dir.path); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) {
+		created[len(created)-1].parentBaseline = dirBaseline
+		resolvedRel = candidate
+	}
+	return reverseCreatedProjectionDirs(created), nil
+}
+
+func closeCreatedDirHandles(dirs []createdDir) error {
+	var errs []error
+	for i := range dirs {
+		if err := dirs[i].parent.close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func cleanupCreatedDirs(dirs []createdDir) error {
+	if len(dirs) == 0 {
+		return nil
+	}
+	ordered := append([]createdDir(nil), dirs...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		pi := filepath.ToSlash(filepath.Clean(ordered[i].path))
+		pj := filepath.ToSlash(filepath.Clean(ordered[j].path))
+		di := strings.Count(pi, "/")
+		dj := strings.Count(pj, "/")
+		if di != dj {
+			return di > dj
+		}
+		if len(pi) != len(pj) {
+			return len(pi) > len(pj)
+		}
+		return pi > pj
+	})
+	var errs []error
+	for i := range ordered {
+		if err := cleanupSingleCreatedDir(ordered[i]); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func cleanupSingleCreatedDir(dir createdDir) error {
+	defer func() { _ = dir.parent.close() }()
+	if dir.parentBaseline != nil {
+		if err := verifySlotParentBaseline(dir.path, dir.parentBaseline); err != nil {
+			return errors.Join(&ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: err.Error()}}}, dir.parent.close())
+		}
+	}
+	if dir.parent.root != nil && dir.leaf != "" {
+		if dir.parent.info != nil {
+			curParent, statErr := dir.parent.root.Stat(".")
+			if statErr != nil {
+				return errors.Join(&ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: statErr.Error()}}}, dir.parent.close())
+			}
+			if !os.SameFile(dir.parent.info, curParent) {
+				return errors.Join(&ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: "created directory parent identity changed after preflight"}}}, dir.parent.close())
+			}
+		}
+		info, err := dir.parent.root.Lstat(dir.leaf)
+		if errors.Is(err, os.ErrNotExist) {
+			return dir.parent.close()
+		}
+		if err != nil {
+			return errors.Join(&ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: err.Error()}}}, dir.parent.close())
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || (dir.dirInfo != nil && !os.SameFile(info, dir.dirInfo)) {
+			return errors.Join(&ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: "created directory identity changed after preflight"}}}, dir.parent.close())
+		}
+		if err := dir.parent.root.Remove(dir.leaf); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) {
+			return errors.Join(err, dir.parent.close())
+		}
+		return dir.parent.close()
+	}
+	info, err := os.Lstat(dir.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return dir.parent.close()
+	}
+	if err != nil {
+		return errors.Join(&ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: err.Error()}}}, dir.parent.close())
+	}
+	if !info.IsDir() || (dir.dirInfo != nil && !os.SameFile(info, dir.dirInfo)) {
+		return errors.Join(&ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: "created directory identity changed after preflight"}}}, dir.parent.close())
+	}
+	if err := os.Remove(dir.path); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) {
+		return errors.Join(err, dir.parent.close())
+	}
+	return dir.parent.close()
 }
 
 func isStagingEntryName(name string) bool {
