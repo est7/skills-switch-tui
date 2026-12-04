@@ -18,6 +18,10 @@ type configDocument interface {
 	bytes() ([]byte, error)
 }
 
+func isJSONFormat(format client.MCPFormat) bool {
+	return format == client.MCPClaudeJSON || format == client.MCPAgyJSON || format == client.MCPPiJSON
+}
+
 func parseDocument(format client.MCPFormat, data []byte) (configDocument, error) {
 	switch format {
 	case client.MCPClaudeJSON, client.MCPAgyJSON, client.MCPPiJSON:
@@ -30,47 +34,95 @@ func parseDocument(format client.MCPFormat, data []byte) (configDocument, error)
 }
 
 type jsonDocument struct {
-	original []byte
-	root     map[string]any
+	doc             jsonSpliceDoc
+	hasServersKey   bool
+	serversInvalid  error
+	servers         map[string]any
+	originalServers map[string]bool
+	added           map[string]map[string]any
+	removed         map[string]bool
 }
 
 func parseJSONDocument(data []byte) (*jsonDocument, error) {
 	if len(data) == 0 {
-		data = []byte("{}\n")
+		data = []byte("{\n}\n")
 	}
-	var root map[string]any
-	if err := jsonc.Unmarshal(data, &root); err != nil {
-		return nil, fmt.Errorf("parse JSONC project config: %w", err)
+	copied := append([]byte(nil), data...)
+	spliceDoc, err := parseJSONSpliceDoc(copied)
+	if err != nil {
+		return nil, fmt.Errorf("parse JSONC MCP config: %w", err)
 	}
-	if root == nil {
-		return nil, fmt.Errorf("JSONC project config must be an object")
+	rootObj := spliceDoc.root.Value.(*jsonc.Object)
+	mcpIndex, hasServersKey, err := findUniqueMember(rootObj, "mcpServers")
+	if err != nil {
+		return nil, fmt.Errorf("parse JSONC MCP config: %w", err)
 	}
-	return &jsonDocument{original: append([]byte(nil), data...), root: root}, nil
+	decoded, err := decodeJSONCObject(copied)
+	if err != nil {
+		return nil, fmt.Errorf("parse JSONC MCP config: %w", err)
+	}
+
+	doc := &jsonDocument{
+		doc:             spliceDoc,
+		hasServersKey:   hasServersKey,
+		originalServers: make(map[string]bool),
+		added:           make(map[string]map[string]any),
+		removed:         make(map[string]bool),
+	}
+	if hasServersKey {
+		mcpAST, astOK := rootObj.Members[mcpIndex].Value.Value.(*jsonc.Object)
+		decodedServers, mapOK := decoded["mcpServers"].(map[string]any)
+		if !astOK || !mapOK {
+			doc.serversInvalid = fmt.Errorf("mcpServers must be an object")
+			return doc, nil
+		}
+		doc.servers = make(map[string]any, len(decodedServers))
+		for name, raw := range decodedServers {
+			doc.servers[name] = raw
+			doc.originalServers[name] = true
+		}
+		// Record every AST member name as well in case we need to guard against
+		// duplicate server keys during lookup or mutation.
+		for _, member := range mcpAST.Members {
+			if key, ok := member.Name.Value.(jsonc.Literal); ok {
+				doc.originalServers[key.String()] = true
+			}
+		}
+	}
+	return doc, nil
 }
 
-func (d *jsonDocument) servers(create bool) (map[string]any, error) {
-	raw, ok := d.root["mcpServers"]
-	if !ok {
-		if !create {
-			return nil, nil
-		}
-		servers := make(map[string]any)
-		d.root["mcpServers"] = servers
-		return servers, nil
+func (d *jsonDocument) checkUniqueServerInAST(name string) error {
+	if !d.hasServersKey {
+		return nil
 	}
-	servers, ok := raw.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("mcpServers must be an object")
+	rootObj := d.doc.root.Value.(*jsonc.Object)
+	mcpIndex, ok, err := findUniqueMember(rootObj, "mcpServers")
+	if err != nil {
+		return err
 	}
-	return servers, nil
+	if !ok {
+		return nil
+	}
+	mcpObj, ok := rootObj.Members[mcpIndex].Value.Value.(*jsonc.Object)
+	if !ok {
+		return fmt.Errorf("mcpServers must be an object")
+	}
+	_, _, err = findUniqueMember(mcpObj, name)
+	return err
 }
 
 func (d *jsonDocument) server(name string) (map[string]any, bool, error) {
-	servers, err := d.servers(false)
-	if err != nil || servers == nil {
+	if d.serversInvalid != nil {
+		return nil, false, d.serversInvalid
+	}
+	if err := d.checkUniqueServerInAST(name); err != nil {
 		return nil, false, err
 	}
-	raw, ok := servers[name]
+	if d.servers == nil {
+		return nil, false, nil
+	}
+	raw, ok := d.servers[name]
 	if !ok {
 		return nil, false, nil
 	}
@@ -82,25 +134,104 @@ func (d *jsonDocument) server(name string) (map[string]any, bool, error) {
 }
 
 func (d *jsonDocument) add(name string, definition map[string]any) error {
-	servers, err := d.servers(true)
-	if err != nil {
+	if d.serversInvalid != nil {
+		return d.serversInvalid
+	}
+	if err := d.checkUniqueServerInAST(name); err != nil {
 		return err
 	}
-	servers[name] = definition
+	if d.servers == nil {
+		d.servers = make(map[string]any)
+	}
+	d.servers[name] = definition
+	d.added[name] = definition
 	return nil
 }
 
 func (d *jsonDocument) remove(name string) error {
-	servers, err := d.servers(false)
-	if err != nil || servers == nil {
+	if d.serversInvalid != nil {
+		return d.serversInvalid
+	}
+	if err := d.checkUniqueServerInAST(name); err != nil {
 		return err
 	}
-	delete(servers, name)
+	delete(d.added, name)
+	delete(d.servers, name)
+	if d.originalServers[name] {
+		d.removed[name] = true
+	}
 	return nil
 }
 
 func (d *jsonDocument) bytes() ([]byte, error) {
-	return jsonc.Patch(d.original, d.root)
+	if d.serversInvalid != nil {
+		return nil, d.serversInvalid
+	}
+	if len(d.added) == 0 && len(d.removed) == 0 {
+		return append([]byte(nil), d.doc.data...), nil
+	}
+
+	rootObj := d.doc.root.Value.(*jsonc.Object)
+	var splices []splice
+
+	if !d.hasServersKey {
+		if len(d.added) == 0 {
+			return append([]byte(nil), d.doc.data...), nil
+		}
+		rootChildren := memberSpans(rootObj)
+		serversMap := make(map[string]any, len(d.added))
+		for _, name := range sortedKeys(d.added) {
+			serversMap[name] = d.added[name]
+		}
+		item, err := d.doc.memberItem(d.doc.root, rootChildren, "mcpServers", serversMap)
+		if err != nil {
+			return nil, fmt.Errorf("encode mcpServers: %w", err)
+		}
+		splices = d.doc.editObject(d.doc.root, rootChildren, nil, [][]byte{item})
+	} else {
+		mcpIndex, ok, err := findUniqueMember(rootObj, "mcpServers")
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, errors.New("mcpServers key disappeared from AST")
+		}
+		mcpValue := rootObj.Members[mcpIndex].Value
+		mcpObj := mcpValue.Value.(*jsonc.Object)
+		children := memberSpans(mcpObj)
+
+		removedIndices := make(map[int]bool)
+		for index, member := range mcpObj.Members {
+			key, ok := member.Name.Value.(jsonc.Literal)
+			if !ok {
+				continue
+			}
+			name := key.String()
+			if d.removed[name] || d.added[name] != nil {
+				removedIndices[index] = true
+			}
+		}
+
+		items := make([][]byte, 0, len(d.added))
+		for _, name := range sortedKeys(d.added) {
+			item, err := d.doc.memberItem(mcpValue, children, name, d.added[name])
+			if err != nil {
+				return nil, fmt.Errorf("encode MCP server %q: %w", name, err)
+			}
+			items = append(items, item)
+		}
+		splices = d.doc.editObject(mcpValue, children, removedIndices, items)
+	}
+
+	result, err := applySplices(d.doc.data, splices)
+	if err != nil {
+		return nil, err
+	}
+	expectKey := d.hasServersKey || len(d.added) > 0
+	if err := verifySplicedMCPServers(result, d.servers, expectKey); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 type tomlDocument struct {
@@ -110,7 +241,7 @@ type tomlDocument struct {
 func parseTOMLDocument(data []byte) (*tomlDocument, error) {
 	doc, err := toml.Parse(data)
 	if err != nil {
-		return nil, fmt.Errorf("parse TOML project config: %w", err)
+		return nil, fmt.Errorf("parse TOML MCP config: %w", err)
 	}
 	return &tomlDocument{doc: doc}, nil
 }
@@ -175,19 +306,12 @@ func (d *tomlDocument) setNode(path string, value any) error {
 	return d.doc.Set(path, value)
 }
 
+// remove deletes only [mcp_servers.<name>] and its subtables via post-order
+// targeted deletion. It intentionally avoids tomlsawyer.Document.Prune(), which
+// removes unrelated empty or comment-only tables (such as [hooks.state]) across
+// the entire ~/.codex/config.toml file.
 func (d *tomlDocument) remove(name string) error {
-	path := tomlPath("mcp_servers", name)
-	if err := d.removeNode(path); err != nil {
-		return err
-	}
-	for {
-		before := string(d.doc.Bytes())
-		d.doc.Prune()
-		if string(d.doc.Bytes()) == before {
-			break
-		}
-	}
-	return nil
+	return d.removeNode(tomlPath("mcp_servers", name))
 }
 
 func (d *tomlDocument) removeNode(path string) error {
@@ -205,7 +329,7 @@ func (d *tomlDocument) removeNode(path string) error {
 			return err
 		}
 	}
-	return nil
+	return d.doc.Delete(path)
 }
 
 func (d *tomlDocument) bytes() ([]byte, error) {
@@ -274,6 +398,8 @@ func definitionsEqual(format client.MCPFormat, existing, expected map[string]any
 		if _, ok := existing["type"]; !ok {
 			if _, hasCommand := existing["command"]; hasCommand {
 				existing["type"] = "stdio"
+			} else if _, hasURL := existing["url"]; hasURL {
+				existing["type"] = "http"
 			}
 		}
 		if existing["type"] == "streamable-http" {

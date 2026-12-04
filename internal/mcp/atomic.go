@@ -10,7 +10,7 @@ import (
 )
 
 func verifyUnchanged(plan *filePlan) error {
-	if !plan.changed {
+	if !plan.changed && !plan.verifyOnly {
 		return nil
 	}
 	current, exists, _, err := atomicfile.Read(plan.resolvedPath)
@@ -27,6 +27,9 @@ func rollbackPlans(plans []*filePlan) error {
 	var rollbackErrors []error
 	for index := len(plans) - 1; index >= 0; index-- {
 		plan := plans[index]
+		if plan.rolledBack {
+			continue
+		}
 		current, exists, _, err := atomicfile.Read(plan.resolvedPath)
 		if err != nil {
 			rollbackErrors = append(rollbackErrors, err)
@@ -39,11 +42,14 @@ func rollbackPlans(plans []*filePlan) error {
 		if plan.existed {
 			if err := atomicfile.Write(plan.resolvedPath, plan.original, plan.originalMode); err != nil {
 				rollbackErrors = append(rollbackErrors, err)
+				continue
 			}
 		} else if err := os.Remove(plan.resolvedPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			rollbackErrors = append(rollbackErrors, err)
+			continue
 		}
 		atomicfile.RemoveDirectories(plan.createdDirs)
+		plan.rolledBack = true
 	}
 	return errors.Join(rollbackErrors...)
 }

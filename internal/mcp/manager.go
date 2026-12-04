@@ -11,6 +11,22 @@ import (
 
 	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/skills-switch-tui/internal/filelock"
+)
+
+const (
+	defaultProjectFileMode os.FileMode = 0o644
+	// User-global MCP configs (such as ~/.claude.json and ~/.codex/config.toml)
+	// can hold credentials or environment references, so newly created global
+	// files use owner-only permissions.
+	defaultGlobalFileMode os.FileMode = 0o600
+)
+
+type Scope string
+
+const (
+	ScopeProject Scope = "project"
+	ScopeGlobal  Scope = "global"
 )
 
 type State string
@@ -20,12 +36,15 @@ const (
 	StateEnabled      State = "enabled"
 	StateConflict     State = "conflict"
 	StateIncompatible State = "incompatible"
+	StateGlobal       State = "global"
+	StateDuplicate    State = "duplicate"
 )
 
 type Operation struct {
 	Server  string
 	Client  client.ID
 	Enabled bool
+	Scope   Scope
 }
 
 type Conflict struct {
@@ -47,6 +66,7 @@ func (e *ConflictError) Error() string {
 
 type Manager struct {
 	projectRoot string
+	userHome    string
 	catalog     Catalog
 	clients     client.Registry
 	beforeWrite func(string)
@@ -54,15 +74,116 @@ type Manager struct {
 }
 
 func NewManager(projectRoot string, catalog Catalog, clients client.Registry) Manager {
-	return Manager{projectRoot: projectRoot, catalog: catalog, clients: clients, writeFile: atomicfile.Write}
+	return NewManagerWithUserHome(projectRoot, "", catalog, clients)
+}
+
+func NewManagerWithUserHome(projectRoot, userHome string, catalog Catalog, clients client.Registry) Manager {
+	return Manager{
+		projectRoot: projectRoot,
+		userHome:    userHome,
+		catalog:     catalog,
+		clients:     clients,
+		writeFile:   atomicfile.Write,
+	}
+}
+
+func normalizeScope(scope Scope) (Scope, error) {
+	switch scope {
+	case "", ScopeProject:
+		return ScopeProject, nil
+	case ScopeGlobal:
+		return ScopeGlobal, nil
+	default:
+		return "", fmt.Errorf("unknown MCP scope %q", scope)
+	}
+}
+
+func defaultModeForScope(scope Scope) os.FileMode {
+	if scope == ScopeGlobal {
+		return defaultGlobalFileMode
+	}
+	return defaultProjectFileMode
+}
+
+func conflictOwnerLabel(scope Scope) string {
+	if scope == ScopeGlobal {
+		return "global"
+	}
+	return "project"
+}
+
+func (m Manager) SupportsScope(clientID client.ID, scope Scope) bool {
+	normalized, err := normalizeScope(scope)
+	if err != nil {
+		return false
+	}
+	if normalized == ScopeGlobal {
+		return m.userHome != "" && m.clients.Supports(clientID, client.CapabilityGlobalMCP)
+	}
+	return m.projectRoot != "" && m.clients.Supports(clientID, client.CapabilityProjectMCP)
+}
+
+func (m Manager) TargetFile(clientID client.ID, scope Scope) (string, client.MCPFormat, error) {
+	normalized, err := normalizeScope(scope)
+	if err != nil {
+		return "", "", err
+	}
+	if normalized == ScopeGlobal {
+		if m.userHome == "" {
+			return "", "", errors.New("global MCP scope requires a user home")
+		}
+		return m.clients.MCPUserFile(m.userHome, clientID)
+	}
+	if m.projectRoot == "" {
+		return "", "", errors.New("project MCP scope requires a project root")
+	}
+	return m.clients.MCPProjectFile(m.projectRoot, clientID)
 }
 
 func (m Manager) State(serverName string, clientID client.ID) (State, error) {
+	return m.StateAt(serverName, clientID, ScopeProject)
+}
+
+func (m Manager) StateAt(serverName string, clientID client.ID, scope Scope) (State, error) {
+	normalized, err := normalizeScope(scope)
+	if err != nil {
+		return "", err
+	}
 	server, ok := m.catalog.Server(serverName)
 	if !ok {
 		return "", fmt.Errorf("unknown MCP server %q", serverName)
 	}
-	path, format, err := m.clients.MCPProjectFile(m.projectRoot, clientID)
+	direct, err := m.directState(server, clientID, normalized)
+	if err != nil {
+		return "", err
+	}
+	if normalized == ScopeGlobal || !m.SupportsScope(clientID, ScopeGlobal) {
+		return direct, nil
+	}
+	if same, err := m.sameResolvedTarget(clientID); err != nil {
+		return "", err
+	} else if same {
+		return direct, nil
+	}
+	globalState, err := m.directState(server, clientID, ScopeGlobal)
+	if err != nil {
+		return "", err
+	}
+	if globalState == StateEnabled {
+		switch direct {
+		case StateDisabled:
+			return StateGlobal, nil
+		case StateEnabled:
+			return StateDuplicate, nil
+		default:
+			return direct, nil
+		}
+	}
+	return direct, nil
+}
+
+func (m Manager) directState(server Server, clientID client.ID, scope Scope) (State, error) {
+	path, format, err := m.TargetFile(clientID, scope)
 	if err != nil {
 		return StateIncompatible, nil
 	}
@@ -85,9 +206,9 @@ func (m Manager) State(serverName string, clientID client.ID) (State, error) {
 	if err != nil {
 		return "", fmt.Errorf("inspect %s: %w", path, err)
 	}
-	existing, exists, err := document.server(serverName)
+	existing, exists, err := document.server(server.Name)
 	if err != nil {
-		return "", fmt.Errorf("inspect %s server %s: %w", path, serverName, err)
+		return "", fmt.Errorf("inspect %s server %s: %w", path, server.Name, err)
 	}
 	if !exists {
 		return StateDisabled, nil
@@ -98,124 +219,114 @@ func (m Manager) State(serverName string, clientID client.ID) (State, error) {
 	return StateConflict, nil
 }
 
+// sameResolvedTarget reports whether clientID's project and global MCP config
+// paths resolve to the exact same file (for example, when projectRoot is the
+// user's home directory).
+func (m Manager) sameResolvedTarget(clientID client.ID) (bool, error) {
+	if !m.SupportsScope(clientID, ScopeProject) || !m.SupportsScope(clientID, ScopeGlobal) {
+		return false, nil
+	}
+	projectPath, _, err := m.TargetFile(clientID, ScopeProject)
+	if err != nil {
+		return false, nil
+	}
+	globalPath, _, err := m.TargetFile(clientID, ScopeGlobal)
+	if err != nil {
+		return false, nil
+	}
+	projectResolved, err := atomicfile.Resolve(projectPath)
+	if err != nil {
+		return false, err
+	}
+	globalResolved, err := atomicfile.Resolve(globalPath)
+	if err != nil {
+		return false, err
+	}
+	return projectResolved == globalResolved, nil
+}
+
 type filePlan struct {
 	requestedPath string
 	resolvedPath  string
 	format        client.MCPFormat
 	original      []byte
 	originalMode  os.FileMode
+	defaultMode   os.FileMode
 	existed       bool
 	document      configDocument
 	result        []byte
 	changed       bool
+	verifyOnly    bool
 	createdDirs   []string
+	rolledBack    bool
 }
 
-func (m Manager) Apply(operations []Operation) error {
-	if len(operations) == 0 {
+// PreparedApply is a validated, lock-free two-phase transaction over one or more
+// MCP config files. Callers orchestrating across subsystems acquire
+// filelock.WithExclusiveSet over the union of TargetPathsForOps before calling
+// Prepare -> Verify -> Apply, and call Rollback if a later subsystem fails.
+type PreparedApply struct {
+	plans       []*filePlan
+	committed   []*filePlan
+	applied     bool
+	beforeWrite func(string)
+	writeFile   func(string, []byte, os.FileMode) error
+}
+
+// TargetPaths returns the deduplicated, sorted resolved paths inspected or
+// modified by this prepared transaction.
+func (p *PreparedApply) TargetPaths() []string {
+	if p == nil || len(p.plans) == 0 {
 		return nil
 	}
-	unique := make(map[string]Operation, len(operations))
-	conflicts := make([]Conflict, 0)
-	for _, operation := range operations {
-		key := string(operation.Client) + "\x00" + operation.Server
-		if previous, exists := unique[key]; exists && previous.Enabled != operation.Enabled {
-			conflicts = append(conflicts, Conflict{Path: operation.Server, Reason: "operation requests both enabled and disabled"})
-			continue
-		}
-		unique[key] = operation
+	paths := make([]string, 0, len(p.plans))
+	for _, plan := range p.plans {
+		paths = append(paths, plan.resolvedPath)
 	}
-	if len(conflicts) > 0 {
-		return &ConflictError{Conflicts: conflicts}
-	}
+	return paths
+}
 
-	ordered := make([]Operation, 0, len(unique))
-	for _, operation := range unique {
-		ordered = append(ordered, operation)
+// Verify checks that every file participating in this prepared transaction
+// still has the exact bytes observed during Prepare.
+func (p *PreparedApply) Verify() error {
+	if p == nil {
+		return nil
 	}
-	sort.Slice(ordered, func(i, j int) bool {
-		if ordered[i].Client == ordered[j].Client {
-			return ordered[i].Server < ordered[j].Server
-		}
-		return ordered[i].Client < ordered[j].Client
-	})
-
-	plans := make(map[string]*filePlan)
-	planOrder := make([]string, 0)
-	for _, operation := range ordered {
-		server, ok := m.catalog.Server(operation.Server)
-		if !ok {
-			return fmt.Errorf("unknown MCP server %q", operation.Server)
-		}
-		path, format, err := m.clients.MCPProjectFile(m.projectRoot, operation.Client)
-		if err != nil {
-			return err
-		}
-		expected, err := projectDefinition(format, server)
-		if err != nil {
-			return fmt.Errorf("MCP server %s is incompatible with %s: %w", operation.Server, operation.Client, err)
-		}
-		plan, err := loadPlan(path, format, plans)
-		if err != nil {
-			return err
-		}
-		if _, seen := plans[plan.resolvedPath]; !seen {
-			plans[plan.resolvedPath] = plan
-			planOrder = append(planOrder, plan.resolvedPath)
-		}
-		existing, exists, err := plan.document.server(operation.Server)
-		if err != nil {
-			return fmt.Errorf("inspect %s server %s: %w", path, operation.Server, err)
-		}
-		if exists && !definitionsEqual(format, existing, expected) {
-			conflicts = append(conflicts, Conflict{Path: path, Reason: fmt.Sprintf("server %q has a different project-owned definition", operation.Server)})
-			continue
-		}
-		switch {
-		case operation.Enabled && !exists:
-			if err := plan.document.add(operation.Server, expected); err != nil {
-				return fmt.Errorf("plan MCP enable in %s: %w", path, err)
-			}
-			plan.changed = true
-		case !operation.Enabled && exists:
-			if err := plan.document.remove(operation.Server); err != nil {
-				return fmt.Errorf("plan MCP disable in %s: %w", path, err)
-			}
-			plan.changed = true
-		}
-	}
-	if len(conflicts) > 0 {
-		return &ConflictError{Conflicts: conflicts}
-	}
-
-	for _, key := range planOrder {
-		plan := plans[key]
-		if !plan.changed {
-			continue
-		}
-		result, err := plan.document.bytes()
-		if err != nil {
-			return fmt.Errorf("render MCP config %s: %w", plan.requestedPath, err)
-		}
-		plan.result = result
-	}
-	for _, key := range planOrder {
-		if err := verifyUnchanged(plans[key]); err != nil {
+	for _, plan := range p.plans {
+		if err := verifyUnchanged(plan); err != nil {
 			return err
 		}
 	}
+	return nil
+}
 
-	committed := make([]*filePlan, 0, len(planOrder))
-	for _, key := range planOrder {
-		plan := plans[key]
+// Apply writes every changed file atomically, rolling back any files already
+// written in this call if a later verification or write fails.
+func (p *PreparedApply) Apply() error {
+	if p == nil || len(p.plans) == 0 {
+		return nil
+	}
+	if p.applied {
+		return errors.New("prepared MCP apply already executed")
+	}
+	if err := p.Verify(); err != nil {
+		return err
+	}
+
+	writeFile := p.writeFile
+	if writeFile == nil {
+		writeFile = atomicfile.Write
+	}
+
+	for _, plan := range p.plans {
 		if !plan.changed || bytes.Equal(plan.original, plan.result) {
 			continue
 		}
-		if m.beforeWrite != nil {
-			m.beforeWrite(plan.requestedPath)
+		if p.beforeWrite != nil {
+			p.beforeWrite(plan.requestedPath)
 		}
 		if err := verifyUnchanged(plan); err != nil {
-			rollbackErr := rollbackPlans(committed)
+			rollbackErr := p.Rollback()
 			if rollbackErr != nil {
 				return errors.Join(err, rollbackErr)
 			}
@@ -223,7 +334,7 @@ func (m Manager) Apply(operations []Operation) error {
 		}
 		created, err := atomicfile.EnsureParentDirectory(filepath.Dir(plan.resolvedPath))
 		if err != nil {
-			rollbackErr := rollbackPlans(committed)
+			rollbackErr := p.Rollback()
 			if rollbackErr != nil {
 				return errors.Join(err, rollbackErr)
 			}
@@ -232,27 +343,349 @@ func (m Manager) Apply(operations []Operation) error {
 		plan.createdDirs = created
 		mode := plan.originalMode
 		if !plan.existed {
-			mode = 0o644
-		}
-		writeFile := m.writeFile
-		if writeFile == nil {
-			writeFile = atomicfile.Write
+			mode = plan.defaultMode
+			if mode == 0 {
+				mode = defaultProjectFileMode
+			}
 		}
 		if err := writeFile(plan.resolvedPath, plan.result, mode); err != nil {
 			atomicfile.RemoveDirectories(created)
-			rollbackErr := rollbackPlans(committed)
+			rollbackErr := p.Rollback()
 			operationErr := fmt.Errorf("write MCP config %s: %w", plan.requestedPath, err)
 			if rollbackErr != nil {
 				return errors.Join(operationErr, rollbackErr)
 			}
 			return operationErr
 		}
-		committed = append(committed, plan)
+		p.committed = append(p.committed, plan)
+	}
+	p.applied = true
+	return nil
+}
+
+// Rollback restores every file committed by Apply in reverse order. It refuses
+// to overwrite any file modified externally after Apply and is safe to call
+// more than once.
+func (p *PreparedApply) Rollback() error {
+	if p == nil || len(p.committed) == 0 {
+		return nil
+	}
+	return rollbackPlans(p.committed)
+}
+
+// TargetPathsForOps returns the deduplicated, sorted set of config file paths
+// that Apply/Prepare may read or write for operations, including the opposite
+// scope's path when enabling in global scope (auto-promotion) or project scope
+// (mutual-exclusion preflight). Callers use this to acquire
+// filelock.WithExclusiveSet before calling Prepare.
+func (m Manager) TargetPathsForOps(operations []Operation) ([]string, error) {
+	if len(operations) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(operations)*2)
+	paths := make([]string, 0, len(operations)*2)
+	addPath := func(path string) {
+		clean := filepath.Clean(path)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		paths = append(paths, clean)
+	}
+
+	for _, operation := range operations {
+		scope, err := normalizeScope(operation.Scope)
+		if err != nil {
+			return nil, err
+		}
+		path, _, err := m.TargetFile(operation.Client, scope)
+		if err != nil {
+			return nil, err
+		}
+		addPath(path)
+
+		if operation.Enabled && scope == ScopeGlobal && m.SupportsScope(operation.Client, ScopeProject) {
+			if projectPath, _, projErr := m.TargetFile(operation.Client, ScopeProject); projErr == nil {
+				addPath(projectPath)
+			}
+		}
+		if operation.Enabled && scope == ScopeProject && m.SupportsScope(operation.Client, ScopeGlobal) {
+			if globalPath, _, globalErr := m.TargetFile(operation.Client, ScopeGlobal); globalErr == nil {
+				addPath(globalPath)
+			}
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+// Apply executes operations atomically under exclusive inter-process file locks
+// acquired in deterministic canonical path order.
+func (m Manager) Apply(operations []Operation) error {
+	if len(operations) == 0 {
+		return nil
+	}
+	lockTargets, err := m.TargetPathsForOps(operations)
+	if err != nil {
+		return err
+	}
+	return filelock.WithExclusiveSet(lockTargets, func() error {
+		prepared, err := m.Prepare(operations)
+		if err != nil {
+			return err
+		}
+		if err := prepared.Verify(); err != nil {
+			return err
+		}
+		return prepared.Apply()
+	})
+}
+
+func opKey(scope Scope, clientID client.ID, server string) string {
+	return string(scope) + "\x00" + string(clientID) + "\x00" + server
+}
+
+// Prepare validates, plans, renders, and verifies operations without acquiring
+// file locks or writing to disk. External multi-subsystem coordinators call
+// Prepare inside their own filelock.WithExclusiveSet.
+func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
+	if len(operations) == 0 {
+		return &PreparedApply{beforeWrite: m.beforeWrite, writeFile: m.writeFile}, nil
+	}
+
+	unique := make(map[string]Operation, len(operations))
+	conflicts := make([]Conflict, 0)
+	for _, operation := range operations {
+		scope, err := normalizeScope(operation.Scope)
+		if err != nil {
+			return nil, err
+		}
+		operation.Scope = scope
+		key := opKey(scope, operation.Client, operation.Server)
+		if previous, exists := unique[key]; exists && previous.Enabled != operation.Enabled {
+			conflicts = append(conflicts, Conflict{Path: operation.Server, Reason: "operation requests both enabled and disabled"})
+			continue
+		}
+		unique[key] = operation
+	}
+	for _, operation := range unique {
+		if operation.Scope == ScopeGlobal && operation.Enabled {
+			if projOp, exists := unique[opKey(ScopeProject, operation.Client, operation.Server)]; exists && projOp.Enabled {
+				conflicts = append(conflicts, Conflict{
+					Path:   operation.Server,
+					Reason: fmt.Sprintf("server %q cannot be enabled in both global and project scope", operation.Server),
+				})
+			}
+		}
+	}
+	if len(conflicts) > 0 {
+		return nil, &ConflictError{Conflicts: conflicts}
+	}
+
+	ordered := make([]Operation, 0, len(unique))
+	for _, operation := range unique {
+		ordered = append(ordered, operation)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].Scope != ordered[j].Scope {
+			return ordered[i].Scope < ordered[j].Scope
+		}
+		if ordered[i].Client != ordered[j].Client {
+			return ordered[i].Client < ordered[j].Client
+		}
+		return ordered[i].Server < ordered[j].Server
+	})
+
+	plans := make(map[string]*filePlan)
+	for _, operation := range ordered {
+		server, ok := m.catalog.Server(operation.Server)
+		if !ok {
+			return nil, fmt.Errorf("unknown MCP server %q", operation.Server)
+		}
+		path, format, err := m.TargetFile(operation.Client, operation.Scope)
+		if err != nil {
+			return nil, err
+		}
+		expected, err := projectDefinition(format, server)
+		if err != nil {
+			return nil, fmt.Errorf("MCP server %s is incompatible with %s: %w", operation.Server, operation.Client, err)
+		}
+
+		// Mutual-exclusion preflight: enabling in project scope is refused when
+		// the same catalog server is already enabled in global scope (unless
+		// the same batch disables global scope to demote it atomically).
+		if operation.Scope == ScopeProject && operation.Enabled && m.SupportsScope(operation.Client, ScopeGlobal) {
+			globalOp, hasGlobalOp := unique[opKey(ScopeGlobal, operation.Client, operation.Server)]
+			globalDisabledInBatch := hasGlobalOp && !globalOp.Enabled
+			if !globalDisabledInBatch {
+				conflict, err := m.checkGlobalMutualExclusion(operation, server, plans)
+				if err != nil {
+					return nil, err
+				}
+				if conflict != nil {
+					conflicts = append(conflicts, *conflict)
+					continue
+				}
+			}
+		}
+
+		plan, err := loadPlan(path, format, defaultModeForScope(operation.Scope), plans)
+		if err != nil {
+			return nil, err
+		}
+		existing, exists, err := plan.document.server(operation.Server)
+		if err != nil {
+			return nil, fmt.Errorf("inspect %s server %s: %w", path, operation.Server, err)
+		}
+		if exists && !definitionsEqual(format, existing, expected) {
+			conflicts = append(conflicts, Conflict{
+				Path:   path,
+				Reason: fmt.Sprintf("server %q has a different %s-owned definition", operation.Server, conflictOwnerLabel(operation.Scope)),
+			})
+			continue
+		}
+		switch {
+		case operation.Enabled && !exists:
+			if err := plan.document.add(operation.Server, expected); err != nil {
+				return nil, fmt.Errorf("plan MCP enable in %s: %w", path, err)
+			}
+			plan.changed = true
+		case !operation.Enabled && exists:
+			if err := plan.document.remove(operation.Server); err != nil {
+				return nil, fmt.Errorf("plan MCP disable in %s: %w", path, err)
+			}
+			plan.changed = true
+		}
+
+		// Auto-promotion: enabling a server in global scope atomically retires
+		// an identical catalog-managed entry from the current project's config
+		// while leaving user-owned project overrides untouched.
+		if operation.Scope == ScopeGlobal && operation.Enabled && m.SupportsScope(operation.Client, ScopeProject) {
+			if err := m.planAutoPromotion(operation, server, plan.resolvedPath, plans); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(conflicts) > 0 {
+		return nil, &ConflictError{Conflicts: conflicts}
+	}
+
+	planOrder := make([]string, 0, len(plans))
+	for key := range plans {
+		planOrder = append(planOrder, key)
+	}
+	sort.Strings(planOrder)
+
+	orderedPlans := make([]*filePlan, 0, len(planOrder))
+	for _, key := range planOrder {
+		plan := plans[key]
+		if plan.changed {
+			result, err := plan.document.bytes()
+			if err != nil {
+				return nil, fmt.Errorf("render MCP config %s: %w", plan.requestedPath, err)
+			}
+			plan.result = result
+		}
+		orderedPlans = append(orderedPlans, plan)
+	}
+
+	prepared := &PreparedApply{
+		plans:       orderedPlans,
+		beforeWrite: m.beforeWrite,
+		writeFile:   m.writeFile,
+	}
+	if err := prepared.Verify(); err != nil {
+		return nil, err
+	}
+	return prepared, nil
+}
+
+func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, plans map[string]*filePlan) (*Conflict, error) {
+	globalPath, globalFormat, err := m.TargetFile(operation.Client, ScopeGlobal)
+	if err != nil {
+		return nil, nil
+	}
+	globalExpected, err := projectDefinition(globalFormat, server)
+	if err != nil {
+		return nil, nil
+	}
+	projectPath, _, err := m.TargetFile(operation.Client, ScopeProject)
+	if err != nil {
+		return nil, err
+	}
+	projectResolved, err := atomicfile.Resolve(projectPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve MCP config %s: %w", projectPath, err)
+	}
+	globalResolved, err := atomicfile.Resolve(globalPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve MCP config %s: %w", globalPath, err)
+	}
+	if projectResolved == globalResolved {
+		return nil, nil
+	}
+	globalPlan, err := loadPlan(globalPath, globalFormat, defaultGlobalFileMode, plans)
+	if err != nil {
+		return nil, err
+	}
+	globalPlan.verifyOnly = true
+	if !globalPlan.existed && !globalPlan.changed {
+		return nil, nil
+	}
+	existing, exists, err := globalPlan.document.server(operation.Server)
+	if err != nil {
+		return nil, fmt.Errorf("inspect %s server %s: %w", globalPath, operation.Server, err)
+	}
+	if exists && definitionsEqual(globalFormat, existing, globalExpected) {
+		return &Conflict{
+			Path:   globalPath,
+			Reason: fmt.Sprintf("server %q is globally configured; disable global scope first", operation.Server),
+		}, nil
+	}
+	return nil, nil
+}
+
+func (m Manager) planAutoPromotion(operation Operation, server Server, globalResolved string, plans map[string]*filePlan) error {
+	projectPath, projectFormat, err := m.TargetFile(operation.Client, ScopeProject)
+	if err != nil {
+		return nil
+	}
+	projectExpected, err := projectDefinition(projectFormat, server)
+	if err != nil {
+		return nil
+	}
+	projectResolved, err := atomicfile.Resolve(projectPath)
+	if err != nil {
+		return fmt.Errorf("resolve MCP config %s: %w", projectPath, err)
+	}
+	if projectResolved == globalResolved {
+		return nil
+	}
+	if _, loaded := plans[projectResolved]; !loaded {
+		if _, statErr := os.Stat(projectResolved); errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		} else if statErr != nil {
+			return fmt.Errorf("read MCP config %s: %w", projectPath, statErr)
+		}
+	}
+	projectPlan, err := loadPlan(projectPath, projectFormat, defaultProjectFileMode, plans)
+	if err != nil {
+		return err
+	}
+	existing, exists, err := projectPlan.document.server(operation.Server)
+	if err != nil {
+		return fmt.Errorf("inspect %s server %s: %w", projectPath, operation.Server, err)
+	}
+	if exists && definitionsEqual(projectFormat, existing, projectExpected) {
+		if err := projectPlan.document.remove(operation.Server); err != nil {
+			return fmt.Errorf("plan MCP auto-promotion removal in %s: %w", projectPath, err)
+		}
+		projectPlan.changed = true
 	}
 	return nil
 }
 
-func loadPlan(path string, format client.MCPFormat, existing map[string]*filePlan) (*filePlan, error) {
+func loadPlan(path string, format client.MCPFormat, defaultMode os.FileMode, existing map[string]*filePlan) (*filePlan, error) {
 	resolved, err := atomicfile.Resolve(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve MCP config %s: %w", path, err)
@@ -261,6 +694,9 @@ func loadPlan(path string, format client.MCPFormat, existing map[string]*filePla
 		if plan.format != format {
 			return nil, fmt.Errorf("MCP config %s is registered with conflicting formats", resolved)
 		}
+		if defaultMode == defaultGlobalFileMode {
+			plan.defaultMode = defaultGlobalFileMode
+		}
 		return plan, nil
 	}
 	data, exists, mode, err := atomicfile.Read(resolved)
@@ -268,20 +704,23 @@ func loadPlan(path string, format client.MCPFormat, existing map[string]*filePla
 		return nil, fmt.Errorf("read MCP config %s: %w", path, err)
 	}
 	documentData := data
-	if !exists && (format == client.MCPClaudeJSON || format == client.MCPAgyJSON) {
-		documentData = []byte("{}\n")
+	if !exists && isJSONFormat(format) {
+		documentData = []byte("{\n}\n")
 	}
 	document, err := parseDocument(format, documentData)
 	if err != nil {
 		return nil, fmt.Errorf("parse MCP config %s: %w", path, err)
 	}
-	return &filePlan{
+	plan := &filePlan{
 		requestedPath: path,
 		resolvedPath:  resolved,
 		format:        format,
 		original:      data,
 		originalMode:  mode,
+		defaultMode:   defaultMode,
 		existed:       exists,
 		document:      document,
-	}, nil
+	}
+	existing[resolved] = plan
+	return plan, nil
 }
