@@ -78,6 +78,24 @@ func (p *PreparedApply) Rollback() error {
 	return p.prepared.Rollback()
 }
 
+// Finalize releases pinned root directory handles after the outer transaction
+// commits. Finalize is idempotent.
+func (p *PreparedApply) Finalize() error {
+	if p == nil || p.prepared == nil {
+		return nil
+	}
+	return p.prepared.Finalize()
+}
+
+// Close releases any pinned root directory handles held by this prepared
+// transaction. Close is idempotent.
+func (p *PreparedApply) Close() error {
+	if p == nil || p.prepared == nil {
+		return nil
+	}
+	return p.prepared.Close()
+}
+
 func (m Manager) State(resource Resource, clientID client.ID) (State, error) {
 	descriptor, err := Describe(resource.Kind)
 	if err != nil {
@@ -159,10 +177,14 @@ func (m Manager) Apply(operations []Operation) error {
 		if prepErr != nil {
 			return prepErr
 		}
+		defer func() { _ = prepared.Close() }()
 		if verifyErr := prepared.Verify(); verifyErr != nil {
 			return verifyErr
 		}
-		return prepared.Apply()
+		if applyErr := prepared.Apply(); applyErr != nil {
+			return applyErr
+		}
+		return prepared.Finalize()
 	})
 }
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/est7/skills-switch-tui/internal/atomicfile"
 	"github.com/est7/skills-switch-tui/internal/catalog"
 )
 
@@ -24,6 +25,7 @@ type PreparedApply struct {
 	changes          []slotChange
 	targetPaths      []string
 	globalLockChecks []globalLockCheck
+	enableSources    []string
 	beforeApply      func(slotChange) error
 	applied          *appliedTransaction
 	appliedDone      bool
@@ -46,6 +48,38 @@ func (p *PreparedApply) Changed() bool {
 	return p != nil && len(p.changes) > 0
 }
 
+// MutatesPath reports whether this prepared plan includes a slot mutation for
+// path, comparing canonicalized parent directories so parent symlinks match
+// without dereferencing a target symlink slot itself.
+func (p *PreparedApply) MutatesPath(path string) bool {
+	if p == nil || path == "" || len(p.changes) == 0 {
+		return false
+	}
+	want := slotPathKey(path)
+	if want == "" {
+		return false
+	}
+	for _, change := range p.changes {
+		if slotPathKey(change.path) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func slotPathKey(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	clean := filepath.Clean(path)
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if canonDir, err := atomicfile.CanonicalPath(dir); err == nil {
+		return filepath.Join(canonDir, base)
+	}
+	return canonicalSlotPath(clean)
+}
+
 // Verify re-checks every planned slot precondition and global-lock check
 // without mutating disk.
 func (p *PreparedApply) Verify() error {
@@ -54,6 +88,11 @@ func (p *PreparedApply) Verify() error {
 	}
 	if p.appliedDone || p.rolledBack || p.finalized {
 		return errors.New("prepared skill projection can only be verified before Apply")
+	}
+	for _, sourceDir := range p.enableSources {
+		if err := validateSkillSource(sourceDir); err != nil {
+			return &ConflictError{Conflicts: []Conflict{{Path: sourceDir, Reason: "source SKILL.md changed after preflight: " + err.Error()}}}
+		}
 	}
 	for _, check := range p.globalLockChecks {
 		if _, err := os.Lstat(check.path); err == nil {

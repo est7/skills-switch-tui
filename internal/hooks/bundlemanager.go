@@ -403,6 +403,13 @@ func (p *PreparedApply) Finalize() []string {
 // Returning an error from beforeCommit aborts before any target is written, and
 // commit re-verifies every target so a concurrent external edit during
 // beforeCommit is refused rather than silently committing unannounced shifts.
+//
+// Contract for beforeCommit: beforeCommit executes synchronously while
+// filelock.WithExclusiveSet holds the exclusive advisory locks for every
+// target in operations. Because OS advisory locks (flock / LockFileEx) are
+// non-reentrant across distinct file descriptions, beforeCommit MUST NOT
+// invoke mutating operations (or acquire file locks) on overlapping targets;
+// doing so will self-deadlock.
 func (m BundleManager) ApplyWithNotice(operations []BundleOperation, beforeCommit func(ApplyResult) error) (ApplyResult, error) {
 	lockPaths, err := m.lockPaths(operations)
 	if err != nil {

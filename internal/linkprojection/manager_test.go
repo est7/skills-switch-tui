@@ -369,6 +369,56 @@ func TestRootConfinementRejectsParentSymlinkEscapes(t *testing.T) {
 		}
 		assertSymlinkTarget(t, outsideLink, src)
 	})
+
+	t.Run("swapping projectRoot itself after Prepare keeps Verify Apply Rollback and cleanup on pinned root", func(t *testing.T) {
+		base := t.TempDir()
+		projectRoot := filepath.Join(base, "project")
+		movedRoot := filepath.Join(base, "project-moved")
+		outside := filepath.Join(base, "outside")
+		if err := os.MkdirAll(projectRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		src := filepath.Join(base, "src", "bot.md")
+		writeRegular(t, src, "agent\n")
+
+		file := File{
+			SourcePath: src,
+			TargetPath: filepath.Join(projectRoot, ".claude", "agents", "bot.md"),
+			Root:       projectRoot,
+		}
+		prepared, err := (Manager{Label: "agent"}).Prepare([]File{file}, true)
+		if err != nil {
+			t.Fatalf("Prepare(): %v", err)
+		}
+		defer func() { _ = prepared.Close() }()
+
+		// Move projectRoot aside and replace projectRoot with a symlink to outside.
+		if err := os.Rename(projectRoot, movedRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, projectRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := prepared.Verify(); err != nil {
+			t.Fatalf("Verify() after projectRoot swap: %v", err)
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatalf("Apply() after projectRoot swap: %v", err)
+		}
+		assertSymlinkTarget(t, filepath.Join(movedRoot, ".claude", "agents", "bot.md"), src)
+		assertAbsent(t, filepath.Join(outside, ".claude"))
+
+		if err := prepared.Rollback(); err != nil {
+			t.Fatalf("Rollback() after projectRoot swap: %v", err)
+		}
+		assertAbsent(t, filepath.Join(movedRoot, ".claude", "agents", "bot.md"))
+		assertAbsent(t, filepath.Join(movedRoot, ".claude"))
+		assertAbsent(t, filepath.Join(outside, ".claude"))
+	})
 }
 
 func writeRegular(t *testing.T, path, content string) {

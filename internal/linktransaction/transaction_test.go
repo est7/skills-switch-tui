@@ -287,7 +287,7 @@ func TestConfinedExecuteAndRollbackRefuseSymlinkEscape(t *testing.T) {
 		if err := os.MkdirAll(realDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(realDir, filepath.Join(projectRoot, ".claude")); err != nil {
+		if err := os.Symlink("real-claude", filepath.Join(projectRoot, ".claude")); err != nil {
 			t.Fatal(err)
 		}
 		source := filepath.Join(t.TempDir(), "src.md")
@@ -323,6 +323,77 @@ func TestConfinedExecuteAndRollbackRefuseSymlinkEscape(t *testing.T) {
 		assertTarget(t, filepath.Join(dotfiles, "commands", "cmd.md"), source)
 		if err := globalApplied.Restore(); err != nil {
 			t.Fatalf("unconfined Restore(): %v", err)
+		}
+	})
+
+	t.Run("swapping projectRoot itself to an outside symlink after pinning cannot redirect apply rollback or cleanup", func(t *testing.T) {
+		base := t.TempDir()
+		projectRoot := filepath.Join(base, "project")
+		movedRoot := filepath.Join(base, "project-moved")
+		outside := filepath.Join(base, "outside")
+		if err := os.MkdirAll(projectRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		source := filepath.Join(base, "src.md")
+		if err := os.WriteFile(source, []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plant an identical target inside outside so any non-pinned path lookup
+		// during apply/rollback/cleanup would collide or delete outside state.
+		outsideAgents := filepath.Join(outside, ".claude", "agents")
+		if err := os.MkdirAll(outsideAgents, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideBait := filepath.Join(outsideAgents, "bait.md")
+		if err := os.WriteFile(outsideBait, []byte("outside-bait\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		target := filepath.Join(projectRoot, ".claude", "agents", "bot.md")
+		swapped := false
+		engine := Engine{
+			Label: "test",
+			beforeApply: func(Change) {
+				if swapped {
+					return
+				}
+				swapped = true
+				if err := os.Rename(projectRoot, movedRoot); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, projectRoot); err != nil {
+					t.Fatal(err)
+				}
+			},
+		}
+
+		applied, err := engine.Execute([]Change{
+			Create(target, source).WithRoot(projectRoot),
+		})
+		if err != nil {
+			t.Fatalf("Execute() with pinned root after root swap failed: %v", err)
+		}
+		defer func() { _ = applied.Close() }()
+
+		// Applied strictly to the originally pinned root (movedRoot), never outside.
+		assertTarget(t, filepath.Join(movedRoot, ".claude", "agents", "bot.md"), source)
+		assertMissing(t, filepath.Join(outsideAgents, "bot.md"))
+
+		// Rollback & directory cleanup must likewise operate on the originally pinned
+		// root fd and leave outside and its bait file untouched.
+		if err := applied.Restore(); err != nil {
+			t.Fatalf("Restore() after root swap failed: %v", err)
+		}
+		assertMissing(t, filepath.Join(movedRoot, ".claude", "agents", "bot.md"))
+		assertMissing(t, filepath.Join(movedRoot, ".claude", "agents"))
+		assertMissing(t, filepath.Join(movedRoot, ".claude"))
+		data, readErr := os.ReadFile(outsideBait)
+		if readErr != nil || string(data) != "outside-bait\n" {
+			t.Fatalf("outside bait file damaged: %q, %v", data, readErr)
 		}
 	})
 }

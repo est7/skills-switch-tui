@@ -521,6 +521,7 @@ func TestProjectScopeRejectsParentSymlinkEscapesOutsideProjectRoot(t *testing.T)
 			if err != nil {
 				t.Fatalf("Prepare(): %v", err)
 			}
+			defer func() { _ = prepared.Close() }()
 			if err := os.Symlink(outside, filepath.Join(projectRoot, ".claude")); err != nil {
 				t.Fatal(err)
 			}
@@ -534,6 +535,74 @@ func TestProjectScopeRejectsParentSymlinkEscapesOutsideProjectRoot(t *testing.T)
 			}
 			if _, err := os.Lstat(filepath.Join(outside, tc.subDir)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("swap wrote outside projectRoot: %v", err)
+			}
+		})
+
+		t.Run(tc.name+" post-prepare projectRoot swap cannot redirect Verify Apply Rollback or cleanup", func(t *testing.T) {
+			base := t.TempDir()
+			projectRoot := filepath.Join(base, "project")
+			movedRoot := filepath.Join(base, "project-moved")
+			outside := filepath.Join(base, "outside")
+			userHome := t.TempDir()
+			if err := os.MkdirAll(projectRoot, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(outside, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			// Plant matching target in outside to ensure neither Apply nor Rollback/cleanup touches outside.
+			outsideTargetDir := filepath.Join(outside, ".claude", tc.subDir)
+			if err := os.MkdirAll(outsideTargetDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			outsideSentinel := filepath.Join(outsideTargetDir, tc.fileName)
+			if err := os.WriteFile(outsideSentinel, []byte("outside-sentinel\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			manager := NewManager(projectRoot, userHome, registry)
+			op := []Operation{{Resource: tc.resource, Client: client.Claude, Scope: ScopeProject, Enabled: true}}
+			prepared, err := manager.Prepare(op)
+			if err != nil {
+				t.Fatalf("Prepare(): %v", err)
+			}
+			defer func() { _ = prepared.Close() }()
+
+			if err := os.Rename(projectRoot, movedRoot); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, projectRoot); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := prepared.Verify(); err != nil {
+				t.Fatalf("Verify() after projectRoot swap: %v", err)
+			}
+			if err := prepared.Apply(); err != nil {
+				t.Fatalf("Apply() after projectRoot swap: %v", err)
+			}
+			pinnedTarget := filepath.Join(movedRoot, ".claude", tc.subDir, tc.fileName)
+			if got, linkErr := os.Readlink(pinnedTarget); linkErr != nil || filepath.Clean(got) != filepath.Clean(tc.resource.SourcePath) {
+				t.Fatalf("pinned target symlink = (%q, %v), want %q", got, linkErr, tc.resource.SourcePath)
+			}
+			data, readErr := os.ReadFile(outsideSentinel)
+			if readErr != nil || string(data) != "outside-sentinel\n" {
+				t.Fatalf("outside sentinel modified by Apply: %q, %v", data, readErr)
+			}
+
+			if err := prepared.Rollback(); err != nil {
+				t.Fatalf("Rollback() after projectRoot swap: %v", err)
+			}
+			if _, statErr := os.Lstat(pinnedTarget); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("pinned target survived Rollback: %v", statErr)
+			}
+			if _, statErr := os.Lstat(filepath.Join(movedRoot, ".claude")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("pinned created dirs survived Rollback cleanup: %v", statErr)
+			}
+			data, readErr = os.ReadFile(outsideSentinel)
+			if readErr != nil || string(data) != "outside-sentinel\n" {
+				t.Fatalf("outside sentinel damaged by Rollback: %q, %v", data, readErr)
 			}
 		})
 	}

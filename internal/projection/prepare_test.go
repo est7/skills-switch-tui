@@ -452,7 +452,7 @@ func TestConcurrentStandaloneApplySerializesWithoutClobber(t *testing.T) {
 
 	// Verify Plan/Verify/Apply/Rollback/Finalize stay lock-free when composed
 	// under an outer filelock.WithExclusiveSet (matching plugin.Manager.Apply).
-	lockDirs, err := manager.lockPaths([]Operation{{
+	lockDirs, err := manager.LockPathsForOps([]Operation{{
 		Skills:  []catalog.Skill{skills[0]},
 		Client:  catalog.ClientClaude,
 		Enabled: true,
@@ -480,5 +480,252 @@ func TestConcurrentStandaloneApplySerializesWithoutClobber(t *testing.T) {
 		return prepared.Rollback()
 	}); err != nil {
 		t.Fatalf("lock-free PreparedApply under outer filelock failed: %v", err)
+	}
+}
+
+func TestRetireAndRemoveRollbackOnFailure(t *testing.T) {
+	_, projectRoot, userHome, loaded, manager := setupCopyTestCatalog(t, "alpha")
+	skill := loaded.Sources[0].Skills[0]
+
+	if err := manager.Apply([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientAgy, Enabled: true, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientPi, Enabled: true, Scope: ScopeGlobal},
+	}); err != nil {
+		t.Fatalf("setup Apply(): %v", err)
+	}
+
+	claudeSlot := filepath.Join(projectRoot, ".claude", "skills", "alpha")
+	agentsSlot := filepath.Join(projectRoot, ".agents", "skills", "alpha")
+	piGlobal := filepath.Join(userHome, ".pi", "agent", "skills", "alpha")
+	originalCopy := readDirTreeBytes(t, agentsSlot)
+
+	sentinelErr := errors.New("simulated ssot remove failure")
+	err := manager.RetireAndRemove(manager.DisableEverywhere([]catalog.Skill{skill}), skill.Path, func() error {
+		return sentinelErr
+	})
+	if !errors.Is(err, sentinelErr) {
+		t.Fatalf("RetireAndRemove() error = %v, want %v", err, sentinelErr)
+	}
+
+	// All retired projections must be restored cleanly inside the lock.
+	assertLinkTarget(t, claudeSlot, skill.Path)
+	assertLinkTarget(t, piGlobal, skill.Path)
+	restoredCopy := readDirTreeBytes(t, agentsSlot)
+	if !reflect.DeepEqual(restoredCopy, originalCopy) {
+		t.Fatalf("restored managed copy differs after failed remove:\ngot:  %v\nwant: %v", restoredCopy, originalCopy)
+	}
+	assertNoStagingEntries(t, filepath.Join(projectRoot, ".agents", "skills"))
+	if _, statErr := os.Stat(filepath.Join(skill.Path, "SKILL.md")); statErr != nil {
+		t.Fatalf("SSOT SKILL.md unexpectedly missing: %v", statErr)
+	}
+}
+
+func TestConcurrentRetireAndRemoveAndEnableLeavesNoOrphanedProjections(t *testing.T) {
+	runCase := func(t *testing.T, groupDelete bool) {
+		t.Helper()
+		for iter := range 10 {
+			skillsRoot := t.TempDir()
+			projectRoot := t.TempDir()
+			userHome := t.TempDir()
+
+			groupDir := filepath.Join(skillsRoot, "local", "shared", "bundle")
+			skillDir := filepath.Join(groupDir, "alpha")
+			if !groupDelete {
+				skillDir = filepath.Join(skillsRoot, "local", "shared", "alpha")
+			}
+			if err := os.MkdirAll(skillDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: alpha\ndescription: Test alpha\n---\n# alpha\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			loaded, err := catalog.Load(skillsRoot, client.DefaultRegistry())
+			if err != nil {
+				t.Fatalf("iter %d catalog.Load: %v", iter, err)
+			}
+			manager := NewWithUserHome(projectRoot, userHome, loaded)
+			skill := loaded.Sources[0].Skills[0]
+			ssotPath := skill.Path
+			if groupDelete {
+				ssotPath = loaded.Sources[0].Path
+			}
+
+			// Alternate initial state: half start enabled, half start disabled.
+			if iter%2 == 0 {
+				if err := manager.Apply([]Operation{
+					{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+				}); err != nil {
+					t.Fatalf("iter %d pre-enable: %v", iter, err)
+				}
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var retireErr, enableErr error
+
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				retireErr = manager.RetireAndRemove(
+					manager.DisableEverywhere(loaded.Sources[0].Skills),
+					ssotPath,
+					func() error { return catalog.RemoveLocalResource(loaded.Root, ssotPath) },
+				)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				enableErr = manager.Apply([]Operation{
+					{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+					{Skills: []catalog.Skill{skill}, Client: catalog.ClientAgy, Enabled: true, Scope: ScopeProject},
+				})
+			}()
+			close(start)
+			wg.Wait()
+
+			if retireErr != nil {
+				t.Fatalf("iter %d RetireAndRemove() failed: %v (enableErr=%v)", iter, retireErr, enableErr)
+			}
+			if _, statErr := os.Lstat(ssotPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("iter %d SSOT %s survived deletion: %v", iter, ssotPath, statErr)
+			}
+			assertMissing(t, filepath.Join(projectRoot, ".claude", "skills", "alpha"))
+			assertMissing(t, filepath.Join(projectRoot, ".agents", "skills", "alpha"))
+			assertMissing(t, filepath.Join(userHome, ".claude", "skills", "alpha"))
+			assertMissing(t, filepath.Join(userHome, ".agents", "skills", "alpha"))
+			assertMissing(t, filepath.Join(userHome, ".gemini", "config", "skills", "alpha"))
+			_ = enableErr // enableErr may be nil (if enable ran before delete) or ConflictError (if delete ran first).
+		}
+	}
+
+	t.Run("single skill delete", func(t *testing.T) {
+		runCase(t, false)
+	})
+	t.Run("group delete", func(t *testing.T) {
+		runCase(t, true)
+	})
+}
+
+func TestPreparedApplyVerifyFailsOnDeletedSSOT(t *testing.T) {
+	_, _, _, loaded, manager := setupCopyTestCatalog(t, "alpha")
+	skill := loaded.Sources[0].Skills[0]
+
+	// Pre-enable on Claude so a re-enable produces zero slotChanges, yet Verify
+	// must still reject concurrent SSOT deletion.
+	enableOp := []Operation{{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject}}
+	if err := manager.Apply(enableOp); err != nil {
+		t.Fatalf("pre-enable: %v", err)
+	}
+
+	prepared, err := manager.Plan(enableOp)
+	if err != nil {
+		t.Fatalf("Plan(): %v", err)
+	}
+	if err := os.Remove(filepath.Join(skill.Path, "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	err = prepared.Verify()
+	var conflict *ConflictError
+	if !errors.As(err, &conflict) || !strings.Contains(err.Error(), "source SKILL.md") {
+		t.Fatalf("Verify() after SSOT deletion = %v, want *ConflictError mentioning source SKILL.md", err)
+	}
+}
+
+func TestPreparedApplyMutatesPath(t *testing.T) {
+	var nilPrepared *PreparedApply
+	if nilPrepared.MutatesPath("/tmp/anything") {
+		t.Fatal("nil PreparedApply.MutatesPath() = true, want false")
+	}
+
+	_, projectRoot, _, loaded, manager := setupCopyTestCatalog(t, "alpha")
+	skill := loaded.Sources[0].Skills[0]
+
+	// Enable ONLY Claude (not Codex/Agy), then check MutatesPath does not
+	// false-positive on a sibling client slot whose symlink points to the same SSOT.
+	claudePlan, err := manager.Plan([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+	})
+	if err != nil {
+		t.Fatalf("Plan(claude enable): %v", err)
+	}
+	if claudePlan.MutatesPath("") {
+		t.Fatal("MutatesPath(\"\") = true, want false")
+	}
+	claudeTarget := filepath.Join(projectRoot, ".claude", "skills", "alpha")
+	agentsTarget := filepath.Join(projectRoot, ".agents", "skills", "alpha")
+	if !claudePlan.MutatesPath(claudeTarget) {
+		t.Fatalf("MutatesPath(%s) = false, want true", claudeTarget)
+	}
+	if claudePlan.MutatesPath(agentsTarget) {
+		t.Fatalf("MutatesPath(%s) = true, want false", agentsTarget)
+	}
+	if err := claudePlan.Apply(); err != nil {
+		t.Fatalf("Apply(claude): %v", err)
+	}
+	_ = claudePlan.Finalize()
+
+	// Create an identical symlink in .agents/skills pointing to the same SSOT
+	// skill and verify MutatesPath for a Claude-only disable does NOT match .agents.
+	if err := os.MkdirAll(filepath.Dir(agentsTarget), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(skill.Path, agentsTarget); err != nil {
+		t.Fatal(err)
+	}
+	claudeDisablePlan, err := manager.Plan([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: false, Scope: ScopeProject},
+	})
+	if err != nil {
+		t.Fatalf("Plan(claude disable): %v", err)
+	}
+	if !claudeDisablePlan.MutatesPath(claudeTarget) {
+		t.Fatalf("MutatesPath(%s) on disable = false, want true", claudeTarget)
+	}
+	if claudeDisablePlan.MutatesPath(agentsTarget) {
+		t.Fatalf("MutatesPath(%s) matched sibling symlink sharing same SSOT target", agentsTarget)
+	}
+
+	// Clean up agentsTarget symlink and test broken managed copy disable (R2-S5 seam).
+	if err := os.Remove(agentsTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Apply([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientAgy, Enabled: true, Scope: ScopeProject},
+	}); err != nil {
+		t.Fatalf("Apply(agy enable): %v", err)
+	}
+	// Break the source via a dangling internal symlink so Health/State reports StateBroken,
+	// while the managed copy itself remains intact and removable.
+	if err := os.Symlink("missing-target", filepath.Join(skill.Path, "broken-link")); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := manager.StateAt(skill, catalog.ClientAgy, ScopeProject); err != nil || state != StateBroken {
+		t.Fatalf("Agy state with broken source = %q, %v; want broken", state, err)
+	}
+	agyDisablePlan, err := manager.Plan([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientAgy, Enabled: false, Scope: ScopeProject},
+	})
+	if err != nil {
+		t.Fatalf("Plan(agy disable broken): %v", err)
+	}
+	if !agyDisablePlan.Changed() {
+		t.Fatal("agyDisablePlan.Changed() = false, want true")
+	}
+	if !agyDisablePlan.MutatesPath(agentsTarget) {
+		t.Fatalf("MutatesPath(%s) for broken copy disable = false, want true", agentsTarget)
+	}
+
+	// Parent symlink alias also matches.
+	aliasRoot := filepath.Join(t.TempDir(), "proj-alias")
+	if err := os.Symlink(projectRoot, aliasRoot); err != nil {
+		t.Fatal(err)
+	}
+	aliasTarget := filepath.Join(aliasRoot, ".agents", "skills", "alpha")
+	if !agyDisablePlan.MutatesPath(aliasTarget) {
+		t.Fatalf("MutatesPath(%s) via parent symlink alias = false, want true", aliasTarget)
 	}
 }

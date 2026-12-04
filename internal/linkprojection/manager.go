@@ -61,16 +61,18 @@ type slotExpectation struct {
 }
 
 // Prepared is a preflighted, lock-free symlink projection batch ready for
-// two-phase execution (TargetPaths -> Verify -> Apply -> Rollback).
+// two-phase execution (TargetPaths -> Verify -> Apply -> Rollback/Finalize).
 type Prepared struct {
 	manager      Manager
 	engine       linktransaction.Engine
 	changes      []linktransaction.Change
 	targetPaths  []string
 	expectations []slotExpectation
+	roots        *linktransaction.RootSet
 
 	applied    bool
 	rolledBack bool
+	finalized  bool
 	executed   linktransaction.Applied
 }
 
@@ -95,9 +97,12 @@ func (p *Prepared) Verify() error {
 	if p == nil {
 		return nil
 	}
+	if p.applied || p.rolledBack || p.finalized {
+		return fmt.Errorf("%s transaction can only be verified before Apply", p.manager.label())
+	}
 	conflicts := make([]Conflict, 0)
 	for _, check := range p.expectations {
-		if err := linktransaction.CheckPathWithinRoot(check.root, check.targetPath); err != nil {
+		if err := p.roots.CheckPath(check.root, check.targetPath); err != nil {
 			conflicts = append(conflicts, Conflict{Path: check.targetPath, Reason: err.Error()})
 			continue
 		}
@@ -113,7 +118,7 @@ func (p *Prepared) Verify() error {
 			}
 		}
 		if check.expectedAbsent {
-			_, err := os.Lstat(check.targetPath)
+			_, err := p.roots.Lstat(check.root, check.targetPath)
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
@@ -124,7 +129,7 @@ func (p *Prepared) Verify() error {
 			conflicts = append(conflicts, Conflict{Path: check.targetPath, Reason: "target changed after preflight"})
 			continue
 		}
-		matches, exists, conflict, err := inspectLink(check.targetPath, check.expectedTarget)
+		matches, exists, conflict, err := inspectLinkWithRoots(p.roots, check.root, check.targetPath, check.expectedTarget)
 		if err != nil {
 			conflicts = append(conflicts, Conflict{Path: check.targetPath, Reason: "inspect after preflight: " + err.Error()})
 			continue
@@ -148,8 +153,15 @@ func (p *Prepared) Apply() error {
 	if p.applied {
 		return fmt.Errorf("%s transaction already applied", p.manager.label())
 	}
-	executed, err := p.engine.Execute(p.changes)
+	if p.rolledBack {
+		return fmt.Errorf("%s transaction already rolled back", p.manager.label())
+	}
+	if p.finalized {
+		return fmt.Errorf("%s transaction already finalized", p.manager.label())
+	}
+	executed, err := p.engine.ExecuteWithRoots(p.changes, p.roots)
 	if err != nil {
+		_ = p.closeRoots()
 		return err
 	}
 	p.executed = executed
@@ -158,27 +170,65 @@ func (p *Prepared) Apply() error {
 	return nil
 }
 
-// Rollback restores all previously applied symlink changes in reverse order.
-// It is a no-op if Apply never succeeded or Rollback already ran.
+// Rollback restores all previously applied symlink changes in reverse order and
+// releases pinned root handles. It is a no-op if Apply never succeeded or
+// Rollback already ran.
 func (p *Prepared) Rollback() error {
 	if p == nil || !p.applied || p.rolledBack {
 		return nil
 	}
+	if p.finalized {
+		return fmt.Errorf("cannot roll back finalized %s transaction", p.manager.label())
+	}
 	p.rolledBack = true
 	p.applied = false
-	return p.executed.Restore()
+	err := p.executed.Restore()
+	closeErr := p.closeRoots()
+	return errors.Join(err, closeErr)
+}
+
+// Finalize releases pinned root handles after the transaction commits.
+// Finalize is idempotent.
+func (p *Prepared) Finalize() error {
+	if p == nil {
+		return nil
+	}
+	p.finalized = true
+	return p.closeRoots()
+}
+
+// Close releases any pinned root handles retained by this prepared transaction.
+// Close is idempotent.
+func (p *Prepared) Close() error {
+	if p == nil {
+		return nil
+	}
+	return p.closeRoots()
+}
+
+func (p *Prepared) closeRoots() error {
+	if p.roots == nil {
+		return nil
+	}
+	return p.roots.Close()
 }
 
 func (m Manager) State(files []File) (State, error) {
+	roots := linktransaction.NewRootSet()
+	defer func() { _ = roots.Close() }()
+
 	enabled := 0
 	for _, file := range files {
-		if err := linktransaction.CheckPathWithinRoot(file.Root, file.TargetPath); err != nil {
+		if err := roots.Pin(file.Root); err != nil {
+			return "", err
+		}
+		if err := roots.CheckPath(file.Root, file.TargetPath); err != nil {
 			return "", err
 		}
 		if info, err := os.Stat(file.SourcePath); err != nil || !info.Mode().IsRegular() {
 			return StateBroken, nil
 		}
-		matches, exists, conflict, err := inspectLink(file.TargetPath, file.SourcePath)
+		matches, exists, conflict, err := inspectLinkWithRoots(roots, file.Root, file.TargetPath, file.SourcePath)
 		if err != nil {
 			return "", err
 		}
@@ -204,7 +254,11 @@ func (m Manager) SetEnabled(files []File, enabled bool) error {
 	if err != nil {
 		return err
 	}
-	return prepared.Apply()
+	defer func() { _ = prepared.Close() }()
+	if err := prepared.Apply(); err != nil {
+		return err
+	}
+	return prepared.Finalize()
 }
 
 // Prepare preflights a homogeneous enable or disable file-projection batch.
@@ -220,6 +274,14 @@ func (m Manager) Prepare(files []File, enabled bool) (*Prepared, error) {
 // two intents merge into a single atomic Replace change so a provider switch
 // never leaves a gap and never mutates disk before every conflict is checked.
 func (m Manager) PrepareChanges(disableFiles, enableFiles []File) (*Prepared, error) {
+	roots := linktransaction.NewRootSet()
+	success := false
+	defer func() {
+		if !success {
+			_ = roots.Close()
+		}
+	}()
+
 	conflicts := make([]Conflict, 0)
 	order := make([]string, 0, len(disableFiles)+len(enableFiles))
 	seenOrder := make(map[string]bool, len(disableFiles)+len(enableFiles))
@@ -272,7 +334,7 @@ func (m Manager) PrepareChanges(disableFiles, enableFiles []File) (*Prepared, er
 
 		switch {
 		case hasDisable && hasEnable:
-			change, expect, conflict := planSwitchTarget(disableFile, enableFile)
+			change, expect, conflict := planSwitchTarget(roots, disableFile, enableFile)
 			if conflict != nil {
 				conflicts = append(conflicts, *conflict)
 				continue
@@ -282,7 +344,7 @@ func (m Manager) PrepareChanges(disableFiles, enableFiles []File) (*Prepared, er
 			}
 			expectations = append(expectations, expect)
 		case hasEnable:
-			change, expect, conflict := planEnableTarget(enableFile)
+			change, expect, conflict := planEnableTarget(roots, enableFile)
 			if conflict != nil {
 				conflicts = append(conflicts, *conflict)
 				continue
@@ -292,7 +354,7 @@ func (m Manager) PrepareChanges(disableFiles, enableFiles []File) (*Prepared, er
 			}
 			expectations = append(expectations, expect)
 		case hasDisable:
-			change, expect, conflict := planDisableTarget(disableFile)
+			change, expect, conflict := planDisableTarget(roots, disableFile)
 			if conflict != nil {
 				conflicts = append(conflicts, *conflict)
 				continue
@@ -308,24 +370,39 @@ func (m Manager) PrepareChanges(disableFiles, enableFiles []File) (*Prepared, er
 		return nil, m.conflictError(conflicts)
 	}
 
+	success = true
 	return &Prepared{
 		manager:      m,
 		engine:       m.newEngine(),
 		changes:      changes,
 		targetPaths:  targetPaths,
 		expectations: expectations,
+		roots:        roots,
 	}, nil
 }
 
-func planEnableTarget(file File) (*linktransaction.Change, slotExpectation, *Conflict) {
-	if err := linktransaction.CheckPathWithinRoot(file.Root, file.TargetPath); err != nil {
-		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: err.Error()}
+func pinAndCheckRoot(roots *linktransaction.RootSet, root, targetPath string) *Conflict {
+	if root == "" {
+		return nil
 	}
-	matches, exists, conflict, err := inspectLink(file.TargetPath, file.SourcePath)
+	if err := roots.Pin(root); err != nil {
+		return &Conflict{Path: targetPath, Reason: err.Error()}
+	}
+	if err := roots.CheckPath(root, targetPath); err != nil {
+		return &Conflict{Path: targetPath, Reason: err.Error()}
+	}
+	return nil
+}
+
+func planEnableTarget(roots *linktransaction.RootSet, file File) (*linktransaction.Change, slotExpectation, *Conflict) {
+	if conflict := pinAndCheckRoot(roots, file.Root, file.TargetPath); conflict != nil {
+		return nil, slotExpectation{}, conflict
+	}
+	matches, exists, conflict, err := inspectLinkWithRoots(roots, file.Root, file.TargetPath, file.SourcePath)
 	if err != nil {
 		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: err.Error()}
 	}
-	_, legacyManaged, legacyErr := matchingLegacySource(file.TargetPath, file.LegacySourcePaths)
+	_, legacyManaged, legacyErr := matchingLegacySourceWithRoots(roots, file.Root, file.TargetPath, file.LegacySourcePaths)
 	if legacyErr != nil {
 		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: legacyErr.Error()}
 	}
@@ -333,7 +410,7 @@ func planEnableTarget(file File) (*linktransaction.Change, slotExpectation, *Con
 		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: "target is not this managed symlink"}
 	}
 	if legacyManaged {
-		originalTarget, readErr := os.Readlink(file.TargetPath)
+		originalTarget, readErr := roots.Readlink(file.Root, file.TargetPath)
 		if readErr != nil {
 			return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: "read managed legacy link: " + readErr.Error()}
 		}
@@ -365,15 +442,15 @@ func planEnableTarget(file File) (*linktransaction.Change, slotExpectation, *Con
 	return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: "target is not this managed symlink"}
 }
 
-func planDisableTarget(file File) (*linktransaction.Change, slotExpectation, *Conflict) {
-	if err := linktransaction.CheckPathWithinRoot(file.Root, file.TargetPath); err != nil {
-		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: err.Error()}
+func planDisableTarget(roots *linktransaction.RootSet, file File) (*linktransaction.Change, slotExpectation, *Conflict) {
+	if conflict := pinAndCheckRoot(roots, file.Root, file.TargetPath); conflict != nil {
+		return nil, slotExpectation{}, conflict
 	}
-	matches, exists, conflict, err := inspectLink(file.TargetPath, file.SourcePath)
+	matches, exists, conflict, err := inspectLinkWithRoots(roots, file.Root, file.TargetPath, file.SourcePath)
 	if err != nil {
 		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: err.Error()}
 	}
-	_, legacyManaged, legacyErr := matchingLegacySource(file.TargetPath, file.LegacySourcePaths)
+	_, legacyManaged, legacyErr := matchingLegacySourceWithRoots(roots, file.Root, file.TargetPath, file.LegacySourcePaths)
 	if legacyErr != nil {
 		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: legacyErr.Error()}
 	}
@@ -381,7 +458,7 @@ func planDisableTarget(file File) (*linktransaction.Change, slotExpectation, *Co
 		return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: "target is not this managed symlink"}
 	}
 	if legacyManaged {
-		originalTarget, readErr := os.Readlink(file.TargetPath)
+		originalTarget, readErr := roots.Readlink(file.Root, file.TargetPath)
 		if readErr != nil {
 			return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: "read managed legacy link: " + readErr.Error()}
 		}
@@ -393,7 +470,7 @@ func planDisableTarget(file File) (*linktransaction.Change, slotExpectation, *Co
 		}, nil
 	}
 	if exists && matches {
-		originalTarget, readErr := os.Readlink(file.TargetPath)
+		originalTarget, readErr := roots.Readlink(file.Root, file.TargetPath)
 		if readErr != nil {
 			return nil, slotExpectation{}, &Conflict{Path: file.TargetPath, Reason: "read managed link: " + readErr.Error()}
 		}
@@ -411,12 +488,12 @@ func planDisableTarget(file File) (*linktransaction.Change, slotExpectation, *Co
 	}, nil
 }
 
-func planSwitchTarget(disableFile, enableFile File) (*linktransaction.Change, slotExpectation, *Conflict) {
-	if err := linktransaction.CheckPathWithinRoot(disableFile.Root, disableFile.TargetPath); err != nil {
-		return nil, slotExpectation{}, &Conflict{Path: disableFile.TargetPath, Reason: err.Error()}
+func planSwitchTarget(roots *linktransaction.RootSet, disableFile, enableFile File) (*linktransaction.Change, slotExpectation, *Conflict) {
+	if conflict := pinAndCheckRoot(roots, disableFile.Root, disableFile.TargetPath); conflict != nil {
+		return nil, slotExpectation{}, conflict
 	}
-	if err := linktransaction.CheckPathWithinRoot(enableFile.Root, enableFile.TargetPath); err != nil {
-		return nil, slotExpectation{}, &Conflict{Path: enableFile.TargetPath, Reason: err.Error()}
+	if conflict := pinAndCheckRoot(roots, enableFile.Root, enableFile.TargetPath); conflict != nil {
+		return nil, slotExpectation{}, conflict
 	}
 	root := enableFile.Root
 	if root == "" {
@@ -425,9 +502,9 @@ func planSwitchTarget(disableFile, enableFile File) (*linktransaction.Change, sl
 	if filepath.Clean(disableFile.SourcePath) == filepath.Clean(enableFile.SourcePath) {
 		merged := enableFile
 		merged.Root = root
-		return planEnableTarget(merged)
+		return planEnableTarget(roots, merged)
 	}
-	matchesEnable, exists, _, err := inspectLink(enableFile.TargetPath, enableFile.SourcePath)
+	matchesEnable, exists, _, err := inspectLinkWithRoots(roots, root, enableFile.TargetPath, enableFile.SourcePath)
 	if err != nil {
 		return nil, slotExpectation{}, &Conflict{Path: enableFile.TargetPath, Reason: err.Error()}
 	}
@@ -448,22 +525,22 @@ func planSwitchTarget(disableFile, enableFile File) (*linktransaction.Change, sl
 			validateNewSource: enableFile.SourcePath,
 		}, nil
 	}
-	matchesDisable, _, _, disableErr := inspectLink(disableFile.TargetPath, disableFile.SourcePath)
+	matchesDisable, _, _, disableErr := inspectLinkWithRoots(roots, disableFile.Root, disableFile.TargetPath, disableFile.SourcePath)
 	if disableErr != nil {
 		return nil, slotExpectation{}, &Conflict{Path: disableFile.TargetPath, Reason: disableErr.Error()}
 	}
-	_, disableLegacy, disableLegacyErr := matchingLegacySource(disableFile.TargetPath, disableFile.LegacySourcePaths)
+	_, disableLegacy, disableLegacyErr := matchingLegacySourceWithRoots(roots, disableFile.Root, disableFile.TargetPath, disableFile.LegacySourcePaths)
 	if disableLegacyErr != nil {
 		return nil, slotExpectation{}, &Conflict{Path: disableFile.TargetPath, Reason: disableLegacyErr.Error()}
 	}
-	_, enableLegacy, enableLegacyErr := matchingLegacySource(enableFile.TargetPath, enableFile.LegacySourcePaths)
+	_, enableLegacy, enableLegacyErr := matchingLegacySourceWithRoots(roots, enableFile.Root, enableFile.TargetPath, enableFile.LegacySourcePaths)
 	if enableLegacyErr != nil {
 		return nil, slotExpectation{}, &Conflict{Path: enableFile.TargetPath, Reason: enableLegacyErr.Error()}
 	}
 	if !matchesDisable && !disableLegacy && !enableLegacy {
 		return nil, slotExpectation{}, &Conflict{Path: enableFile.TargetPath, Reason: "target is not this managed symlink"}
 	}
-	originalTarget, readErr := os.Readlink(enableFile.TargetPath)
+	originalTarget, readErr := roots.Readlink(root, enableFile.TargetPath)
 	if readErr != nil {
 		return nil, slotExpectation{}, &Conflict{Path: enableFile.TargetPath, Reason: "read managed link: " + readErr.Error()}
 	}
@@ -504,9 +581,9 @@ func resolveLinkTarget(linkPath, rawTarget string) string {
 	return filepath.Clean(rawTarget)
 }
 
-func matchingLegacySource(path string, sources []string) (string, bool, error) {
+func matchingLegacySourceWithRoots(roots *linktransaction.RootSet, root, path string, sources []string) (string, bool, error) {
 	for _, source := range sources {
-		matches, exists, conflict, err := inspectLink(path, source)
+		matches, exists, conflict, err := inspectLinkWithRoots(roots, root, path, source)
 		if err != nil {
 			return "", false, err
 		}
@@ -528,8 +605,8 @@ func (m Manager) label() string {
 	return m.Label
 }
 
-func inspectLink(path, source string) (matches, exists, conflict bool, err error) {
-	info, err := os.Lstat(path)
+func inspectLinkWithRoots(roots *linktransaction.RootSet, root, path, source string) (matches, exists, conflict bool, err error) {
+	info, err := roots.Lstat(root, path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, false, false, nil
 	}
@@ -539,7 +616,7 @@ func inspectLink(path, source string) (matches, exists, conflict bool, err error
 	if info.Mode()&os.ModeSymlink == 0 {
 		return false, true, true, nil
 	}
-	target, err := os.Readlink(path)
+	target, err := roots.Readlink(root, path)
 	if err != nil {
 		return false, true, false, err
 	}

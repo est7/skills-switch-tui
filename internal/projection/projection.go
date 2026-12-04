@@ -639,7 +639,7 @@ func formatClientFlags(clients []catalog.Client) string {
 }
 
 func (m Manager) Apply(operations []Operation) error {
-	lockPaths, err := m.lockPaths(operations)
+	lockPaths, err := m.LockPathsForOps(operations)
 	if err != nil {
 		return err
 	}
@@ -659,10 +659,57 @@ func (m Manager) Apply(operations []Operation) error {
 	})
 }
 
-// lockPaths computes the conservative set of skill target directories touched
-// or checked by operations (matching PreparedApply.TargetPaths and
-// plugin.Manager's lock set) without inspecting or mutating disk slots.
-func (m Manager) lockPaths(operations []Operation) ([]string, error) {
+// RetireAndRemove atomically retires skill projections for ops and executes
+// remove on the backing SSOT path under a single exclusive lock set covering
+// every projection target and ssotPath. If remove fails, retired projections
+// are rolled back before the lock is released.
+func (m Manager) RetireAndRemove(ops []Operation, ssotPath string, remove func() error) error {
+	if remove == nil {
+		return errors.New("remove callback is required")
+	}
+	lockPaths, err := m.LockPathsForOps(ops)
+	if err != nil {
+		return err
+	}
+	if ssotPath != "" {
+		lockPaths = append(lockPaths, ssotPath)
+	}
+	for _, op := range ops {
+		for _, skill := range op.Skills {
+			if skill.Path != "" {
+				lockPaths = append(lockPaths, skill.Path)
+			}
+			if sourceRoot := m.sourceRootForSkill(skill); sourceRoot != "" {
+				lockPaths = append(lockPaths, sourceRoot)
+			}
+		}
+	}
+	return filelock.WithExclusiveSet(lockPaths, func() error {
+		prepared, planErr := m.Plan(ops)
+		if planErr != nil {
+			return planErr
+		}
+		if verifyErr := prepared.Verify(); verifyErr != nil {
+			return verifyErr
+		}
+		if applyErr := prepared.Apply(); applyErr != nil {
+			return applyErr
+		}
+		if removeErr := remove(); removeErr != nil {
+			if rbErr := prepared.Rollback(); rbErr != nil {
+				return errors.Join(removeErr, fmt.Errorf("rollback retired projections: %w", rbErr))
+			}
+			return removeErr
+		}
+		return prepared.Finalize()
+	})
+}
+
+// LockPathsForOps computes the conservative set of lock targets touched or
+// checked by operations (target projection directories, auto-promotion/peer
+// global directories, and SSOT skill/source paths for enable operations) so
+// standalone Apply, RetireAndRemove, and plugin transactions serialize cleanly.
+func (m Manager) LockPathsForOps(operations []Operation) ([]string, error) {
 	paths := make([]string, 0, len(operations))
 	for _, operation := range operations {
 		scope := operation.Scope
@@ -703,8 +750,57 @@ func (m Manager) lockPaths(operations []Operation) ([]string, error) {
 				paths = append(paths, peerGlobalDir)
 			}
 		}
+
+		if operation.Enabled {
+			for _, skill := range operation.Skills {
+				if skill.Path != "" {
+					paths = append(paths, skill.Path)
+				}
+				if sourceRoot := m.sourceRootForSkill(skill); sourceRoot != "" {
+					paths = append(paths, sourceRoot)
+				}
+			}
+		}
 	}
 	return paths, nil
+}
+
+func (m Manager) sourceRootForSkill(skill catalog.Skill) string {
+	if skill.Path == "" {
+		return ""
+	}
+	cleanSkill := canonicalPath(skill.Path)
+	for _, root := range m.sourceRoots {
+		if cleanSkill == root || underRoot(cleanSkill, root) {
+			return root
+		}
+	}
+	if m.skillsRoot != "" && skill.SourceID != "" {
+		if derived := localSourceRootFromID(m.skillsRoot, skill.SourceID); derived != "" {
+			return derived
+		}
+	}
+	return ""
+}
+
+func localSourceRootFromID(skillsRoot, sourceID string) string {
+	namespace, group, found := strings.Cut(sourceID, "/")
+	if !found || group == "" {
+		return ""
+	}
+	var scope string
+	switch {
+	case namespace == "local-shared":
+		scope = "shared"
+	case strings.HasPrefix(namespace, "local-") && strings.HasSuffix(namespace, "-only"):
+		scope = strings.TrimSuffix(strings.TrimPrefix(namespace, "local-"), "-only")
+	default:
+		return ""
+	}
+	if scope == "" {
+		return ""
+	}
+	return filepath.Join(skillsRoot, string(catalog.SourceLocal), scope, filepath.FromSlash(group))
 }
 
 // Plan preflights operations without mutating disk and returns a lock-free
@@ -715,6 +811,19 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 	conflicts := make([]Conflict, 0)
 	targetDirSet := make(map[string]struct{})
 	globalLockChecks := make([]globalLockCheck, 0)
+	enableSourceSet := make(map[string]struct{})
+	enableSources := make([]string, 0)
+	addEnableSource := func(skillPath string) {
+		if skillPath == "" {
+			return
+		}
+		key := canonicalPath(skillPath)
+		if _, seen := enableSourceSet[key]; seen {
+			return
+		}
+		enableSourceSet[key] = struct{}{}
+		enableSources = append(enableSources, skillPath)
+	}
 	addTargetDir := func(dir string) {
 		if dir == "" {
 			return
@@ -847,14 +956,11 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 				}
 			}
 			if operation.Enabled {
-				if info, statErr := os.Stat(filepath.Join(skill.Path, "SKILL.md")); statErr != nil || info.IsDir() {
-					reason := "source SKILL.md is unavailable"
-					if statErr != nil {
-						reason += ": " + statErr.Error()
-					}
-					conflicts = append(conflicts, Conflict{Path: entryPath, Reason: reason})
+				if err := validateSkillSource(skill.Path); err != nil {
+					conflicts = append(conflicts, Conflict{Path: entryPath, Reason: err.Error()})
 					continue
 				}
+				addEnableSource(skill.Path)
 			}
 
 			intent := getIntent(entryPath, scope, targetDir)
@@ -911,6 +1017,7 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 		changes:          changes,
 		targetPaths:      targetPaths,
 		globalLockChecks: globalLockChecks,
+		enableSources:    enableSources,
 	}, nil
 }
 
