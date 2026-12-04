@@ -4,6 +4,7 @@ package atomicfile
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"unsafe"
@@ -15,11 +16,20 @@ type fileCaseSensitiveInfo struct {
 	Flags uint32
 }
 
+type fileBasicInfo struct {
+	CreationTime   int64
+	LastAccessTime int64
+	LastWriteTime  int64
+	ChangeTime     int64
+	FileAttributes uint32
+	_              uint32
+}
+
 func canonicalizeExisting(evaluated string) (string, string, bool, error) {
 	clean := filepath.Clean(evaluated)
 	handle, err := openWindowsMetadataHandle(clean)
 	if err != nil {
-		return clean, "", true, nil
+		return "", "", false, err
 	}
 	defer windows.CloseHandle(handle)
 
@@ -31,14 +41,17 @@ func canonicalizeExisting(evaluated string) (string, string, bool, error) {
 	dirHandle := handle
 	dirPath := exact
 	var fileInfo windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(handle, &fileInfo); err != nil || fileInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+	if err := windows.GetFileInformationByHandle(handle, &fileInfo); err != nil {
+		return "", "", false, err
+	}
+	if fileInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		parent := filepath.Dir(exact)
 		if parent == exact {
-			return exact, "", true, nil
+			return "", "", false, fmt.Errorf("non-directory path %s has no parent directory", exact)
 		}
 		parentHandle, err := openWindowsMetadataHandle(parent)
 		if err != nil {
-			return exact, "", true, nil
+			return "", "", false, err
 		}
 		defer windows.CloseHandle(parentHandle)
 		dirHandle = parentHandle
@@ -46,17 +59,17 @@ func canonicalizeExisting(evaluated string) (string, string, bool, error) {
 	}
 
 	caseInsensitive, unsupported, err := windowsDirCaseInsensitive(dirHandle)
-	if err != nil {
-		if unsupported {
-			return exact, "", true, nil
-		}
+	if err != nil && !unsupported {
 		return "", "", false, err
 	}
 	if !caseInsensitive {
 		return exact, "", false, nil
 	}
 
-	foldPrefix := windowsCaseFoldPrefix(dirPath)
+	foldPrefix, err := windowsCaseFoldPrefix(dirPath)
+	if err != nil {
+		return "", "", false, err
+	}
 	return exact, foldPrefix, true, nil
 }
 
@@ -86,7 +99,7 @@ func windowsDirCaseInsensitive(handle windows.Handle) (caseInsensitive bool, uns
 		uint32(unsafe.Sizeof(info)),
 	)
 	if err != nil {
-		if isCaseSensitiveInfoUnsupported(err) {
+		if isCaseSensitiveInfoUnsupported(handle, err) {
 			return true, true, err
 		}
 		return false, false, err
@@ -94,31 +107,46 @@ func windowsDirCaseInsensitive(handle windows.Handle) (caseInsensitive bool, uns
 	return info.Flags&windows.FILE_CS_FLAG_CASE_SENSITIVE_DIR == 0, false, nil
 }
 
-func isCaseSensitiveInfoUnsupported(err error) bool {
-	return errors.Is(err, windows.ERROR_NOT_SUPPORTED) ||
+func isCaseSensitiveInfoUnsupported(handle windows.Handle, err error) bool {
+	if errors.Is(err, windows.ERROR_NOT_SUPPORTED) ||
 		errors.Is(err, windows.ERROR_INVALID_FUNCTION) ||
-		errors.Is(err, windows.ERROR_CALL_NOT_IMPLEMENTED)
+		errors.Is(err, windows.ERROR_CALL_NOT_IMPLEMENTED) {
+		return true
+	}
+	// Older Windows versions (pre-1803) and some filesystems return
+	// ERROR_INVALID_PARAMETER for unknown FileCaseSensitiveInfo class; probe a
+	// universal info class on the same handle to confirm the handle itself is valid.
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		var basic fileBasicInfo
+		return windows.GetFileInformationByHandleEx(
+			handle,
+			windows.FileBasicInfo,
+			(*byte)(unsafe.Pointer(&basic)),
+			uint32(unsafe.Sizeof(basic)),
+		) == nil
+	}
+	return false
 }
 
 // windowsCaseFoldPrefix walks ancestors of a case-insensitive directory to find
 // the deepest case-sensitive parent directory, so foldPathCase only lowercases
 // the case-insensitive subtree beneath it.
-func windowsCaseFoldPrefix(dirPath string) string {
+func windowsCaseFoldPrefix(dirPath string) (string, error) {
 	for cur := filepath.Dir(dirPath); cur != "" && cur != dirPath; {
 		handle, err := openWindowsMetadataHandle(cur)
 		if err != nil {
-			return ""
+			return "", err
 		}
 		caseInsensitive, unsupported, infoErr := windowsDirCaseInsensitive(handle)
 		_ = windows.CloseHandle(handle)
 		if infoErr != nil && !unsupported {
-			return ""
+			return "", infoErr
 		}
 		if !caseInsensitive {
 			if strings.HasSuffix(cur, string(filepath.Separator)) {
-				return ""
+				return "", nil
 			}
-			return cur
+			return cur, nil
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -127,7 +155,7 @@ func windowsCaseFoldPrefix(dirPath string) string {
 		dirPath = cur
 		cur = parent
 	}
-	return ""
+	return "", nil
 }
 
 func windowsFinalPath(handle windows.Handle) (string, error) {

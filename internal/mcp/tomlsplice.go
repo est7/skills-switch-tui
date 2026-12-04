@@ -869,27 +869,50 @@ func editTOMLInlineTable(data []byte, openBrace, closeBrace int, members []tomlI
 	}
 
 	kept := 0
+	lastKept := -1
 	for index := range members {
 		if !removed[index] {
 			kept++
+			lastKept = index
 		}
 	}
 
 	separator := tomlInlineSeparator(data, openBrace, closeBrace, members, nl)
-	trailingComma := findTOMLComma(data, members[len(members)-1].end, closeBrace)
+	commas := make([]int, len(members))
+	for index, member := range members {
+		limit := closeBrace
+		if index+1 < len(members) {
+			limit = members[index+1].start
+		}
+		commas[index] = findTOMLComma(data, member.end, limit)
+	}
+	trailingComma := commas[len(members)-1]
 
-	if kept == 0 && !hasCommentBetweenTOMLMembers(data, members) {
-		open, closing := openBrace+1, closeBrace
-		if len(items) > 0 {
+	if kept == 0 {
+		if len(items) == 0 {
+			if !bytes.ContainsRune(data[openBrace+1:closeBrace], '#') {
+				return []splice{{start: openBrace + 1, end: closeBrace}}
+			}
+			return deleteTOMLMembersRange(data, members, commas, 0, len(members), closeBrace, openBrace+1)
+		}
+
+		if !hasCommentBetweenTOMLMembers(data, members) {
+			open, closing := openBrace+1, closeBrace
+			lastEnd := members[len(members)-1].end
 			if bytes.ContainsRune(data[open:members[0].start], '#') ||
-				bytes.ContainsRune(data[members[len(members)-1].end:closing], '#') {
-				return []splice{{
+				bytes.ContainsRune(data[lastEnd:closing], '#') {
+				splices := []splice{{
 					start: members[0].start,
-					end:   members[len(members)-1].end,
+					end:   lastEnd,
 					text:  bytes.Join(items, []byte(separator)),
 				}}
+				if trailingComma >= 0 && bytes.ContainsRune(data[lastEnd:trailingComma], '#') {
+					tailCursor := lastEnd
+					splices = append(splices, deleteTOMLCommaOnly(data, trailingComma, tailCursor, closing, &tailCursor))
+				}
+				return splices
 			}
-			removeEnd := members[len(members)-1].end
+			removeEnd := lastEnd
 			if trailingComma >= 0 {
 				removeEnd = trailingComma + 1
 			}
@@ -899,69 +922,72 @@ func editTOMLInlineTable(data []byte, openBrace, closeBrace int, members []tomlI
 				text:  bytes.Join(items, []byte(separator)),
 			}}
 		}
-		if !bytes.ContainsRune(data[open:closing], '#') {
-			return []splice{{start: open, end: closing}}
-		}
-		removeEnd := members[len(members)-1].end
-		if trailingComma >= 0 && !bytes.ContainsRune(data[members[len(members)-1].end:trailingComma], '#') {
-			removeEnd = trailingComma + 1
-		}
-		delStart, delEnd := expandTOMLLineRemoval(data, members[0].start, removeEnd, open, closing)
-		return []splice{{start: delStart, end: delEnd}}
+
+		return replaceRemovedTOMLTailWithItems(data, members, commas, 0, closeBrace, openBrace+1, items, separator)
 	}
 
 	var splices []splice
-	appending := len(items) > 0
-	for first := 0; first < len(members); first++ {
-		if !removed[first] {
+	cursor := openBrace + 1
+	for i := 0; i < lastKept; i++ {
+		if !removed[i] {
+			if commas[i] >= 0 && commas[i]+1 > cursor {
+				cursor = commas[i] + 1
+			}
 			continue
 		}
-		last := first
-		for last+1 < len(members) && removed[last+1] {
-			last++
-		}
-		switch {
-		case first == 0 && last == len(members)-1:
-			// Every member was removed while preserving an inter-member comment:
-			// remove each member individually around the surviving comments.
-			for i := first; i <= last; i++ {
-				if i == 0 {
-					splices = append(splices, removeTOMLLeadingRun(data, openBrace, members, 0)...)
-				} else {
-					tailSplices, placed := removeTOMLMiddleOrTailRun(data, openBrace, closeBrace, members, i, i, trailingComma, items, separator)
-					splices = append(splices, tailSplices...)
-					if placed {
-						items = nil
-						appending = false
-					}
-				}
-			}
-		case first == 0:
-			splices = append(splices, removeTOMLLeadingRun(data, openBrace, members, last)...)
-		default:
-			tailSplices, placed := removeTOMLMiddleOrTailRun(data, openBrace, closeBrace, members, first, last, trailingComma, items, separator)
-			splices = append(splices, tailSplices...)
-			if placed {
-				items = nil
-				appending = false
-			}
-		}
-		first = last
+		splices = append(splices, deleteTOMLMemberWithOptionalComma(data, members[i].start, members[i].end, commas[i], members[i+1].start, &cursor)...)
 	}
 
-	if appending {
-		lastIdx := len(members) - 1
-		lastEnd := members[lastIdx].end
-		if removed[lastIdx] {
-			var text bytes.Buffer
-			for _, item := range items {
-				text.WriteString(separator)
-				text.Write(item)
-			}
-			splices = append(splices, splice{start: lastEnd, end: lastEnd, text: text.Bytes()})
-		} else {
-			splices = append(splices, appendTOMLAfterKeptTail(data, closeBrace, lastEnd, trailingComma, items, separator)...)
+	if lastKept == len(members)-1 {
+		if len(items) > 0 {
+			splices = append(splices, appendTOMLAfterKeptTail(data, closeBrace, members[lastKept].end, trailingComma, items, separator)...)
 		}
+		return splices
+	}
+
+	if len(items) == 0 {
+		if !bytes.ContainsRune(data[members[lastKept].end:closeBrace], '#') {
+			end := members[len(members)-1].end
+			if trailingComma >= 0 {
+				end = trailingComma + 1
+			}
+			splices = append(splices, splice{start: members[lastKept].end, end: end})
+			return splices
+		}
+		cursor = members[lastKept].end
+		splices = append(splices, deleteTOMLCommaOnly(data, commas[lastKept], members[lastKept].end, members[lastKept+1].start, &cursor))
+		splices = append(splices, deleteTOMLMembersRange(data, members, commas, lastKept+1, len(members), closeBrace, cursor)...)
+		return splices
+	}
+
+	splices = append(splices, replaceRemovedTOMLTailWithItems(data, members, commas, lastKept+1, closeBrace, commas[lastKept]+1, items, separator)...)
+	return splices
+}
+
+func deleteTOMLMembersRange(data []byte, members []tomlInlineMember, commas []int, from, to, closeBrace, cursor int) []splice {
+	var splices []splice
+	for i := from; i < to; i++ {
+		limit := closeBrace
+		if i+1 < len(members) {
+			limit = members[i+1].start
+		}
+		splices = append(splices, deleteTOMLMemberWithOptionalComma(data, members[i].start, members[i].end, commas[i], limit, &cursor)...)
+	}
+	return splices
+}
+
+func replaceRemovedTOMLTailWithItems(data []byte, members []tomlInlineMember, commas []int, from, closeBrace, cursor int, items [][]byte, separator string) []splice {
+	lastIdx := len(members) - 1
+	splices := deleteTOMLMembersRange(data, members, commas, from, lastIdx, closeBrace, cursor)
+	lastMember := members[lastIdx]
+	splices = append(splices, splice{
+		start: lastMember.start,
+		end:   lastMember.end,
+		text:  bytes.Join(items, []byte(separator)),
+	})
+	if trailingComma := commas[lastIdx]; trailingComma >= 0 && bytes.ContainsRune(data[lastMember.end:trailingComma], '#') {
+		tailCursor := lastMember.end
+		splices = append(splices, deleteTOMLCommaOnly(data, trailingComma, tailCursor, closeBrace, &tailCursor))
 	}
 	return splices
 }
@@ -975,56 +1001,43 @@ func hasCommentBetweenTOMLMembers(data []byte, members []tomlInlineMember) bool 
 	return false
 }
 
-func removeTOMLLeadingRun(data []byte, openBrace int, members []tomlInlineMember, last int) []splice {
-	nextStart := members[last+1].start
-	comma := findTOMLComma(data, members[last].end, nextStart)
-	if comma < 0 || !bytes.ContainsRune(data[members[last].end:nextStart], '#') {
-		return []splice{{start: members[0].start, end: nextStart}}
+func deleteTOMLMemberWithOptionalComma(data []byte, memberStart, memberEnd, commaPos, maxEnd int, cursor *int) []splice {
+	if commaPos < 0 {
+		start, end := expandTOMLLineRemoval(data, memberStart, memberEnd, *cursor, maxEnd)
+		*cursor = end
+		return []splice{{start: start, end: end}}
 	}
-	start, end := expandTOMLLineRemoval(data, members[0].start, comma+1, openBrace+1, nextStart)
-	return []splice{{start: start, end: end}}
+	if !bytes.ContainsRune(data[memberEnd:commaPos], '#') {
+		start, end := expandTOMLLineRemoval(data, memberStart, commaPos+1, *cursor, maxEnd)
+		*cursor = end
+		return []splice{{start: start, end: end}}
+	}
+	mStart, mEnd := expandTOMLLineRemoval(data, memberStart, memberEnd, *cursor, commaPos)
+	*cursor = mEnd
+	cSplice := deleteTOMLCommaOnly(data, commaPos, *cursor, maxEnd, cursor)
+	return []splice{{start: mStart, end: mEnd}, cSplice}
 }
 
-func removeTOMLMiddleOrTailRun(data []byte, openBrace, closeBrace int, members []tomlInlineMember, first, last, trailingComma int, items [][]byte, separator string) ([]splice, bool) {
-	prevEnd := members[first-1].end
-	firstStart := members[first].start
-	lastEnd := members[last].end
-	isTail := last == len(members)-1
-	appending := len(items) > 0
-
-	if !bytes.ContainsRune(data[prevEnd:firstStart], '#') {
-		end := lastEnd
-		if isTail && !appending && trailingComma >= 0 && !bytes.ContainsRune(data[lastEnd:trailingComma], '#') {
-			end = trailingComma + 1
+func deleteTOMLCommaOnly(data []byte, commaPos, minStart, maxEnd int, cursor *int) splice {
+	if minStart < *cursor {
+		minStart = *cursor
+	}
+	lineStart := bytes.LastIndexByte(data[:commaPos], '\n') + 1
+	if lineStart >= minStart && strings.TrimSpace(string(data[lineStart:commaPos])) == "" {
+		after := commaPos + 1
+		for after < maxEnd && (data[after] == ' ' || data[after] == '\t') {
+			after++
 		}
-		return []splice{{start: prevEnd, end: end}}, false
-	}
-
-	if !isTail {
-		nextStart := members[last+1].start
-		comma := findTOMLComma(data, lastEnd, nextStart)
-		if comma < 0 || !bytes.ContainsRune(data[lastEnd:nextStart], '#') {
-			return []splice{{start: firstStart, end: nextStart}}, false
+		if after < maxEnd && data[after] == '\r' {
+			after++
 		}
-		start, end := expandTOMLLineRemoval(data, firstStart, comma+1, prevEnd, nextStart)
-		return []splice{{start: start, end: end}}, false
+		if after < maxEnd && data[after] == '\n' {
+			*cursor = after + 1
+			return splice{start: lineStart, end: after + 1}
+		}
 	}
-
-	if appending {
-		return []splice{{start: firstStart, end: lastEnd, text: bytes.Join(items, []byte(separator))}}, true
-	}
-
-	var splices []splice
-	if comma := findTOMLComma(data, prevEnd, firstStart); comma >= 0 {
-		splices = append(splices, splice{start: comma, end: comma + 1})
-	}
-	removeEnd := lastEnd
-	if trailingComma >= 0 && !bytes.ContainsRune(data[lastEnd:trailingComma], '#') {
-		removeEnd = trailingComma + 1
-	}
-	start, end := expandTOMLLineRemoval(data, firstStart, removeEnd, prevEnd, closeBrace)
-	splices = append(splices, splice{start: start, end: end})
-	return splices, false
+	*cursor = commaPos + 1
+	return splice{start: commaPos, end: commaPos + 1}
 }
 
 func appendTOMLAfterKeptTail(data []byte, closeBrace, lastEnd, trailingComma int, items [][]byte, separator string) []splice {

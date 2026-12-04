@@ -1219,3 +1219,421 @@ func TestValidateConfig(t *testing.T) {
 		t.Fatalf("ValidateConfig(unknown client) = (%q, %v), want (\"\", error)", gotPath, err)
 	}
 }
+
+// R3-B3: When project and global scopes start aliased to the same file,
+// splitting the alias between Prepare and Verify/Apply must fail cleanly
+// instead of skipping cross-scope checks and leaving a project entry behind.
+func TestSplitAliasBetweenPrepareAndApplyFailsCleanly(t *testing.T) {
+	splitProjectLink := func(t *testing.T, projectCodexLink, splitConfig string) {
+		t.Helper()
+		if err := os.Remove(projectCodexLink); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, splitConfig, "[mcp_servers.context7]\ncommand = \"npx\"\n")
+	}
+
+	t.Run("ScopeGlobal auto-promotion detects broken symlink before Verify and Apply", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+
+		globalCodexDir := filepath.Join(home, ".codex")
+		if err := os.MkdirAll(globalCodexDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		globalConfig := filepath.Join(globalCodexDir, "config.toml")
+		writeTestFile(t, globalConfig, "# shared global\n")
+
+		projectCodexLink := filepath.Join(project, ".codex")
+		if err := os.Symlink(globalCodexDir, projectCodexLink); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		prepared, err := manager.Prepare([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeGlobal on alias): %v", err)
+		}
+
+		splitConfig := filepath.Join(projectCodexLink, "config.toml")
+		splitProjectLink(t, projectCodexLink, splitConfig)
+
+		if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "alias changed") {
+			t.Fatalf("Verify() after splitting alias = %v, want alias changed error", err)
+		}
+		if err := prepared.Apply(); err == nil || !strings.Contains(err.Error(), "alias changed") {
+			t.Fatalf("Apply() after splitting alias = %v, want alias changed error", err)
+		}
+		if got := readTestFile(t, globalConfig); got != "# shared global\n" {
+			t.Fatalf("globalConfig modified despite broken alias:\n%s", got)
+		}
+	})
+
+	t.Run("ScopeGlobal already enabled still detects broken alias in Verify", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+
+		globalCodexDir := filepath.Join(home, ".codex")
+		if err := os.MkdirAll(globalCodexDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		globalConfig := filepath.Join(globalCodexDir, "config.toml")
+		writeTestFile(t, globalConfig, "[mcp_servers.context7]\ncommand = \"npx\"\n")
+
+		projectCodexLink := filepath.Join(project, ".codex")
+		if err := os.Symlink(globalCodexDir, projectCodexLink); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		prepared, err := manager.Prepare([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}})
+		if err != nil {
+			t.Fatalf("Prepare(noop ScopeGlobal on alias): %v", err)
+		}
+		if len(prepared.TargetPaths()) != 1 {
+			t.Fatalf("TargetPaths() = %v, want 1", prepared.TargetPaths())
+		}
+
+		splitConfig := filepath.Join(projectCodexLink, "config.toml")
+		splitProjectLink(t, projectCodexLink, splitConfig)
+
+		if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "alias changed") {
+			t.Fatalf("Verify() after splitting noop alias = %v, want alias changed error", err)
+		}
+	})
+
+	t.Run("ScopeProject mutual exclusion detects broken alias before write", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+
+		globalCodexDir := filepath.Join(home, ".codex")
+		if err := os.MkdirAll(globalCodexDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		globalConfig := filepath.Join(globalCodexDir, "config.toml")
+		writeTestFile(t, globalConfig, "# shared global\n")
+
+		projectCodexLink := filepath.Join(project, ".codex")
+		if err := os.Symlink(globalCodexDir, projectCodexLink); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		manager.beforeWrite = func(string) {
+			if err := os.Remove(projectCodexLink); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(projectCodexLink, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeProject, Enabled: true}})
+		if err == nil || !strings.Contains(err.Error(), "alias changed") {
+			t.Fatalf("Apply(ScopeProject) after breaking alias beforeWrite = %v, want alias changed error", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(projectCodexLink, "config.toml")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("split project config unexpectedly written: %v", statErr)
+		}
+		if got := readTestFile(t, globalConfig); got != "# shared global\n" {
+			t.Fatalf("globalConfig modified despite broken alias:\n%s", got)
+		}
+	})
+}
+
+// R3-B4: Repointing a secondary unused alias pathB after the primary
+// resolvedPath was written via alias A must not abort rollback when a later
+// write fails.
+func TestRollbackSucceedsWhenSecondaryAliasRepointedAfterWrite(t *testing.T) {
+	project := t.TempDir()
+	home := t.TempDir()
+
+	globalCodexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(globalCodexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	globalConfig := filepath.Join(globalCodexDir, "config.toml")
+	originalCodex := "# shared original\n"
+	writeTestFile(t, globalConfig, originalCodex)
+
+	projectCodexLink := filepath.Join(project, ".codex")
+	if err := os.Symlink(globalCodexDir, projectCodexLink); err != nil {
+		t.Fatal(err)
+	}
+
+	otherCodexDir := filepath.Join(t.TempDir(), ".codex-other")
+	if err := os.MkdirAll(otherCodexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherConfig := filepath.Join(otherCodexDir, "config.toml")
+	writeTestFile(t, otherConfig, "# other untouched\n")
+
+	manager := testDualScopeManager(project, home, map[string]Server{
+		"alpha": {Name: "alpha", Transport: TransportStdio, Command: "alpha-bin"},
+		"beta":  {Name: "beta", Transport: TransportStdio, Command: "beta-bin"},
+	})
+	manager.writeFile = func(path string, data []byte, mode os.FileMode) error {
+		if strings.HasSuffix(path, ".mcp.json") {
+			// Primary Codex file (globalConfig) has already been written; now
+			// repoint the secondary alias (<project>/.codex) as the later write fails.
+			if err := os.Remove(projectCodexLink); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(otherCodexDir, projectCodexLink); err != nil {
+				t.Fatal(err)
+			}
+			return errors.New("injected claude write failure")
+		}
+		return testDefaultWriteFile(path, data, mode)
+	}
+
+	err := manager.Apply([]Operation{
+		{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: true},
+		{Server: "beta", Client: client.Codex, Scope: ScopeProject, Enabled: true},
+		{Server: "alpha", Client: client.Claude, Scope: ScopeProject, Enabled: true},
+	})
+	if err == nil || !strings.Contains(err.Error(), "injected claude write failure") {
+		t.Fatalf("Apply() error = %v, want injected claude write failure", err)
+	}
+	if strings.Contains(err.Error(), "refuse to overwrite concurrently changed config during rollback") {
+		t.Fatalf("rollback aborted due to secondary alias drift: %v", err)
+	}
+	if got := readTestFile(t, globalConfig); got != originalCodex {
+		t.Fatalf("globalConfig was not rolled back:\ngot:\n%s\nwant:\n%s", got, originalCodex)
+	}
+	if got := readTestFile(t, otherConfig); got != "# other untouched\n" {
+		t.Fatalf("repointed otherConfig was modified:\n%s", got)
+	}
+}
+
+func testDefaultWriteFile(path string, data []byte, mode os.FileMode) error {
+	return NewManager("", Catalog{}, client.DefaultRegistry()).writeFile(path, data, mode)
+}
+
+// R3-S3: First-time creation via case-only aliases (config.toml vs CONFIG.toml)
+// on a case-insensitive volume must verify and apply cleanly without failing
+// exact-string comparison against the uncreated leaf casing.
+func TestCaseOnlyAliasFirstTimeCreationVerifyAndApply(t *testing.T) {
+	base := t.TempDir()
+	if !isCaseInsensitiveDir(t, base) {
+		t.Skip("filesystem is case-sensitive")
+	}
+
+	project := filepath.Join(base, "Project")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	upperClient := client.ID("codex-upper")
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		upperClient: {
+			ProjectMCPFile:   ".codex/CONFIG.toml",
+			ProjectMCPFormat: client.MCPCodexTOML,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	manager := NewManager(project, Catalog{Servers: map[string]Server{
+		"alpha": {Name: "alpha", Transport: TransportStdio, Command: "alpha-bin"},
+		"beta":  {Name: "beta", Transport: TransportStdio, Command: "beta-bin"},
+	}}, registry)
+
+	prepared, err := manager.Prepare([]Operation{
+		{Server: "alpha", Client: client.Codex, Scope: ScopeProject, Enabled: true},
+		{Server: "beta", Client: upperClient, Scope: ScopeProject, Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("Prepare(case-only first-time aliases): %v", err)
+	}
+	if len(prepared.TargetPaths()) != 1 {
+		t.Fatalf("TargetPaths() = %v, want 1 merged plan", prepared.TargetPaths())
+	}
+	if err := prepared.Verify(); err != nil {
+		t.Fatalf("Verify(case-only first-time aliases): %v", err)
+	}
+	if err := prepared.Apply(); err != nil {
+		t.Fatalf("Apply(case-only first-time aliases): %v", err)
+	}
+
+	for _, name := range []string{"alpha", "beta"} {
+		if state, err := manager.StateAt(name, client.Codex, ScopeProject); err != nil || state != StateEnabled {
+			t.Fatalf("%s state = %q, %v; want enabled", name, state, err)
+		}
+	}
+
+	// Verify rollback of newly-created case-only alias file also succeeds cleanly.
+	if err := prepared.Rollback(); err != nil {
+		t.Fatalf("Rollback(case-only first-time aliases): %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(project, ".codex", "config.toml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("config still exists after rollback: %v", statErr)
+	}
+
+	// Verify symlink repointing on the case-only alias between Prepare and Verify is still caught.
+	prepared2, err := manager.Prepare([]Operation{
+		{Server: "alpha", Client: client.Codex, Scope: ScopeProject, Enabled: true},
+		{Server: "beta", Client: upperClient, Scope: ScopeProject, Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("Prepare(second case-only batch): %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(project, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	decoy := filepath.Join(t.TempDir(), "decoy.toml")
+	if err := os.Symlink(decoy, filepath.Join(project, ".codex", "CONFIG.toml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared2.Verify(); err == nil || !strings.Contains(err.Error(), "now leads to") {
+		t.Fatalf("Verify(repointed case-only symlink) = %v, want target drift error", err)
+	}
+}
+
+// R3-S5: Commented TOML inline mcp_servers deletions must not emit overlapping
+// splices, leave stray commas before/after comments, or swallow comments inside
+// multi-member deleted runs.
+func TestCodexTOMLInlineTableCommentedDeletions(t *testing.T) {
+	servers := map[string]Server{
+		"alpha":  {Name: "alpha", Transport: TransportStdio, Command: "alpha-bin"},
+		"beta":   {Name: "beta", Transport: TransportStdio, Command: "beta-bin"},
+		"gamma":  {Name: "gamma", Transport: TransportStdio, Command: "gamma-bin"},
+		"keep":   {Name: "keep", Transport: TransportStdio, Command: "keep-bin"},
+		"keep2":  {Name: "keep2", Transport: TransportStdio, Command: "keep2-bin"},
+		"added":  {Name: "added", Transport: TransportStdio, Command: "added-bin"},
+		"added2": {Name: "added2", Transport: TransportStdio, Command: "added2-bin"},
+	}
+
+	assertValidServers := func(t *testing.T, content string, wantServers []string, wantComments []string) {
+		t.Helper()
+		var decoded map[string]any
+		if _, err := burnttoml.Decode(content, &decoded); err != nil {
+			t.Fatalf("rendered TOML invalid: %v\n%s", err, content)
+		}
+		gotServers, _ := decoded["mcp_servers"].(map[string]any)
+		if len(gotServers) != len(wantServers) {
+			t.Fatalf("mcp_servers keys = %#v, want %v\n%s", gotServers, wantServers, content)
+		}
+		for _, name := range wantServers {
+			if _, ok := gotServers[name]; !ok {
+				t.Fatalf("missing expected server %q in:\n%s", name, content)
+			}
+		}
+		for _, comment := range wantComments {
+			if !strings.Contains(content, comment) {
+				t.Fatalf("lost comment %q in:\n%s", comment, content)
+			}
+		}
+	}
+
+	t.Run("(a) kept==0 with comment between 2 deleted members", func(t *testing.T) {
+		home := t.TempDir()
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		writeTestFile(t, codexPath, "mcp_servers = {\n  alpha = { command = \"alpha-bin\" },\n  # between alpha and beta\n  beta = { command = \"beta-bin\" },\n}\n")
+
+		manager := testDualScopeManager("", home, servers)
+		if err := manager.Apply([]Operation{
+			{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+			{Server: "beta", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+		}); err != nil {
+			t.Fatalf("disable all commented inline members: %v", err)
+		}
+		assertValidServers(t, readTestFile(t, codexPath), nil, []string{"# between alpha and beta"})
+	})
+
+	t.Run("(b) 1 member with comment before trailing comma", func(t *testing.T) {
+		home := t.TempDir()
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		writeTestFile(t, codexPath, "mcp_servers = {\n  alpha = { command = \"alpha-bin\" } # comment before comma\n  ,\n}\n")
+
+		manager := testDualScopeManager("", home, servers)
+		if err := manager.Apply([]Operation{
+			{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+		}); err != nil {
+			t.Fatalf("disable member with comment before trailing comma: %v", err)
+		}
+		got := readTestFile(t, codexPath)
+		assertValidServers(t, got, nil, []string{"# comment before comma"})
+		if strings.Contains(got, ",") {
+			t.Fatalf("stray comma left behind:\n%s", got)
+		}
+	})
+
+	t.Run("(c) multi-member contiguous run with internal comment", func(t *testing.T) {
+		home := t.TempDir()
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		writeTestFile(t, codexPath, "mcp_servers = {\n  keep = { command = \"keep-bin\" },\n  alpha = { command = \"alpha-bin\" },\n  # inside deleted run\n  beta = { command = \"beta-bin\" },\n}\n")
+
+		manager := testDualScopeManager("", home, servers)
+		if err := manager.Apply([]Operation{
+			{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+			{Server: "beta", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+		}); err != nil {
+			t.Fatalf("disable contiguous tail run with internal comment: %v", err)
+		}
+		assertValidServers(t, readTestFile(t, codexPath), []string{"keep"}, []string{"# inside deleted run"})
+	})
+
+	t.Run("(c2) middle multi-member contiguous run with internal comment", func(t *testing.T) {
+		home := t.TempDir()
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		writeTestFile(t, codexPath, "mcp_servers = {\n  keep = { command = \"keep-bin\" },\n  alpha = { command = \"alpha-bin\" },\n  # middle run comment\n  beta = { command = \"beta-bin\" },\n  keep2 = { command = \"keep2-bin\" },\n}\n")
+
+		manager := testDualScopeManager("", home, servers)
+		if err := manager.Apply([]Operation{
+			{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+			{Server: "beta", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+		}); err != nil {
+			t.Fatalf("disable contiguous middle run with internal comment: %v", err)
+		}
+		assertValidServers(t, readTestFile(t, codexPath), []string{"keep", "keep2"}, []string{"# middle run comment"})
+	})
+
+	t.Run("(d) mixed add and remove with comments", func(t *testing.T) {
+		home := t.TempDir()
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		writeTestFile(t, codexPath, "mcp_servers = {\n  # header\n  alpha = { command = \"alpha-bin\" } # alpha comment\n  ,\n  keep = { command = \"keep-bin\" },\n  # before beta\n  beta = { command = \"beta-bin\" },\n  # between beta and gamma\n  gamma = { command = \"gamma-bin\" } # before trailing comma\n  ,\n}\n")
+
+		manager := testDualScopeManager("", home, servers)
+		if err := manager.Apply([]Operation{
+			{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+			{Server: "beta", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+			{Server: "gamma", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+			{Server: "added", Client: client.Codex, Scope: ScopeGlobal, Enabled: true},
+			{Server: "added2", Client: client.Codex, Scope: ScopeGlobal, Enabled: true},
+		}); err != nil {
+			t.Fatalf("mixed add/remove with comments: %v", err)
+		}
+		assertValidServers(
+			t,
+			readTestFile(t, codexPath),
+			[]string{"keep", "added", "added2"},
+			[]string{"# header", "# alpha comment", "# before beta", "# between beta and gamma", "# before trailing comma"},
+		)
+	})
+
+	t.Run("(d2) replace all deleted commented members with new item", func(t *testing.T) {
+		home := t.TempDir()
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		writeTestFile(t, codexPath, "mcp_servers = {\n  alpha = { command = \"alpha-bin\" },\n  # keep comment\n  beta = { command = \"beta-bin\" } # before trailing comma\n  ,\n}\n")
+
+		manager := testDualScopeManager("", home, servers)
+		if err := manager.Apply([]Operation{
+			{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+			{Server: "beta", Client: client.Codex, Scope: ScopeGlobal, Enabled: false},
+			{Server: "added", Client: client.Codex, Scope: ScopeGlobal, Enabled: true},
+		}); err != nil {
+			t.Fatalf("replace all deleted commented members: %v", err)
+		}
+		assertValidServers(
+			t,
+			readTestFile(t, codexPath),
+			[]string{"added"},
+			[]string{"# keep comment", "# before trailing comma"},
+		)
+	})
+}

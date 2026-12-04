@@ -9,21 +9,50 @@ import (
 	"github.com/est7/skills-switch-tui/internal/atomicfile"
 )
 
-func expectPlanState(plan *filePlan, exists bool, data []byte, mode os.FileMode) error {
-	paths := plan.requestedPaths
-	if len(paths) == 0 && plan.requestedPath != "" {
-		paths = []string{plan.requestedPath}
+func verifyTargetCanonical(path, expectedCanonical, expectedResolved string) (string, error) {
+	resolved, err := atomicfile.Resolve(path)
+	if err != nil {
+		return "", err
 	}
-	for _, reqPath := range paths {
-		resolved, err := atomicfile.Resolve(reqPath)
+	resolvedCanonical, err := atomicfile.CanonicalPath(resolved)
+	if err != nil {
+		return "", err
+	}
+	if resolvedCanonical != expectedCanonical {
+		return "", fmt.Errorf("%s now leads to %s, not %s", path, resolved, expectedResolved)
+	}
+	return resolved, nil
+}
+
+func expectPlanState(plan *filePlan, exists bool, data []byte, mode os.FileMode, verifyAllRequested bool) error {
+	planCanonical := plan.canonicalPath
+	if planCanonical == "" {
+		var err error
+		planCanonical, err = atomicfile.CanonicalPath(plan.resolvedPath)
 		if err != nil {
 			return err
 		}
-		if resolved != plan.resolvedPath {
-			return fmt.Errorf("%s now leads to %s, not %s", reqPath, resolved, plan.resolvedPath)
+	}
+	if verifyAllRequested {
+		paths := plan.requestedPaths
+		if len(paths) == 0 && plan.requestedPath != "" {
+			paths = []string{plan.requestedPath}
+		}
+		for _, reqPath := range paths {
+			if _, err := verifyTargetCanonical(reqPath, planCanonical, plan.resolvedPath); err != nil {
+				return err
+			}
+		}
+	} else if plan.requestedPath != "" {
+		if _, err := verifyTargetCanonical(plan.requestedPath, planCanonical, plan.resolvedPath); err != nil {
+			return err
 		}
 	}
-	current, currentExists, currentMode, err := atomicfile.Read(plan.resolvedPath)
+	primaryResolved, err := verifyTargetCanonical(plan.resolvedPath, planCanonical, plan.resolvedPath)
+	if err != nil {
+		return err
+	}
+	current, currentExists, currentMode, err := atomicfile.Read(primaryResolved)
 	switch {
 	case err != nil:
 		return err
@@ -41,7 +70,7 @@ func verifyUnchanged(plan *filePlan) error {
 	if !plan.changed && !plan.verifyOnly {
 		return nil
 	}
-	if err := expectPlanState(plan, plan.existed, plan.original, plan.originalMode); err != nil {
+	if err := expectPlanState(plan, plan.existed, plan.original, plan.originalMode, true); err != nil {
 		return fmt.Errorf("MCP config changed during operation: %s: %w", plan.requestedPath, err)
 	}
 	return nil
@@ -54,7 +83,7 @@ func rollbackPlans(plans []*filePlan) error {
 		if plan.rolledBack {
 			continue
 		}
-		if err := expectPlanState(plan, true, plan.result, plan.writtenMode); err != nil {
+		if err := expectPlanState(plan, true, plan.result, plan.writtenMode, false); err != nil {
 			rollbackErrors = append(rollbackErrors, fmt.Errorf("refuse to overwrite concurrently changed config during rollback: %s: %w", plan.requestedPath, err))
 			continue
 		}

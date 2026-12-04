@@ -311,6 +311,12 @@ type filePlan struct {
 	rolledBack     bool
 }
 
+type aliasInvariant struct {
+	projectPath string
+	globalPath  string
+	canonical   string
+}
+
 // PreparedApply is a validated, lock-free two-phase transaction over one or more
 // MCP config files. Callers orchestrating across subsystems acquire
 // filelock.WithExclusiveSet over the union of TargetPathsForOps before calling
@@ -318,6 +324,7 @@ type filePlan struct {
 type PreparedApply struct {
 	plans          []*filePlan
 	committed      []*filePlan
+	aliases        []aliasInvariant
 	applied        bool
 	catalogPath    string
 	enabledServers []string
@@ -370,14 +377,41 @@ func (p *PreparedApply) verifyCatalog() error {
 	return nil
 }
 
+func (p *PreparedApply) verifyAliases() error {
+	if p == nil || len(p.aliases) == 0 {
+		return nil
+	}
+	for _, alias := range p.aliases {
+		projCanon, err := atomicfile.CanonicalPath(alias.projectPath)
+		if err != nil {
+			return fmt.Errorf("MCP config alias changed during operation: %s: %w", alias.projectPath, err)
+		}
+		if projCanon != alias.canonical {
+			return fmt.Errorf("MCP config alias changed during operation: %s now leads to %s, not %s", alias.projectPath, projCanon, alias.canonical)
+		}
+		globCanon, err := atomicfile.CanonicalPath(alias.globalPath)
+		if err != nil {
+			return fmt.Errorf("MCP config alias changed during operation: %s: %w", alias.globalPath, err)
+		}
+		if globCanon != alias.canonical {
+			return fmt.Errorf("MCP config alias changed during operation: %s now leads to %s, not %s", alias.globalPath, globCanon, alias.canonical)
+		}
+	}
+	return nil
+}
+
 // Verify checks that every file participating in this prepared transaction
 // still has the exact target, bytes, and permissions observed during Prepare,
+// that aliased project/global scopes remain pointed at the same canonical file,
 // and that every enabled server still exists in the live catalog on disk.
 func (p *PreparedApply) Verify() error {
 	if p == nil {
 		return nil
 	}
 	if err := p.verifyCatalog(); err != nil {
+		return err
+	}
+	if err := p.verifyAliases(); err != nil {
 		return err
 	}
 	for _, plan := range p.plans {
@@ -414,6 +448,13 @@ func (p *PreparedApply) Apply() error {
 			p.beforeWrite(plan.requestedPath)
 		}
 		if err := p.verifyCatalog(); err != nil {
+			rollbackErr := p.Rollback()
+			if rollbackErr != nil {
+				return errors.Join(err, rollbackErr)
+			}
+			return err
+		}
+		if err := p.verifyAliases(); err != nil {
 			rollbackErr := p.Rollback()
 			if rollbackErr != nil {
 				return errors.Join(err, rollbackErr)
@@ -607,6 +648,19 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 
 	enabledSet := make(map[string]struct{})
 	plans := make(map[string]*filePlan)
+	var aliases []aliasInvariant
+	addAlias := func(projectPath, globalPath, canonical string) {
+		for _, existing := range aliases {
+			if existing.projectPath == projectPath && existing.globalPath == globalPath {
+				return
+			}
+		}
+		aliases = append(aliases, aliasInvariant{
+			projectPath: projectPath,
+			globalPath:  globalPath,
+			canonical:   canonical,
+		})
+	}
 	for _, operation := range ordered {
 		server, ok := liveCatalog.Server(operation.Server)
 		if !ok {
@@ -631,7 +685,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 			globalOp, hasGlobalOp := unique[opKey(ScopeGlobal, operation.Client, operation.Server)]
 			globalDisabledInBatch := hasGlobalOp && !globalOp.Enabled
 			if !globalDisabledInBatch {
-				conflict, err := m.checkGlobalMutualExclusion(operation, server, plans)
+				conflict, err := m.checkGlobalMutualExclusion(operation, server, plans, addAlias)
 				if err != nil {
 					return nil, err
 				}
@@ -678,7 +732,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		// an identical catalog-managed entry from the current project's config
 		// while leaving user-owned project overrides untouched.
 		if operation.Scope == ScopeGlobal && operation.Enabled && m.SupportsScope(operation.Client, ScopeProject) {
-			if err := m.planAutoPromotion(operation, server, plan.canonicalPath, plans); err != nil {
+			if err := m.planAutoPromotion(operation, server, path, plan.canonicalPath, plans, addAlias); err != nil {
 				return nil, err
 			}
 		}
@@ -714,6 +768,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 
 	prepared := &PreparedApply{
 		plans:          orderedPlans,
+		aliases:        aliases,
 		catalogPath:    m.catalog.Path,
 		enabledServers: enabledServers,
 		beforeWrite:    m.beforeWrite,
@@ -725,7 +780,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 	return prepared, nil
 }
 
-func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, plans map[string]*filePlan) (*Conflict, error) {
+func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) (*Conflict, error) {
 	globalPath, globalFormat, err := m.TargetFile(operation.Client, ScopeGlobal)
 	if err != nil {
 		return nil, nil
@@ -747,6 +802,7 @@ func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, 
 		return nil, fmt.Errorf("resolve MCP config %s: %w", globalPath, err)
 	}
 	if projectCanonical == globalCanonical {
+		addAlias(projectPath, globalPath, projectCanonical)
 		return nil, nil
 	}
 	globalPlan, err := loadPlan(globalPath, globalFormat, defaultGlobalFileMode, plans)
@@ -770,7 +826,7 @@ func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, 
 	return nil, nil
 }
 
-func (m Manager) planAutoPromotion(operation Operation, server Server, globalCanonical string, plans map[string]*filePlan) error {
+func (m Manager) planAutoPromotion(operation Operation, server Server, globalPath, globalCanonical string, plans map[string]*filePlan, addAlias func(string, string, string)) error {
 	projectPath, projectFormat, err := m.TargetFile(operation.Client, ScopeProject)
 	if err != nil {
 		return nil
@@ -784,6 +840,7 @@ func (m Manager) planAutoPromotion(operation Operation, server Server, globalCan
 		return fmt.Errorf("resolve MCP config %s: %w", projectPath, err)
 	}
 	if projectCanonical == globalCanonical {
+		addAlias(projectPath, globalPath, globalCanonical)
 		return nil
 	}
 	defaultMode, err := m.defaultModeForTarget(ScopeProject, projectPath)
