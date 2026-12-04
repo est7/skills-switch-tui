@@ -30,11 +30,24 @@ type skillClientKey struct {
 }
 
 type mcpStateKey struct {
+	scope  mcp.Scope
+	server string
+	client client.ID
+}
+
+type mcpServerClientKey struct {
 	server string
 	client client.ID
 }
 
 type userResourceStateKey struct {
+	scope    userresource.Scope
+	kind     userresource.Kind
+	resource string
+	client   client.ID
+}
+
+type userResourceClientKey struct {
 	kind     userresource.Kind
 	resource string
 	client   client.ID
@@ -60,6 +73,14 @@ var cachedSkillScopes = [...]struct {
 }{
 	{scope: projection.ScopeProject, capability: client.CapabilityProjectSkills},
 	{scope: projection.ScopeGlobal, capability: client.CapabilityGlobalSkills},
+}
+
+var cachedMCPScopes = [...]struct {
+	scope      mcp.Scope
+	capability client.Capability
+}{
+	{scope: mcp.ScopeProject, capability: client.CapabilityProjectMCP},
+	{scope: mcp.ScopeGlobal, capability: client.CapabilityGlobalMCP},
 }
 
 func (m *Model) rebuildStateCache() {
@@ -164,35 +185,40 @@ func (m *Model) sharedSkillClients(clientID client.ID) []client.ID {
 }
 
 func (m *Model) refreshMCPStates(names []string, clients []client.ID) {
-	touched := make(map[mcpStateKey]struct{}, len(names)*len(clients))
+	touched := make(map[mcpServerClientKey]struct{}, len(names)*len(clients))
 	for _, name := range names {
 		for _, clientID := range clients {
-			touched[mcpStateKey{server: name, client: clientID}] = struct{}{}
+			touched[mcpServerClientKey{server: name, client: clientID}] = struct{}{}
 		}
 	}
 	m.refreshMCPKeys(touched)
 }
 
 func (m *Model) refreshMCPOperationStates(operations []mcp.Operation) {
-	touched := make(map[mcpStateKey]struct{}, len(operations))
+	touched := make(map[mcpServerClientKey]struct{}, len(operations))
 	for _, operation := range operations {
-		touched[mcpStateKey{server: operation.Server, client: operation.Client}] = struct{}{}
+		touched[mcpServerClientKey{server: operation.Server, client: operation.Client}] = struct{}{}
 	}
 	m.refreshMCPKeys(touched)
 }
 
-func (m *Model) refreshMCPKeys(touched map[mcpStateKey]struct{}) {
+func (m *Model) refreshMCPKeys(touched map[mcpServerClientKey]struct{}) {
 	for key := range touched {
-		state, err := m.mcpManager.State(key.server, key.client)
-		m.stateCache.mcp[key] = cachedState[mcp.State]{value: state, err: err}
+		for _, cachedScope := range cachedMCPScopes {
+			if !m.catalog.Clients.Supports(key.client, cachedScope.capability) {
+				continue
+			}
+			state, err := m.mcpManager.StateAt(key.server, key.client, cachedScope.scope)
+			m.stateCache.mcp[mcpStateKey{scope: cachedScope.scope, server: key.server, client: key.client}] = cachedState[mcp.State]{value: state, err: err}
+		}
 	}
 }
 
 func (m *Model) refreshUserResourceStates(resources []userresource.Resource, clients []client.ID) {
-	touched := make(map[userResourceStateKey]userresource.Resource, len(resources)*len(clients))
+	touched := make(map[userResourceClientKey]userresource.Resource, len(resources)*len(clients))
 	for _, resource := range resources {
 		for _, clientID := range clients {
-			key := userResourceStateKey{kind: resource.Kind, resource: resource.ID, client: clientID}
+			key := userResourceClientKey{kind: resource.Kind, resource: resource.ID, client: clientID}
 			touched[key] = resource
 		}
 	}
@@ -200,19 +226,33 @@ func (m *Model) refreshUserResourceStates(resources []userresource.Resource, cli
 }
 
 func (m *Model) refreshUserResourceOperationStates(operations []userresource.Operation) {
-	touched := make(map[userResourceStateKey]userresource.Resource, len(operations))
+	touched := make(map[userResourceClientKey]userresource.Resource, len(operations))
 	for _, operation := range operations {
-		key := userResourceStateKey{kind: operation.Resource.Kind, resource: operation.Resource.ID, client: operation.Client}
+		key := userResourceClientKey{kind: operation.Resource.Kind, resource: operation.Resource.ID, client: operation.Client}
 		touched[key] = operation.Resource
 	}
 	m.refreshUserResourceKeys(touched)
 }
 
-func (m *Model) refreshUserResourceKeys(touched map[userResourceStateKey]userresource.Resource) {
+func (m *Model) refreshUserResourceKeys(touched map[userResourceClientKey]userresource.Resource) {
 	for key, resource := range touched {
+		descriptor, err := userresource.Describe(resource.Kind)
+		if err != nil {
+			continue
+		}
 		manager := m.userResourceSets[resource.Kind].Manager
-		state, err := manager.State(resource, key.client)
-		m.stateCache.userResource[key] = cachedState[userresource.State]{value: state, err: err}
+		for _, scopeTarget := range descriptor.Scopes {
+			if !m.catalog.Clients.Supports(key.client, scopeTarget.Capability) {
+				continue
+			}
+			state, stateErr := manager.StateAt(resource, key.client, scopeTarget.Scope)
+			m.stateCache.userResource[userResourceStateKey{
+				scope:    scopeTarget.Scope,
+				kind:     key.kind,
+				resource: key.resource,
+				client:   key.client,
+			}] = cachedState[userresource.State]{value: state, err: stateErr}
+		}
 	}
 }
 
@@ -256,17 +296,18 @@ func (m Model) skillState(skill catalog.Skill, clientID catalog.Client) (project
 }
 
 func (m Model) mcpState(name string, clientID catalog.Client) (mcp.State, error) {
-	state, ok := m.stateCache.mcp[mcpStateKey{server: name, client: clientID}]
+	state, ok := m.stateCache.mcp[mcpStateKey{scope: m.mcpScope, server: name, client: clientID}]
 	if !ok {
-		return "", fmt.Errorf("MCP state cache missing server %s for client %s", name, clientID)
+		return "", fmt.Errorf("MCP state cache missing server %s for client %s at %s scope", name, clientID, m.mcpScope)
 	}
 	return state.value, state.err
 }
 
 func (m Model) userResourceState(resource userresource.Resource, clientID catalog.Client) (userresource.State, error) {
-	state, ok := m.stateCache.userResource[userResourceStateKey{kind: resource.Kind, resource: resource.ID, client: clientID}]
+	scope := m.userResourceScope(resource.Kind)
+	state, ok := m.stateCache.userResource[userResourceStateKey{scope: scope, kind: resource.Kind, resource: resource.ID, client: clientID}]
 	if !ok {
-		return "", fmt.Errorf("user resource state cache missing %s %s for client %s", resource.Kind, resource.ID, clientID)
+		return "", fmt.Errorf("user resource state cache missing %s %s for client %s at %s scope", resource.Kind, resource.ID, clientID, scope)
 	}
 	return state.value, state.err
 }

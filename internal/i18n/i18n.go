@@ -132,10 +132,17 @@ const (
 	SourceAddShort                 Key = "source_add_short"
 	SourceRemoveShort              Key = "source_remove_short"
 	SourceRemoved                  Key = "source_removed"
-	MCPCommandShort                Key = "mcp_command_short"
-	MCPListShort                   Key = "mcp_list_short"
-	MCPEnableShort                 Key = "mcp_enable_short"
-	MCPDisableShort                Key = "mcp_disable_short"
+	MCPCommandShort                  Key = "mcp_command_short"
+	MCPListShort                     Key = "mcp_list_short"
+	MCPEnableShort                   Key = "mcp_enable_short"
+	MCPDisableShort                  Key = "mcp_disable_short"
+	MCPScopeFlag                     Key = "mcp_scope_flag"
+	MCPScopeSelected                 Key = "mcp_scope_selected"
+	ResourceScopeFlag                Key = "resource_scope_flag"
+	ResourceScopeSelected            Key = "resource_scope_selected"
+	MultiScopeResourceListShort      Key = "multi_scope_resource_list_short"
+	MultiScopeResourceEnableShort    Key = "multi_scope_resource_enable_short"
+	MultiScopeResourceDisableShort   Key = "multi_scope_resource_disable_short"
 	PromptCommandShort             Key = "prompt_command_short"
 	PromptListShort                Key = "prompt_list_short"
 	PromptEnableShort              Key = "prompt_enable_short"
@@ -496,10 +503,17 @@ var messages = map[Language]map[Key]string{
 		SourceAddShort:                 "Add a vendor repository as a git submodule",
 		SourceRemoveShort:              "Remove a clean vendor submodule and its catalog policy",
 		SourceRemoved:                  "removed source %s\n",
-		MCPCommandShort:                "Manage project-level MCP servers",
-		MCPListShort:                   "List MCP servers and project state",
-		MCPEnableShort:                 "Enable an MCP server for project clients",
-		MCPDisableShort:                "Disable an MCP server for project clients",
+		MCPCommandShort:                "Manage project and user-global MCP servers",
+		MCPListShort:                   "List MCP servers and projection state",
+		MCPEnableShort:                 "Enable an MCP server in one projection scope",
+		MCPDisableShort:                "Disable an MCP server in one projection scope",
+		MCPScopeFlag:                   "projection scope: project or global",
+		MCPScopeSelected:               "MCP scope: %s",
+		ResourceScopeFlag:              "projection scope: project or global",
+		ResourceScopeSelected:          "%[1]s scope: %[2]s",
+		MultiScopeResourceListShort:    "List resources and client state in one projection scope",
+		MultiScopeResourceEnableShort:  "Enable a resource in one projection scope for selected clients",
+		MultiScopeResourceDisableShort: "Disable a resource in one projection scope for selected clients",
 		PromptCommandShort:             "Manage user-global system prompt files",
 		PromptListShort:                "List system prompt groups and user-global state",
 		PromptEnableShort:              "Enable a system prompt group for its user-global client",
@@ -509,9 +523,9 @@ var messages = map[Language]map[Key]string{
 		BuildingPrompt:                 "Building %s…",
 		PromptBuildFailed:              "Prompt build failed",
 		PromptBuildUnavailable:         "%s uses tree projection and does not need a build",
-		CommandsCommandShort:           "Manage project command files",
+		CommandsCommandShort:           "Manage project and user-global command files",
 		HooksCommandShort:              "Manage project hook files, hook bundles, policy, and audit",
-		AgentsCommandShort:             "Manage user-global agent files",
+		AgentsCommandShort:             "Manage user-global and project agent files",
 		OutputStylesCommandShort:       "Manage user-global output style files",
 		ProjectResourceListShort:       "List project resources and client state",
 		ProjectResourceEnableShort:     "Enable a project resource for selected clients",
@@ -854,10 +868,17 @@ var messages = map[Language]map[Key]string{
 		SourceAddShort:                 "将 vendor 仓库添加为 Git submodule",
 		SourceRemoveShort:              "移除干净的 vendor submodule 及其目录策略",
 		SourceRemoved:                  "已移除来源 %s\n",
-		MCPCommandShort:                "管理项目级 MCP servers",
-		MCPListShort:                   "列出 MCP servers 及项目状态",
-		MCPEnableShort:                 "为项目客户端启用一个 MCP server",
-		MCPDisableShort:                "为项目客户端停用一个 MCP server",
+		MCPCommandShort:                "管理项目级和用户级 MCP servers",
+		MCPListShort:                   "列出 MCP servers 及投影状态",
+		MCPEnableShort:                 "在一个投影作用域启用 MCP server",
+		MCPDisableShort:                "在一个投影作用域停用 MCP server",
+		MCPScopeFlag:                   "投影作用域：project 或 global",
+		MCPScopeSelected:               "MCP 作用域：%s",
+		ResourceScopeFlag:              "投影作用域：project 或 global",
+		ResourceScopeSelected:          "%[1]s 作用域：%[2]s",
+		MultiScopeResourceListShort:    "列出指定投影作用域内的资源及客户端状态",
+		MultiScopeResourceEnableShort:  "在指定投影作用域内为选定客户端启用资源",
+		MultiScopeResourceDisableShort: "在指定投影作用域内为选定客户端停用资源",
 		PromptCommandShort:             "管理用户级系统提示词文件",
 		PromptListShort:                "列出系统提示词组及用户级状态",
 		PromptEnableShort:              "为对应用户级客户端启用系统提示词组",
@@ -867,9 +888,9 @@ var messages = map[Language]map[Key]string{
 		BuildingPrompt:                 "正在构建 %s…",
 		PromptBuildFailed:              "提示词构建失败",
 		PromptBuildUnavailable:         "%s 使用 tree 投影，不需要构建",
-		CommandsCommandShort:           "管理项目级命令文件",
+		CommandsCommandShort:           "管理项目级和用户级命令文件",
 		HooksCommandShort:              "管理项目级 Hook 文件、Hook bundle、策略和审计",
-		AgentsCommandShort:             "管理用户级 Agent 文件",
+		AgentsCommandShort:             "管理用户级和项目级 Agent 文件",
 		OutputStylesCommandShort:       "管理用户级输出样式文件",
 		ProjectResourceListShort:       "列出项目级资源及客户端状态",
 		ProjectResourceEnableShort:     "为选定客户端启用项目级资源",

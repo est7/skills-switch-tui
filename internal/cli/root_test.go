@@ -46,9 +46,9 @@ func TestUserResourceHelpUsesDescriptorScope(t *testing.T) {
 		want    string
 		reject  string
 	}{
-		{command: "commands", want: "List project resources", reject: "List user-global resources"},
+		{command: "commands", want: "one projection scope", reject: "List project resources"},
 		{command: "hooks", want: "Enable a project resource", reject: "Enable a user-global resource"},
-		{command: "agents", want: "List user-global resources", reject: "List project resources"},
+		{command: "agents", want: "one projection scope", reject: "List user-global resources"},
 		{command: "output-styles", want: "Enable a user-global resource", reject: "Enable a project resource"},
 	}
 	for _, tt := range tests {
@@ -67,7 +67,7 @@ func TestUserResourceHelpUsesDescriptorScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(output, []byte("列出项目级资源")) || bytes.Contains(output, []byte("列出用户级资源")) {
+	if !bytes.Contains(output, []byte("指定投影作用域")) || bytes.Contains(output, []byte("列出项目级资源")) {
 		t.Fatalf("Chinese commands help has wrong scope:\n%s", output)
 	}
 }

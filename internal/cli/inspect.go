@@ -406,19 +406,48 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 			})
 		}
 		for _, clientID := range runtime.catalog.Clients.IDsFor(client.CapabilityMCP) {
-			state, err := runtime.mcpManager.State(name, clientID)
-			if err != nil {
-				return doctorOutput{}, err
+			if runtime.mcpManager.SupportsScope(clientID, mcp.ScopeProject) {
+				state, err := runtime.mcpManager.StateAt(name, clientID, mcp.ScopeProject)
+				if err != nil {
+					return doctorOutput{}, err
+				}
+				if state == mcp.StateConflict || state == mcp.StateDuplicate {
+					path, _, err := runtime.mcpManager.TargetFile(clientID, mcp.ScopeProject)
+					if err != nil {
+						return doctorOutput{}, err
+					}
+					result.Healthy = false
+					result.Issues = append(result.Issues, doctorIssue{
+						Kind:     "mcp",
+						Resource: name,
+						Client:   string(clientID),
+						Scope:    string(mcp.ScopeProject),
+						State:    string(state),
+						Path:     path,
+					})
+				}
 			}
-			if state != mcp.StateConflict {
-				continue
+			if runtime.mcpManager.SupportsScope(clientID, mcp.ScopeGlobal) {
+				state, err := runtime.mcpManager.StateAt(name, clientID, mcp.ScopeGlobal)
+				if err != nil {
+					return doctorOutput{}, err
+				}
+				if state == mcp.StateConflict {
+					path, _, err := runtime.mcpManager.TargetFile(clientID, mcp.ScopeGlobal)
+					if err != nil {
+						return doctorOutput{}, err
+					}
+					result.Healthy = false
+					result.Issues = append(result.Issues, doctorIssue{
+						Kind:     "mcp",
+						Resource: name,
+						Client:   string(clientID),
+						Scope:    string(mcp.ScopeGlobal),
+						State:    string(state),
+						Path:     path,
+					})
+				}
 			}
-			path, _, err := runtime.catalog.Clients.MCPProjectFile(runtime.projectRoot, clientID)
-			if err != nil {
-				return doctorOutput{}, err
-			}
-			result.Healthy = false
-			result.Issues = append(result.Issues, doctorIssue{Kind: "mcp", Resource: name, Client: string(clientID), State: string(state), Path: path})
 		}
 	}
 	for _, group := range runtime.prompts.Groups {
@@ -439,20 +468,29 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 	for _, descriptor := range userresource.Descriptors() {
 		managed := runtime.userResources[descriptor.Kind]
 		for _, resource := range managed.catalog.Resources {
-			for _, clientID := range runtime.catalog.Clients.IDsFor(descriptor.Capability) {
-				state, err := managed.manager.State(resource, clientID)
-				if err != nil {
-					return doctorOutput{}, err
+			for _, scopeTarget := range descriptor.Scopes {
+				for _, clientID := range runtime.catalog.Clients.IDsFor(scopeTarget.Capability) {
+					state, err := managed.manager.StateAt(resource, clientID, scopeTarget.Scope)
+					if err != nil {
+						return doctorOutput{}, err
+					}
+					if state != userresource.StateConflict && state != userresource.StateBroken {
+						continue
+					}
+					path, err := managed.manager.TargetPathAt(resource, clientID, scopeTarget.Scope)
+					if err != nil {
+						return doctorOutput{}, err
+					}
+					result.Healthy = false
+					result.Issues = append(result.Issues, doctorIssue{
+						Kind:     string(descriptor.Kind),
+						Resource: resource.ID,
+						Client:   string(clientID),
+						Scope:    string(scopeTarget.Scope),
+						State:    string(state),
+						Path:     path,
+					})
 				}
-				if state != userresource.StateConflict && state != userresource.StateBroken {
-					continue
-				}
-				path, err := managed.manager.TargetPath(resource, clientID)
-				if err != nil {
-					return doctorOutput{}, err
-				}
-				result.Healthy = false
-				result.Issues = append(result.Issues, doctorIssue{Kind: string(descriptor.Kind), Resource: resource.ID, Client: string(clientID), State: string(state), Path: path})
 			}
 		}
 	}

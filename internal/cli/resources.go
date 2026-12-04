@@ -18,7 +18,7 @@ import (
 func newMCPCommand(options *rootOptions) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "mcp",
-		Short: "Manage project-level MCP servers",
+		Short: "Manage project and user-global MCP servers",
 		Args:  cobra.NoArgs,
 	}
 	command.AddCommand(newMCPListCommand(options))
@@ -40,6 +40,7 @@ type mcpRemoveOutput struct {
 
 type resourceToggleOutput struct {
 	Action  string   `json:"action"`
+	Scope   string   `json:"scope,omitempty"`
 	ID      string   `json:"id"`
 	Clients []string `json:"clients"`
 }
@@ -52,7 +53,7 @@ func newMCPImportCommand(options *rootOptions) *cobra.Command {
 		Short: "Add MCP servers from a pasted JSON definition",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
-			runtime, err := loadRuntime(options)
+			runtime, err := loadMCPRuntime(options, mcp.ScopeGlobal)
 			if err != nil {
 				return err
 			}
@@ -129,7 +130,7 @@ func newMCPAddCommand(options *rootOptions) *cobra.Command {
 		Short: "Register a new MCP server in the catalog",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
-			runtime, err := loadRuntime(options)
+			runtime, err := loadMCPRuntime(options, mcp.ScopeGlobal)
 			if err != nil {
 				return err
 			}
@@ -190,7 +191,7 @@ func newMCPRemoveCommand(options *rootOptions) *cobra.Command {
 		Short:   "Remove an MCP server from the catalog",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
-			runtime, err := loadRuntime(options)
+			runtime, err := loadMCPRuntime(options, mcp.ScopeGlobal)
 			if err != nil {
 				return err
 			}
@@ -229,26 +230,52 @@ func parseKeyValues(values []string) (map[string]string, error) {
 
 type mcpView struct {
 	Name    string            `json:"name"`
+	Scope   string            `json:"scope,omitempty"`
 	Clients map[string]string `json:"clients"`
 }
 
+func parseMCPScope(raw string) (mcp.Scope, error) {
+	scope := mcp.Scope(strings.TrimSpace(raw))
+	if scope != mcp.ScopeProject && scope != mcp.ScopeGlobal {
+		return "", fmt.Errorf("unknown MCP scope %q: expected project or global", raw)
+	}
+	return scope, nil
+}
+
+func mcpCapabilityForScope(scope mcp.Scope) client.Capability {
+	if scope == mcp.ScopeGlobal {
+		return client.CapabilityGlobalMCP
+	}
+	return client.CapabilityProjectMCP
+}
+
+func mcpClientIDs(registry client.Registry, scope mcp.Scope) []client.ID {
+	return registry.IDsFor(mcpCapabilityForScope(scope))
+}
+
 func newMCPListCommand(options *rootOptions) *cobra.Command {
+	var rawScope string
 	var outputJSON bool
 	command := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"query"},
-		Short:   "List MCP servers and project state",
+		Short:   "List MCP servers and projection state",
 		Args:    cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			runtime, err := loadRuntime(options)
+			scope, err := parseMCPScope(rawScope)
 			if err != nil {
 				return err
 			}
+			runtime, err := loadMCPRuntime(options, scope)
+			if err != nil {
+				return err
+			}
+			clientIDs := mcpClientIDs(runtime.catalog.Clients, scope)
 			result := make([]mcpView, 0, len(runtime.mcpCatalog.Servers))
 			for _, name := range runtime.mcpCatalog.Names() {
-				item := mcpView{Name: name, Clients: make(map[string]string)}
-				for _, clientID := range runtime.catalog.Clients.IDsFor(client.CapabilityMCP) {
-					state, err := runtime.mcpManager.State(name, clientID)
+				item := mcpView{Name: name, Scope: string(scope), Clients: make(map[string]string, len(clientIDs))}
+				for _, clientID := range clientIDs {
+					state, err := runtime.mcpManager.StateAt(name, clientID, scope)
 					if err != nil {
 						return err
 					}
@@ -261,13 +288,13 @@ func newMCPListCommand(options *rootOptions) *cobra.Command {
 			}
 			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
 			fmt.Fprint(writer, "MCP")
-			for _, clientID := range runtime.catalog.Clients.IDsFor(client.CapabilityMCP) {
+			for _, clientID := range clientIDs {
 				fmt.Fprintf(writer, "\t%s", clientID)
 			}
 			fmt.Fprintln(writer)
 			for _, item := range result {
 				fmt.Fprint(writer, item.Name)
-				for _, clientID := range runtime.catalog.Clients.IDsFor(client.CapabilityMCP) {
+				for _, clientID := range clientIDs {
 					fmt.Fprintf(writer, "\t%s", item.Clients[string(clientID)])
 				}
 				fmt.Fprintln(writer)
@@ -275,38 +302,44 @@ func newMCPListCommand(options *rootOptions) *cobra.Command {
 			return writer.Flush()
 		},
 	}
+	command.Flags().StringVar(&rawScope, "scope", string(mcp.ScopeProject), "projection scope: project or global")
 	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
 func newMCPToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 	verb := "enable"
-	short := "Enable an MCP server for project clients"
+	short := "Enable an MCP server in one projection scope"
 	if !enabled {
 		verb = "disable"
-		short = "Disable an MCP server for project clients"
+		short = "Disable an MCP server in one projection scope"
 	}
 	var clients []string
+	var rawScope string
 	var outputJSON bool
 	command := &cobra.Command{
 		Use:   verb + " <server>",
 		Short: short,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
-			runtime, err := loadRuntime(options)
+			scope, err := parseMCPScope(rawScope)
+			if err != nil {
+				return err
+			}
+			runtime, err := loadMCPRuntime(options, scope)
 			if err != nil {
 				return err
 			}
 			if _, ok := runtime.mcpCatalog.Server(args[0]); !ok {
 				return errors.New(runtime.translator.Text(i18n.UnknownMCPServer, args[0]))
 			}
-			parsed, err := parseClientsForCapability(clients, runtime.catalog, runtime.translator, client.CapabilityMCP)
+			parsed, err := parseClientsForCapability(clients, runtime.catalog, runtime.translator, mcpCapabilityForScope(scope))
 			if err != nil {
 				return err
 			}
 			operations := make([]mcp.Operation, 0, len(parsed))
 			for _, clientID := range parsed {
-				operations = append(operations, mcp.Operation{Server: args[0], Client: clientID, Enabled: enabled})
+				operations = append(operations, mcp.Operation{Server: args[0], Client: clientID, Enabled: enabled, Scope: scope})
 			}
 			if err := runtime.mcpManager.Apply(operations); err != nil {
 				return err
@@ -316,7 +349,7 @@ func newMCPToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 				clientNames[index] = string(clientID)
 			}
 			if outputJSON {
-				return writeJSON(command, resourceToggleOutput{Action: verb, ID: args[0], Clients: clientNames})
+				return writeJSON(command, resourceToggleOutput{Action: verb, Scope: string(scope), ID: args[0], Clients: clientNames})
 			}
 			key := i18n.EnabledResource
 			if !enabled {
@@ -327,6 +360,7 @@ func newMCPToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 		},
 	}
 	command.Flags().StringSliceVar(&clients, "client", nil, "registered target client (repeatable)")
+	command.Flags().StringVar(&rawScope, "scope", string(mcp.ScopeProject), "projection scope: project or global")
 	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }

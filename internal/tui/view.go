@@ -13,6 +13,7 @@ import (
 	"github.com/est7/skills-switch-tui/internal/client"
 	"github.com/est7/skills-switch-tui/internal/hooks"
 	"github.com/est7/skills-switch-tui/internal/i18n"
+	"github.com/est7/skills-switch-tui/internal/mcp"
 	"github.com/est7/skills-switch-tui/internal/projection"
 	"github.com/est7/skills-switch-tui/internal/systemprompt"
 	"github.com/est7/skills-switch-tui/internal/userresource"
@@ -333,12 +334,16 @@ func (m Model) renderMCPTable() string {
 			return "!", m.styles.issue
 		}
 		switch state {
-		case "enabled":
+		case mcp.StateEnabled:
 			return "●", m.styles.enabled
-		case "disabled":
+		case mcp.StateGlobal:
+			return "G", m.styles.enabled
+		case mcp.StateDisabled:
 			return "○", m.styles.disabled
-		case "incompatible":
+		case mcp.StateIncompatible:
 			return "·", m.styles.incompatible
+		case mcp.StateConflict, mcp.StateDuplicate:
+			return "!", m.styles.issue
 		default:
 			return "!", m.styles.issue
 		}
@@ -934,8 +939,13 @@ func (m Model) renderMCPDetail() string {
 		endpoint = server.URL
 	}
 	lines := []string{
-		m.styles.accent.Render(server.Name) + "  " + m.styles.subtle.Render(string(server.Transport)),
+		m.styles.accent.Render(server.Name) + "  " + m.styles.subtle.Render(string(server.Transport)+" · "+string(m.mcpScope)),
 		m.styles.subtle.Render(truncate(endpoint, m.detailTextWidth())),
+	}
+	if clientID := m.currentClient(); clientID != "" {
+		if targetPath, _, err := m.mcpManager.TargetFile(clientID, m.mcpScope); err == nil {
+			lines = append(lines, m.styles.subtle.Render(truncate(targetPath, m.detailTextWidth())))
+		}
 	}
 	return m.styles.detail.Width(m.contentWidth()).Render(strings.Join(lines, "\n"))
 }

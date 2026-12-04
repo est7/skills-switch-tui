@@ -44,7 +44,7 @@ type tabDescriptor struct {
 
 var tabDescriptors = []tabDescriptor{
 	{tab: tabSkills, capability: client.CapabilityProjectSkills, label: i18n.TabSkills},
-	{tab: tabMCP, capability: client.CapabilityMCP, label: i18n.TabMCP},
+	{tab: tabMCP, capability: client.CapabilityProjectMCP, label: i18n.TabMCP},
 	{tab: tabCommands, label: i18n.TabCommands, userResource: true, resourceKind: userresource.KindCommand},
 	{tab: tabHooks, label: i18n.TabHooks, userResource: true, resourceKind: userresource.KindHook},
 	{tab: tabAgents, label: i18n.TabAgents, userResource: true, resourceKind: userresource.KindAgent},
@@ -69,16 +69,28 @@ func (m Model) showingHookBundles() bool {
 	return m.tab == tabHooks && m.hookScope == projection.ScopeGlobal
 }
 
+func (m Model) userResourceScope(kind userresource.Kind) userresource.Scope {
+	if scope, ok := m.userResourceScopes[kind]; ok && scope != "" {
+		return scope
+	}
+	if descriptor, err := userresource.Describe(kind); err == nil {
+		return descriptor.DefaultScope
+	}
+	return userresource.ScopeProject
+}
+
 func (m Model) tabUsesUserHome() bool {
-	if m.tab == tabSystemPrompts || (m.tab == tabSkills && m.skillScope == projection.ScopeGlobal) || m.showingHookBundles() {
+	if m.tab == tabSystemPrompts ||
+		(m.tab == tabSkills && m.skillScope == projection.ScopeGlobal) ||
+		(m.tab == tabMCP && m.mcpScope == mcp.ScopeGlobal) ||
+		m.showingHookBundles() {
 		return true
 	}
 	descriptor := describeTab(m.tab)
 	if !descriptor.userResource {
 		return false
 	}
-	resourceDescriptor, err := userresource.Describe(descriptor.resourceKind)
-	return err == nil && resourceDescriptor.TargetScope == userresource.TargetUser
+	return m.userResourceScope(descriptor.resourceKind) == userresource.ScopeGlobal
 }
 
 type filterMode int
@@ -179,9 +191,11 @@ type Model struct {
 	hookRunnerProgram string
 	stateCache        stateCache
 	updater           *source.Manager
-	tab               resourceTab
-	skillScope        projection.Scope
-	hookScope         projection.Scope
+	tab                resourceTab
+	skillScope         projection.Scope
+	mcpScope           mcp.Scope
+	hookScope          projection.Scope
+	userResourceScopes map[userresource.Kind]userresource.Scope
 	clientIndex       int
 	cursor            int
 	offset            int
@@ -251,27 +265,33 @@ func NewModel(loaded catalog.Catalog, projectRoot string, manager projection.Man
 	applySearchStyles(&search, theme, true)
 	applyHelpStyles(&helpModel, theme)
 	operationContext, cancel := context.WithCancel(context.Background())
+	userResourceScopes := make(map[userresource.Kind]userresource.Scope)
+	for _, descriptor := range userresource.Descriptors() {
+		userResourceScopes[descriptor.Kind] = descriptor.DefaultScope
+	}
 	model := Model{
-		catalog:          loaded,
-		project:          projectRoot,
-		projection:       manager,
-		skillScope:       projection.ScopeProject,
-		hookScope:        projection.ScopeProject,
-		updater:          updater,
-		width:            100,
-		height:           30,
-		expanded:         make(map[string]bool),
-		search:           search,
-		help:             helpModel,
-		spinner:          spinner.New(spinner.WithSpinner(spinner.MiniDot)),
-		keys:             defaultKeyMap(translator),
-		isDark:           true,
-		styles:           theme,
-		translator:       translator,
-		status:           translator.Text(i18n.Ready),
-		context:          operationContext,
-		cancel:           cancel,
-		userResourceSets: make(map[userresource.Kind]UserResourceSet),
+		catalog:            loaded,
+		project:            projectRoot,
+		projection:         manager,
+		skillScope:         projection.ScopeProject,
+		mcpScope:           mcp.ScopeProject,
+		hookScope:          projection.ScopeProject,
+		userResourceScopes: userResourceScopes,
+		updater:            updater,
+		width:              100,
+		height:             30,
+		expanded:           make(map[string]bool),
+		search:             search,
+		help:               helpModel,
+		spinner:            spinner.New(spinner.WithSpinner(spinner.MiniDot)),
+		keys:               defaultKeyMap(translator),
+		isDark:             true,
+		styles:             theme,
+		translator:         translator,
+		status:             translator.Text(i18n.Ready),
+		context:            operationContext,
+		cancel:             cancel,
+		userResourceSets:   make(map[userresource.Kind]UserResourceSet),
 	}
 	if len(resources) > 0 {
 		model.mcpCatalog = resources[0].MCPCatalog
@@ -744,12 +764,12 @@ func (m Model) executeDelete() (tea.Model, tea.Cmd) {
 	m.err = nil
 	m.status = m.translator.Text(i18n.Deleting, plan.label)
 
-	clients := m.clientsForTab()
 	if plan.kind == deleteMCPServer {
 		mcpManager := m.mcpManager
 		catalogPath := m.mcpCatalog.Path
+		mcpClients := m.catalog.Clients.IDsFor(client.CapabilityMCP)
 		command := func() tea.Msg {
-			return deleteFinishedMsg{plan: plan, err: mcp.RemoveWithProjections(mcpManager, catalogPath, plan.server, clients)}
+			return deleteFinishedMsg{plan: plan, err: mcp.RemoveWithProjections(mcpManager, catalogPath, plan.server, mcpClients)}
 		}
 		return m, m.withSpinner(command)
 	}
@@ -792,7 +812,7 @@ func (m *Model) reloadCatalog() error {
 			return err
 		}
 		m.mcpCatalog = mcpReloaded
-		m.mcpManager = mcp.NewManager(m.project, mcpReloaded, reloaded.Clients)
+		m.mcpManager = mcp.NewManagerWithUserHome(m.project, m.userHome, mcpReloaded, reloaded.Clients)
 	}
 	if m.hookBundlesRoot != "" {
 		m.hookBundles, m.hookBundlesErr = hooks.LoadBundles(m.hookBundlesRoot)
@@ -891,7 +911,13 @@ func (m *Model) cycleResource(delta int) {
 
 func (m *Model) syncContextKeys() {
 	m.keys.Build.SetEnabled(m.tab == tabSystemPrompts)
-	m.keys.Scope.SetEnabled(m.tab == tabSkills || m.tab == tabHooks)
+	scopeEnabled := m.tab == tabSkills || m.tab == tabMCP || m.tab == tabHooks
+	if tab := describeTab(m.tab); tab.userResource && !scopeEnabled {
+		if descriptor, err := userresource.Describe(tab.resourceKind); err == nil && descriptor.IsMultiScope() {
+			scopeEnabled = true
+		}
+	}
+	m.keys.Scope.SetEnabled(scopeEnabled)
 	m.keys.Discover.SetEnabled(m.tab == tabSkills)
 }
 
@@ -908,6 +934,17 @@ func (m *Model) toggleScope() {
 		m.cursor = 0
 		m.offset = 0
 		m.status = m.translator.Text(i18n.ScopeSelected, m.skillScope)
+	case tabMCP:
+		previous := m.currentClient()
+		if m.mcpScope == mcp.ScopeGlobal {
+			m.mcpScope = mcp.ScopeProject
+		} else {
+			m.mcpScope = mcp.ScopeGlobal
+		}
+		m.clientIndex = indexClient(m.clientsForTab(), previous)
+		m.cursor = 0
+		m.offset = 0
+		m.status = m.translator.Text(i18n.MCPScopeSelected, m.mcpScope)
 	case tabHooks:
 		previous := m.currentClient()
 		if m.hookScope == projection.ScopeGlobal {
@@ -924,6 +961,28 @@ func (m *Model) toggleScope() {
 			return
 		}
 		m.status = m.translator.Text(i18n.HookScopeSelected, m.hookScope)
+	default:
+		tab := describeTab(m.tab)
+		if !tab.userResource {
+			return
+		}
+		descriptor, err := userresource.Describe(tab.resourceKind)
+		if err != nil || !descriptor.IsMultiScope() {
+			return
+		}
+		previous := m.currentClient()
+		next := userresource.ScopeGlobal
+		if m.userResourceScope(tab.resourceKind) == userresource.ScopeGlobal {
+			next = userresource.ScopeProject
+		}
+		if m.userResourceScopes == nil {
+			m.userResourceScopes = make(map[userresource.Kind]userresource.Scope)
+		}
+		m.userResourceScopes[tab.resourceKind] = next
+		m.clientIndex = indexClient(m.clientsForTab(), previous)
+		m.cursor = 0
+		m.offset = 0
+		m.status = m.translator.Text(i18n.ResourceScopeSelected, m.tabLabel(m.tab), next)
 	}
 }
 
@@ -1261,6 +1320,10 @@ func (m *Model) toggleAllClients() {
 	m.status = m.translator.Text(resultKey, skill.Name, compatibleCount)
 }
 
+func mcpProjectedInScope(state mcp.State) bool {
+	return state == mcp.StateEnabled || state == mcp.StateDuplicate
+}
+
 func (m *Model) toggleMCPSelection() {
 	names := m.mcpNames()
 	if len(names) == 0 || m.cursor >= len(names) {
@@ -1280,8 +1343,8 @@ func (m *Model) toggleMCPSelection() {
 		m.status = m.translator.Text(i18n.NoChangesApplied)
 		return
 	}
-	enable := state != mcp.StateEnabled
-	operations := []mcp.Operation{{Server: name, Client: clientID, Enabled: enable}}
+	enable := !mcpProjectedInScope(state)
+	operations := []mcp.Operation{{Server: name, Client: clientID, Enabled: enable, Scope: m.mcpScope}}
 	err = m.mcpManager.Apply(operations)
 	m.refreshMCPOperationStates(operations)
 	if err != nil {
@@ -1298,9 +1361,10 @@ func (m *Model) toggleMCPSelection() {
 }
 
 // toggleAllClientsMCP enables or disables the selected MCP server across every
-// registered client at once. Direction mirrors the skill all-client toggle: if
-// any compatible client is not enabled it enables all, otherwise it disables
-// all. Incompatible clients are skipped.
+// registered client in the active scope at once. Direction mirrors the skill
+// all-client toggle: if any compatible non-global client is not enabled it
+// enables them (skipping clients already active globally in project scope);
+// duplicates disable redundant project entries; otherwise it disables all.
 func (m *Model) toggleAllClientsMCP() {
 	names := m.mcpNames()
 	if len(names) == 0 || m.cursor >= len(names) {
@@ -1312,6 +1376,10 @@ func (m *Model) toggleAllClientsMCP() {
 	states := make(map[catalog.Client]mcp.State, len(clients))
 	compatibleCount := 0
 	enable := false
+	hasEnableTarget := false
+	hasGlobal := false
+	hasDuplicate := false
+	hasManagedProjection := false
 	for _, clientID := range clients {
 		state, err := m.mcpState(name, clientID)
 		if err != nil {
@@ -1324,9 +1392,25 @@ func (m *Model) toggleAllClientsMCP() {
 			continue
 		}
 		compatibleCount++
-		if state != mcp.StateEnabled {
-			enable = true
+		if state == mcp.StateDuplicate {
+			hasDuplicate = true
 		}
+		if mcpProjectedInScope(state) {
+			hasManagedProjection = true
+		}
+		if m.mcpScope == mcp.ScopeProject && state == mcp.StateGlobal {
+			hasGlobal = true
+			continue
+		}
+		if !mcpProjectedInScope(state) {
+			enable = true
+			hasEnableTarget = true
+		}
+	}
+	if hasDuplicate {
+		enable = false
+	} else if !enable && !hasManagedProjection && hasGlobal {
+		enable = true
 	}
 	if compatibleCount == 0 {
 		m.status = m.translator.Text(i18n.NoCompatibleClients, name)
@@ -1339,11 +1423,12 @@ func (m *Model) toggleAllClientsMCP() {
 			continue
 		}
 		if enable {
-			if state != mcp.StateEnabled {
-				operations = append(operations, mcp.Operation{Server: name, Client: clientID, Enabled: true})
+			locked := m.mcpScope == mcp.ScopeProject && state == mcp.StateGlobal
+			if !mcpProjectedInScope(state) && (!hasEnableTarget || !locked) {
+				operations = append(operations, mcp.Operation{Server: name, Client: clientID, Enabled: true, Scope: m.mcpScope})
 			}
-		} else if state == mcp.StateEnabled {
-			operations = append(operations, mcp.Operation{Server: name, Client: clientID, Enabled: false})
+		} else if mcpProjectedInScope(state) {
+			operations = append(operations, mcp.Operation{Server: name, Client: clientID, Enabled: false, Scope: m.mcpScope})
 		}
 	}
 	if len(operations) > 0 {
@@ -1384,7 +1469,8 @@ func (m *Model) toggleUserResourceSelection() {
 		return
 	}
 	enable := state != userresource.StateEnabled
-	operations := []userresource.Operation{{Resource: resource, Client: clientID, Enabled: enable}}
+	scope := m.userResourceScope(resource.Kind)
+	operations := []userresource.Operation{{Resource: resource, Client: clientID, Enabled: enable, Scope: scope}}
 	err = manager.Apply(operations)
 	m.refreshUserResourceOperationStates(operations)
 	if err != nil {
@@ -1432,6 +1518,7 @@ func (m *Model) toggleAllClientsUserResource() {
 		m.status = m.translator.Text(i18n.NoCompatibleClients, resource.ID)
 		return
 	}
+	scope := m.userResourceScope(resource.Kind)
 	operations := make([]userresource.Operation, 0, compatibleCount)
 	for _, clientID := range clients {
 		state := states[clientID]
@@ -1439,7 +1526,7 @@ func (m *Model) toggleAllClientsUserResource() {
 			continue
 		}
 		if (enable && state != userresource.StateEnabled) || (!enable && state == userresource.StateEnabled) {
-			operations = append(operations, userresource.Operation{Resource: resource, Client: clientID, Enabled: enable})
+			operations = append(operations, userresource.Operation{Resource: resource, Client: clientID, Enabled: enable, Scope: scope})
 		}
 	}
 	err := manager.Apply(operations)
@@ -1774,11 +1861,18 @@ func (m Model) clientsForTab() []client.ID {
 	capability := tab.capability
 	if tab.userResource {
 		if descriptor, err := userresource.Describe(tab.resourceKind); err == nil {
-			capability = descriptor.Capability
+			if scopedCap, capErr := descriptor.CapabilityFor(m.userResourceScope(tab.resourceKind)); capErr == nil {
+				capability = scopedCap
+			} else {
+				capability = descriptor.Capability
+			}
 		}
 	}
 	if m.tab == tabSkills && m.skillScope == projection.ScopeGlobal {
 		capability = client.CapabilityGlobalSkills
+	}
+	if m.tab == tabMCP && m.mcpScope == mcp.ScopeGlobal {
+		capability = client.CapabilityGlobalMCP
 	}
 	return m.catalog.Clients.IDsFor(capability)
 }
@@ -1937,10 +2031,10 @@ func (m Model) mcpMatchesFilter(name string) bool {
 		if err != nil {
 			return m.filter == filterIssues
 		}
-		if m.filter == filterEnabled && state == mcp.StateEnabled {
+		if m.filter == filterEnabled && (state == mcp.StateEnabled || state == mcp.StateGlobal) {
 			return true
 		}
-		if m.filter == filterIssues && state == mcp.StateConflict {
+		if m.filter == filterIssues && (state == mcp.StateConflict || state == mcp.StateDuplicate) {
 			return true
 		}
 	}

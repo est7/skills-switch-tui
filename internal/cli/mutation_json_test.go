@@ -104,7 +104,7 @@ func TestMCPMutationJSONOutputs(t *testing.T) {
 		t.Fatalf("mcp enable --json: %v", err)
 	}
 	toggled := decodeJSON[resourceToggleOutput](t, out)
-	want := resourceToggleOutput{Action: "enable", ID: "grafana", Clients: []string{"claude"}}
+	want := resourceToggleOutput{Action: "enable", Scope: "project", ID: "grafana", Clients: []string{"claude"}}
 	if !reflect.DeepEqual(toggled, want) {
 		t.Fatalf("enable output = %#v, want %#v", toggled, want)
 	}
@@ -166,7 +166,7 @@ func TestUserResourceToggleJSONReportsKindAndClients(t *testing.T) {
 		t.Fatalf("commands enable --json: %v", err)
 	}
 	toggled := decodeJSON[userResourceToggleOutput](t, out)
-	want := userResourceToggleOutput{Action: "enable", Kind: "command", ID: "shared/build.md", Clients: []string{"claude"}}
+	want := userResourceToggleOutput{Action: "enable", Kind: "command", Scope: "project", ID: "shared/build.md", Clients: []string{"claude"}}
 	if !reflect.DeepEqual(toggled, want) {
 		t.Fatalf("commands enable output = %#v, want %#v", toggled, want)
 	}

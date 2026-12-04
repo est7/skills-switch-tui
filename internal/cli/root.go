@@ -49,6 +49,15 @@ type managedUserResource struct {
 	manager userresource.Manager
 }
 
+type mcpRuntime struct {
+	catalog     catalog.Catalog
+	projectRoot string
+	userHome    string
+	translator  i18n.Translator
+	mcpCatalog  mcp.Catalog
+	mcpManager  mcp.Manager
+}
+
 type promptRuntime struct {
 	translator i18n.Translator
 	prompts    systemprompt.Catalog
@@ -361,15 +370,9 @@ func loadRuntime(options *rootOptions) (runtime, error) {
 	if err != nil {
 		return runtime{}, err
 	}
-	mcpCatalogPath := base.resources.MCPCatalogFile()
-	mcpCatalog := mcp.Catalog{Path: mcpCatalogPath, Servers: make(map[string]mcp.Server)}
-	if _, statErr := os.Stat(mcpCatalogPath); statErr == nil {
-		mcpCatalog, err = mcp.LoadCatalog(mcpCatalogPath)
-		if err != nil {
-			return runtime{}, err
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return runtime{}, fmt.Errorf("stat MCP catalog: %w", statErr)
+	mcpCatalog, err := loadMCPCatalog(base.resources.MCPCatalogFile())
+	if err != nil {
+		return runtime{}, err
 	}
 	prompts, err := systemprompt.Discover(base.resources.SystemPromptsRoot(), base.catalog.Clients)
 	if err != nil {
@@ -381,13 +384,9 @@ func loadRuntime(options *rootOptions) (runtime, error) {
 		if discoverErr != nil {
 			return runtime{}, discoverErr
 		}
-		targetBase := projectRoot
-		if descriptor.TargetScope == userresource.TargetUser {
-			targetBase = userHome
-		}
 		userResources[descriptor.Kind] = managedUserResource{
 			catalog: resources,
-			manager: userresource.NewManager(targetBase, base.catalog.Clients),
+			manager: userresource.NewManagerWithBases(projectRoot, userHome, base.catalog.Clients),
 		}
 	}
 	return runtime{
@@ -399,35 +398,91 @@ func loadRuntime(options *rootOptions) (runtime, error) {
 		resources:     base.resources,
 		manager:       base.manager,
 		mcpCatalog:    mcpCatalog,
-		mcpManager:    mcp.NewManager(projectRoot, mcpCatalog, base.catalog.Clients),
+		mcpManager:    mcp.NewManagerWithUserHome(projectRoot, userHome, mcpCatalog, base.catalog.Clients),
 		prompts:       prompts,
 		promptMgr:     systemprompt.NewManager(userHome, base.catalog.Clients),
 		userResources: userResources,
 	}, nil
 }
 
-func loadUserResourceRuntime(options *rootOptions, kind userresource.Kind) (userResourceRuntime, error) {
+func loadMCPCatalog(path string) (mcp.Catalog, error) {
+	loaded := mcp.Catalog{Path: path, Servers: make(map[string]mcp.Server)}
+	if _, statErr := os.Stat(path); statErr == nil {
+		return mcp.LoadCatalog(path)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return mcp.Catalog{}, fmt.Errorf("stat MCP catalog: %w", statErr)
+	}
+	return loaded, nil
+}
+
+// loadMCPRuntime loads MCP catalog and manager for scope. Project scope
+// requires a Git project root; global/catalog operations resolve the project
+// root opportunistically when --project is omitted so they still work outside
+// any repository while enabling auto-promotion inside one.
+func loadMCPRuntime(options *rootOptions, scope mcp.Scope) (mcpRuntime, error) {
+	base, err := loadCatalogRuntime(options)
+	if err != nil {
+		return mcpRuntime{}, err
+	}
+	userHome, err := resolveUserHome()
+	if err != nil {
+		return mcpRuntime{}, err
+	}
+	projectRoot, err := resolveProjectRoot(options.projectRoot, scope == mcp.ScopeProject)
+	if err != nil {
+		return mcpRuntime{}, err
+	}
+	mcpCatalog, err := loadMCPCatalog(base.resources.MCPCatalogFile())
+	if err != nil {
+		return mcpRuntime{}, err
+	}
+	return mcpRuntime{
+		catalog:     base.catalog,
+		projectRoot: projectRoot,
+		userHome:    userHome,
+		translator:  base.translator,
+		mcpCatalog:  mcpCatalog,
+		mcpManager:  mcp.NewManagerWithUserHome(projectRoot, userHome, mcpCatalog, base.catalog.Clients),
+	}, nil
+}
+
+func resolveProjectRoot(configured string, required bool) (string, error) {
+	if configured != "" {
+		return project.FindRoot(configured)
+	}
+	start, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("get current directory: %w", err)
+	}
+	root, err := project.FindRoot(start)
+	if err != nil {
+		if !required && errors.Is(err, project.ErrNotGitProject) {
+			return "", nil
+		}
+		return "", err
+	}
+	return root, nil
+}
+
+func loadUserResourceRuntime(options *rootOptions, kind userresource.Kind, scope userresource.Scope) (userResourceRuntime, error) {
 	descriptor, err := userresource.Describe(kind)
 	if err != nil {
 		return userResourceRuntime{}, err
+	}
+	if !descriptor.SupportsScope(scope) {
+		return userResourceRuntime{}, fmt.Errorf("%s does not support %q scope", descriptor.Kind, scope)
 	}
 	base, err := loadCatalogRuntime(options)
 	if err != nil {
 		return userResourceRuntime{}, err
 	}
-	targetBase, err := resolveUserHome()
+	userHome, err := resolveUserHome()
 	if err != nil {
 		return userResourceRuntime{}, err
 	}
-	if descriptor.TargetScope == userresource.TargetProject {
-		start := options.projectRoot
-		if start == "" {
-			start, err = os.Getwd()
-			if err != nil {
-				return userResourceRuntime{}, fmt.Errorf("get current directory: %w", err)
-			}
-		}
-		targetBase, err = project.FindRoot(start)
+	var projectRoot string
+	if scope == userresource.ScopeProject {
+		projectRoot, err = resolveProjectRoot(options.projectRoot, true)
 		if err != nil {
 			return userResourceRuntime{}, err
 		}
@@ -441,7 +496,7 @@ func loadUserResourceRuntime(options *rootOptions, kind userresource.Kind) (user
 		catalog:    base.catalog,
 		translator: base.translator,
 		resources:  resources,
-		manager:    userresource.NewManager(targetBase, base.catalog.Clients),
+		manager:    userresource.NewManagerWithBases(projectRoot, userHome, base.catalog.Clients),
 	}, nil
 }
 
@@ -686,7 +741,11 @@ func localizeResourceCommands(command *cobra.Command, translator i18n.Translator
 			listKey := i18n.UserResourceListShort
 			enableKey := i18n.UserResourceEnableShort
 			disableKey := i18n.UserResourceDisableShort
-			if descriptor.TargetScope == userresource.TargetProject {
+			if descriptor.IsMultiScope() {
+				listKey = i18n.MultiScopeResourceListShort
+				enableKey = i18n.MultiScopeResourceEnableShort
+				disableKey = i18n.MultiScopeResourceDisableShort
+			} else if descriptor.DefaultScope == userresource.ScopeProject {
 				listKey = i18n.ProjectResourceListShort
 				enableKey = i18n.ProjectResourceEnableShort
 				disableKey = i18n.ProjectResourceDisableShort
@@ -720,14 +779,26 @@ func localizeResourceCommands(command *cobra.Command, translator i18n.Translator
 				localizeHooksPolicyCommands(child, translator)
 				continue
 			}
+			if flag := child.Flags().Lookup("scope"); flag != nil {
+				flag.Usage = translator.Text(i18n.ResourceScopeFlag)
+			}
 		} else {
 			switch command.Name() + "/" + child.Name() {
 			case "mcp/list":
 				child.Short = translator.Text(i18n.MCPListShort)
+				if flag := child.Flags().Lookup("scope"); flag != nil {
+					flag.Usage = translator.Text(i18n.MCPScopeFlag)
+				}
 			case "mcp/enable":
 				child.Short = translator.Text(i18n.MCPEnableShort)
+				if flag := child.Flags().Lookup("scope"); flag != nil {
+					flag.Usage = translator.Text(i18n.MCPScopeFlag)
+				}
 			case "mcp/disable":
 				child.Short = translator.Text(i18n.MCPDisableShort)
+				if flag := child.Flags().Lookup("scope"); flag != nil {
+					flag.Usage = translator.Text(i18n.MCPScopeFlag)
+				}
 			case "mcp/add":
 				child.Short = translator.Text(i18n.MCPAddShort)
 			case "mcp/import":

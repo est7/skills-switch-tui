@@ -84,3 +84,17 @@ func TestAllClientToggleStringsRender(t *testing.T) {
 		}
 	}
 }
+
+func TestScopeSelectionStringsRender(t *testing.T) {
+	for _, language := range []Language{English, Chinese} {
+		translator := New(language)
+		mcpGot := translator.Text(MCPScopeSelected, "global")
+		if strings.ContainsAny(mcpGot, "%$[]") || !strings.Contains(mcpGot, "global") {
+			t.Errorf("%s/MCPScopeSelected rendered unexpectedly: %q", language, mcpGot)
+		}
+		resGot := translator.Text(ResourceScopeSelected, "Commands", "global")
+		if strings.ContainsAny(resGot, "%$[]") || !strings.Contains(resGot, "Commands") || !strings.Contains(resGot, "global") {
+			t.Errorf("%s/ResourceScopeSelected rendered unexpectedly: %q", language, resGot)
+		}
+	}
+}
