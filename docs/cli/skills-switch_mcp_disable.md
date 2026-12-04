@@ -1,6 +1,6 @@
 ## skills-switch mcp disable
 
-Disable an MCP server for project clients
+Disable an MCP server in one projection scope
 
 ```
 skills-switch mcp disable <server> [flags]
@@ -12,6 +12,7 @@ skills-switch mcp disable <server> [flags]
       --client strings   registered target client (repeatable)
   -h, --help             help for disable
       --json             emit JSON
+      --scope string     projection scope: project or global (default "project")
 ```
 
 ### Options inherited from parent commands
@@ -24,5 +25,5 @@ skills-switch mcp disable <server> [flags]
 
 ### SEE ALSO
 
-* [skills-switch mcp](skills-switch_mcp.md)	 - Manage project-level MCP servers
+* [skills-switch mcp](skills-switch_mcp.md)	 - Manage project and user-global MCP servers
 

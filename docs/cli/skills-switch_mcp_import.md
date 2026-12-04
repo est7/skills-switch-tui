@@ -25,5 +25,5 @@ skills-switch mcp import [json] [flags]
 
 ### SEE ALSO
 
-* [skills-switch mcp](skills-switch_mcp.md)	 - Manage project-level MCP servers
+* [skills-switch mcp](skills-switch_mcp.md)	 - Manage project and user-global MCP servers
 

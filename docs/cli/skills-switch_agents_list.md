@@ -1,6 +1,6 @@
 ## skills-switch agents list
 
-List user-global resources and client state
+List resources and client state in one projection scope
 
 ```
 skills-switch agents list [flags]
@@ -9,8 +9,9 @@ skills-switch agents list [flags]
 ### Options
 
 ```
-  -h, --help   help for list
-      --json   emit JSON
+  -h, --help           help for list
+      --json           emit JSON
+      --scope string   projection scope: project or global (default "global")
 ```
 
 ### Options inherited from parent commands
@@ -23,5 +24,5 @@ skills-switch agents list [flags]
 
 ### SEE ALSO
 
-* [skills-switch agents](skills-switch_agents.md)	 - Manage user-global agent files
+* [skills-switch agents](skills-switch_agents.md)	 - Manage user-global and project agent files
 

@@ -1,6 +1,6 @@
 ## skills-switch commands disable
 
-Disable a project resource for selected clients
+Disable a resource in one projection scope for selected clients
 
 ```
 skills-switch commands disable <resource-id> [flags]
@@ -12,6 +12,7 @@ skills-switch commands disable <resource-id> [flags]
       --client strings   registered target client (repeatable)
   -h, --help             help for disable
       --json             emit JSON
+      --scope string     projection scope: project or global (default "project")
 ```
 
 ### Options inherited from parent commands
@@ -24,5 +25,5 @@ skills-switch commands disable <resource-id> [flags]
 
 ### SEE ALSO
 
-* [skills-switch commands](skills-switch_commands.md)	 - Manage project command files
+* [skills-switch commands](skills-switch_commands.md)	 - Manage project and user-global command files
 

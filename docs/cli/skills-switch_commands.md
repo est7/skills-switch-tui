@@ -1,6 +1,6 @@
 ## skills-switch commands
 
-Manage project command files
+Manage project and user-global command files
 
 ### Options
 
@@ -19,7 +19,7 @@ Manage project command files
 ### SEE ALSO
 
 * [skills-switch](skills-switch.md)	 - Manage project resources and user-global agent files
-* [skills-switch commands disable](skills-switch_commands_disable.md)	 - Disable a project resource for selected clients
-* [skills-switch commands enable](skills-switch_commands_enable.md)	 - Enable a project resource for selected clients
-* [skills-switch commands list](skills-switch_commands_list.md)	 - List project resources and client state
+* [skills-switch commands disable](skills-switch_commands_disable.md)	 - Disable a resource in one projection scope for selected clients
+* [skills-switch commands enable](skills-switch_commands_enable.md)	 - Enable a resource in one projection scope for selected clients
+* [skills-switch commands list](skills-switch_commands_list.md)	 - List resources and client state in one projection scope
 

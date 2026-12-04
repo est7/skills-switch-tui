@@ -1,6 +1,6 @@
 ## skills-switch commands list
 
-List project resources and client state
+List resources and client state in one projection scope
 
 ```
 skills-switch commands list [flags]
@@ -9,8 +9,9 @@ skills-switch commands list [flags]
 ### Options
 
 ```
-  -h, --help   help for list
-      --json   emit JSON
+  -h, --help           help for list
+      --json           emit JSON
+      --scope string   projection scope: project or global (default "project")
 ```
 
 ### Options inherited from parent commands
@@ -23,5 +24,5 @@ skills-switch commands list [flags]
 
 ### SEE ALSO
 
-* [skills-switch commands](skills-switch_commands.md)	 - Manage project command files
+* [skills-switch commands](skills-switch_commands.md)	 - Manage project and user-global command files
 

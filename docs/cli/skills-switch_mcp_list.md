@@ -1,6 +1,6 @@
 ## skills-switch mcp list
 
-List MCP servers and project state
+List MCP servers and projection state
 
 ```
 skills-switch mcp list [flags]
@@ -9,8 +9,9 @@ skills-switch mcp list [flags]
 ### Options
 
 ```
-  -h, --help   help for list
-      --json   emit JSON
+  -h, --help           help for list
+      --json           emit JSON
+      --scope string   projection scope: project or global (default "project")
 ```
 
 ### Options inherited from parent commands
@@ -23,5 +24,5 @@ skills-switch mcp list [flags]
 
 ### SEE ALSO
 
-* [skills-switch mcp](skills-switch_mcp.md)	 - Manage project-level MCP servers
+* [skills-switch mcp](skills-switch_mcp.md)	 - Manage project and user-global MCP servers
 

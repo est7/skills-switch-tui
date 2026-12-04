@@ -1,6 +1,6 @@
 ## skills-switch agents
 
-Manage user-global agent files
+Manage user-global and project agent files
 
 ### Options
 
@@ -19,7 +19,7 @@ Manage user-global agent files
 ### SEE ALSO
 
 * [skills-switch](skills-switch.md)	 - Manage project resources and user-global agent files
-* [skills-switch agents disable](skills-switch_agents_disable.md)	 - Disable a user-global resource for selected clients
-* [skills-switch agents enable](skills-switch_agents_enable.md)	 - Enable a user-global resource for selected clients
-* [skills-switch agents list](skills-switch_agents_list.md)	 - List user-global resources and client state
+* [skills-switch agents disable](skills-switch_agents_disable.md)	 - Disable a resource in one projection scope for selected clients
+* [skills-switch agents enable](skills-switch_agents_enable.md)	 - Enable a resource in one projection scope for selected clients
+* [skills-switch agents list](skills-switch_agents_list.md)	 - List resources and client state in one projection scope
 

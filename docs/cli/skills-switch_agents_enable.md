@@ -1,6 +1,6 @@
 ## skills-switch agents enable
 
-Enable a user-global resource for selected clients
+Enable a resource in one projection scope for selected clients
 
 ```
 skills-switch agents enable <resource-id> [flags]
@@ -12,6 +12,7 @@ skills-switch agents enable <resource-id> [flags]
       --client strings   registered target client (repeatable)
   -h, --help             help for enable
       --json             emit JSON
+      --scope string     projection scope: project or global (default "global")
 ```
 
 ### Options inherited from parent commands
@@ -24,5 +25,5 @@ skills-switch agents enable <resource-id> [flags]
 
 ### SEE ALSO
 
-* [skills-switch agents](skills-switch_agents.md)	 - Manage user-global agent files
+* [skills-switch agents](skills-switch_agents.md)	 - Manage user-global and project agent files
 
