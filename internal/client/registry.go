@@ -242,6 +242,14 @@ func mergeDefinition(base, override Definition) Definition {
 	}
 	if override.UserPromptDir != "" {
 		base.UserPromptDir = override.UserPromptDir
+		// Pre-OWL-35 registry.yaml entries (e.g. pi with userPromptDir alone)
+		// defaulted to tree mode when userPromptMode and userPromptEntry were
+		// omitted. Preserve that default whenever userPromptDir is overridden
+		// without an explicit mode or entry.
+		if override.UserPromptMode == "" && override.UserPromptEntry == "" {
+			base.UserPromptMode = PromptTree
+			base.UserPromptEntry = ""
+		}
 	}
 	if override.UserPromptMode != "" {
 		base.UserPromptMode = override.UserPromptMode

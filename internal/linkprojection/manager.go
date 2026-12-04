@@ -78,6 +78,12 @@ func (p *Prepared) TargetPaths() []string {
 	return append([]string(nil), p.targetPaths...)
 }
 
+// Changed reports whether Apply will create, replace, or remove at least one
+// managed symlink.
+func (p *Prepared) Changed() bool {
+	return p != nil && len(p.changes) > 0
+}
+
 // Verify re-checks every planned source and target slot against the current
 // filesystem state, surfacing external drift before any mutation occurs.
 func (p *Prepared) Verify() error {

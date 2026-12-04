@@ -286,6 +286,19 @@ func (p *PreparedApply) TargetPaths() []string {
 	return paths
 }
 
+// Changed reports whether Apply will write at least one modified MCP config file.
+func (p *PreparedApply) Changed() bool {
+	if p == nil {
+		return false
+	}
+	for _, plan := range p.plans {
+		if plan.changed && !bytes.Equal(plan.original, plan.result) {
+			return true
+		}
+	}
+	return false
+}
+
 // Verify checks that every file participating in this prepared transaction
 // still has the exact bytes observed during Prepare.
 func (p *PreparedApply) Verify() error {

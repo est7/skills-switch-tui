@@ -305,6 +305,9 @@ func TestPrepareVerifyApplyAndRollbackMixedScopes(t *testing.T) {
 	if len(prepared.TargetPaths()) != 4 {
 		t.Fatalf("TargetPaths() = %v, want 4 paths", prepared.TargetPaths())
 	}
+	if !prepared.Changed() {
+		t.Fatal("prepared.Changed() = false, want true")
+	}
 	if err := prepared.Verify(); err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -340,6 +343,21 @@ func TestPrepareVerifyApplyAndRollbackMixedScopes(t *testing.T) {
 	}
 	if state, _ := manager.StateAt(agent, client.Claude, ScopeGlobal); state != StateEnabled {
 		t.Fatalf("after rollback agent claude global = %q, want enabled", state)
+	}
+
+	// No-op Prepare (disabling an already-disabled resource) reports Changed() == false.
+	noop, err := manager.Prepare([]Operation{
+		{Resource: cmd, Client: client.Claude, Scope: ScopeProject, Enabled: false},
+	})
+	if err != nil {
+		t.Fatalf("Prepare(no-op): %v", err)
+	}
+	if noop.Changed() {
+		t.Fatal("noop.Changed() = true, want false")
+	}
+	var nilPrepared *PreparedApply
+	if nilPrepared.Changed() {
+		t.Fatal("nil PreparedApply.Changed() = true, want false")
 	}
 
 	// Post-preflight drift is caught by Verify before Apply.

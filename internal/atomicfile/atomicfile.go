@@ -11,45 +11,31 @@ import (
 	"path/filepath"
 )
 
-// Resolve follows path's symlink chain to the file a write must replace, so
-// an atomic rename never turns a symlinked config into a plain file. A
-// missing final target resolves to itself; any other non-regular file is an
+// Resolve follows symlinks in both parent directories and the final path
+// component to the file a write must replace, so an atomic rename never turns
+// a symlinked config into a plain file and symlinked parent directories resolve
+// to the same underlying target. A missing final target resolves with its
+// deepest existing ancestor canonicalized; any existing non-regular file is an
 // error.
 func Resolve(path string) (string, error) {
-	current, err := filepath.Abs(path)
+	resolved, err := resolvePath(path)
 	if err != nil {
 		return "", err
 	}
-	seen := make(map[string]bool)
-	for range 64 {
-		current = filepath.Clean(current)
-		if seen[current] {
-			return "", fmt.Errorf("symlink loop at %s", current)
-		}
-		seen[current] = true
-		info, err := os.Lstat(current)
-		if errors.Is(err, os.ErrNotExist) {
-			return current, nil
-		}
-		if err != nil {
-			return "", err
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			if !info.Mode().IsRegular() {
-				return "", fmt.Errorf("config path is not a regular file: %s", current)
-			}
-			return current, nil
-		}
-		target, err := os.Readlink(current)
-		if err != nil {
-			return "", err
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(current), target)
-		}
-		current = target
+	if !resolved.existed {
+		return resolved.real, nil
 	}
-	return "", fmt.Errorf("symlink chain exceeds 64 links: %s", path)
+	info, err := os.Lstat(resolved.real)
+	if errors.Is(err, os.ErrNotExist) {
+		return resolved.real, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("config path is not a regular file: %s", resolved.real)
+	}
+	return resolved.real, nil
 }
 
 // Read returns path's bytes, whether it exists, and its permission bits. A

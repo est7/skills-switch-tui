@@ -353,11 +353,11 @@ func TestRegistryValidatesUserMCPAndScopeSymmetryFields(t *testing.T) {
 	}
 
 	registry, err := NewRegistry(map[ID]Definition{
-		"global-mcp-only":  {UserMCPFile: "./.gmcp//mcp.json", UserMCPFormat: MCPPiJSON},
-		"global-cmd-only":  {UserCommandsDir: "./.gcmd//prompts/"},
-		"proj-agent-only":  {ProjectAgentsDir: "./.pagent//agents/"},
-		Pi:                 {ProjectSkillsDir: ".pi/custom-skills"},
-		Agy:                {ProjectAgentsDir: ".agents/agents"},
+		"global-mcp-only": {UserMCPFile: "./.gmcp//mcp.json", UserMCPFormat: MCPPiJSON},
+		"global-cmd-only": {UserCommandsDir: "./.gcmd//prompts/"},
+		"proj-agent-only": {ProjectAgentsDir: "./.pagent//agents/"},
+		Pi:                {ProjectSkillsDir: ".pi/custom-skills"},
+		Agy:               {ProjectAgentsDir: ".agents/agents"},
 	})
 	if err != nil {
 		t.Fatalf("NewRegistry() rejected valid single-scope/override definitions: %v", err)
@@ -448,5 +448,55 @@ func TestRegistryValidatesUserHooksAdapter(t *testing.T) {
 	target, adapter, err = registry.UserHooks("/tmp/home", Agy)
 	if err != nil || target != filepath.Join("/tmp/home", ".gemini", "settings.json") || adapter != UserHooksClaudeJSON {
 		t.Fatalf("overridden Agy UserHooks = %q %q, %v; want both fields replaced", target, adapter, err)
+	}
+}
+
+func TestRegistryPreservesLegacyPiPromptTreeOverride(t *testing.T) {
+	// Legacy registry.yaml that only overrides userPromptDir (without mode or
+	// entry) keeps pre-OWL-35 tree mode instead of silently inheriting concat.
+	treeRegistry, err := NewRegistry(map[ID]Definition{
+		Pi: {UserPromptDir: ".pi"},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry(pi tree override): %v", err)
+	}
+	if dir, err := treeRegistry.UserPromptTargetDir("/tmp/home", Pi); err != nil || dir != filepath.Join("/tmp/home", ".pi") {
+		t.Fatalf("UserPromptTargetDir(pi) = %q, %v", dir, err)
+	}
+	if mode, entry, err := treeRegistry.UserPromptAdapter(Pi); err != nil || mode != PromptTree || entry != "" {
+		t.Fatalf("UserPromptAdapter(pi) with userPromptDir-only override = %q %q, %v; want %q \"\"", mode, entry, err, PromptTree)
+	}
+
+	// Overriding an unrelated field on pi preserves built-in concat/AGENTS.md.
+	partialRegistry, err := NewRegistry(map[ID]Definition{
+		Pi: {ProjectSkillsDir: ".pi/custom-skills"},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry(pi partial override): %v", err)
+	}
+	if mode, entry, err := partialRegistry.UserPromptAdapter(Pi); err != nil || mode != PromptConcat || entry != "AGENTS.md" {
+		t.Fatalf("UserPromptAdapter(pi) without userPromptDir override = %q %q, %v; want concat AGENTS.md", mode, entry, err)
+	}
+
+	// Explicit userPromptMode: concat with custom userPromptDir keeps built-in entry.
+	concatRegistry, err := NewRegistry(map[ID]Definition{
+		Pi: {UserPromptDir: ".pi/custom", UserPromptMode: PromptConcat},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry(pi explicit concat): %v", err)
+	}
+	if mode, entry, err := concatRegistry.UserPromptAdapter(Pi); err != nil || mode != PromptConcat || entry != "AGENTS.md" {
+		t.Fatalf("UserPromptAdapter(pi) explicit concat = %q %q, %v; want concat AGENTS.md", mode, entry, err)
+	}
+
+	// Explicit userPromptEntry with custom userPromptDir keeps built-in concat mode.
+	entryRegistry, err := NewRegistry(map[ID]Definition{
+		Pi: {UserPromptDir: ".pi/custom", UserPromptEntry: "SYSTEM.md"},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry(pi explicit entry): %v", err)
+	}
+	if mode, entry, err := entryRegistry.UserPromptAdapter(Pi); err != nil || mode != PromptConcat || entry != "SYSTEM.md" {
+		t.Fatalf("UserPromptAdapter(pi) explicit entry = %q %q, %v; want concat SYSTEM.md", mode, entry, err)
 	}
 }

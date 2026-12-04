@@ -619,9 +619,13 @@ func TestGlobalEnableAutoPromotesManagedProjectEntryAndRollsBackTogether(t *test
 	beforePromoGlobal := readTestFile(t, globalPath)
 
 	// Inject failure when writing ~/.claude.json -> project removal MUST roll back too!
+	resolvedGlobalPath, err := atomicfile.Resolve(globalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	failingManager := manager
 	failingManager.writeFile = func(path string, data []byte, mode os.FileMode) error {
-		if path == globalPath {
+		if path == resolvedGlobalPath {
 			return errors.New("injected global write failure")
 		}
 		return atomicfile.Write(path, data, mode)
@@ -752,9 +756,13 @@ func TestMultiClientGlobalAtomicRollbackAndExternalEditProtection(t *testing.T) 
 	}
 
 	// Fault-inject failure on codex -> claude (already written) must roll back byte-for-byte.
+	resolvedCodexPath, err := atomicfile.Resolve(codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	failMgr := manager
 	failMgr.writeFile = func(path string, data []byte, mode os.FileMode) error {
-		if path == codexPath {
+		if path == resolvedCodexPath {
 			return errors.New("disk full on codex")
 		}
 		return atomicfile.Write(path, data, mode)
@@ -831,6 +839,9 @@ func TestPreparedApplyTwoPhaseRollbackAndConcurrentEditRefusal(t *testing.T) {
 		if len(prepared.TargetPaths()) != 3 {
 			return fmt.Errorf("TargetPaths() = %v, want 3 paths", prepared.TargetPaths())
 		}
+		if !prepared.Changed() {
+			return errors.New("prepared.Changed() = false, want true")
+		}
 		if verifyErr := prepared.Verify(); verifyErr != nil {
 			return verifyErr
 		}
@@ -895,6 +906,21 @@ func TestPreparedApplyTwoPhaseRollbackAndConcurrentEditRefusal(t *testing.T) {
 	}
 	if !bytes.Equal([]byte(readTestFile(t, projectClaudePath)), []byte(projectOrig)) {
 		t.Fatal(".mcp.json did not restore cleanly on Rollback")
+	}
+
+	// No-op Prepare (disabling already-disabled servers) reports Changed() == false.
+	noop, err := manager.Prepare([]Operation{
+		{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: false},
+	})
+	if err != nil {
+		t.Fatalf("Prepare(no-op): %v", err)
+	}
+	if noop.Changed() {
+		t.Fatal("noop.Changed() = true, want false")
+	}
+	var nilPrepared *PreparedApply
+	if nilPrepared.Changed() {
+		t.Fatal("nil PreparedApply.Changed() = true, want false")
 	}
 }
 

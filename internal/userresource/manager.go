@@ -50,6 +50,11 @@ func (p *PreparedApply) TargetPaths() []string {
 	return p.prepared.TargetPaths()
 }
 
+// Changed reports whether Apply will mutate at least one user resource link.
+func (p *PreparedApply) Changed() bool {
+	return p != nil && p.prepared != nil && p.prepared.Changed()
+}
+
 func (p *PreparedApply) Verify() error {
 	if p == nil || p.prepared == nil {
 		return nil

@@ -172,6 +172,9 @@ func TestBundleManagerPrepareDisableRetainsAgyBackupForRollbackAndCleansOnFinali
 	if err != nil {
 		t.Fatalf("Prepare(disable): %v", err)
 	}
+	if !prepared.Changed() {
+		t.Fatal("Prepare(disable).Changed() = false, want true")
+	}
 	if err := prepared.Verify(); err != nil {
 		t.Fatalf("Verify(disable): %v", err)
 	}
@@ -229,6 +232,19 @@ func TestBundleManagerPrepareDisableRetainsAgyBackupForRollbackAndCleansOnFinali
 	}
 	if err := prepared2.Rollback(); err == nil {
 		t.Fatal("Rollback() after Finalize() = nil, want error")
+	}
+
+	// No-op Prepare (disabling an already-disabled bundle) reports Changed() == false.
+	noop, _, err := manager.Prepare(allFourBundleOps("guard", false))
+	if err != nil {
+		t.Fatalf("Prepare(no-op): %v", err)
+	}
+	if noop.Changed() {
+		t.Fatal("noop.Changed() = true, want false")
+	}
+	var nilPrepared *PreparedApply
+	if nilPrepared.Changed() {
+		t.Fatal("nil PreparedApply.Changed() = true, want false")
 	}
 }
 

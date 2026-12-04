@@ -304,3 +304,82 @@ func TestWithExclusiveSetReleasesAllLocksOnOperationError(t *testing.T) {
 		t.Fatalf("relock after failure: %v", err)
 	}
 }
+
+func TestWithExclusiveSetDeduplicatesCaseInsensitiveAliases(t *testing.T) {
+	root := t.TempDir()
+	probe := filepath.Join(root, "CaseProbe")
+	if err := os.WriteFile(probe, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "caseprobe")); err != nil {
+		t.Skip("temp directory is on a case-sensitive filesystem")
+	}
+
+	existingUpper := filepath.Join(root, "SubDir", "Config.json")
+	if err := os.MkdirAll(filepath.Dir(existingUpper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(existingUpper, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	existingLower := filepath.Join(root, "subdir", "config.json")
+	missingUpper := filepath.Join(root, "Future", "MCP.json")
+	missingLower := filepath.Join(root, "future", "mcp.json")
+
+	holderIn := make(chan struct{})
+	holderRelease := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- WithExclusiveSet([]string{
+			existingUpper,
+			existingLower,
+			missingUpper,
+			missingLower,
+		}, func() error {
+			// Also create missingUpper while holding the lock to confirm
+			// pre-create and post-create canonical keys stay identical.
+			if err := os.MkdirAll(filepath.Dir(missingUpper), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(missingUpper, []byte("{}\n"), 0o644); err != nil {
+				return err
+			}
+			close(holderIn)
+			<-holderRelease
+			return nil
+		})
+	}()
+	select {
+	case <-holderIn:
+	case err := <-holderDone:
+		t.Fatalf("WithExclusiveSet failed on case-variant aliases: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("WithExclusiveSet self-deadlocked on case-variant aliases")
+	}
+
+	waiterIn := make(chan struct{})
+	waiterDone := make(chan error, 1)
+	go func() {
+		waiterDone <- WithExclusive(missingLower, func() error {
+			close(waiterIn)
+			return nil
+		})
+	}()
+	select {
+	case <-waiterIn:
+		t.Fatal("WithExclusive via alternate case did not contend after file creation")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(holderRelease)
+	for _, done := range []chan error{holderDone, waiterDone} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("lock call failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("lock call did not finish after release")
+		}
+	}
+}

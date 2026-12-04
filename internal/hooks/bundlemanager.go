@@ -292,6 +292,11 @@ func (p *PreparedApply) TargetLockPaths() []string {
 	return paths
 }
 
+// Changed reports whether Apply will modify at least one native hook target.
+func (p *PreparedApply) Changed() bool {
+	return p != nil && p.plan != nil && len(p.plan.changed) > 0
+}
+
 // Verify re-checks every changed target against its opened snapshot without
 // writing to disk.
 func (p *PreparedApply) Verify() error {
