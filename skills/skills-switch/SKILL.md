@@ -1,6 +1,6 @@
 ---
 name: skills-switch
-description: Manage mutually exclusive project or user-global Skills, project MCP servers, commands, and hooks, plus user-global managed hook bundles, hook policy, agents, output styles, and system prompts through the skills-switch CLI, and audit every hook Claude Code, Codex, Antigravity, and Pi can run. Use when the user asks to manage these resources for a project or user account, edit hook policy, or inspect which hooks are active.
+description: Manage mutually exclusive project or user-global Skills and MCP servers, dual-scope commands and agents, project hooks, user-global managed hook bundles and hook policy, output styles, system prompts, and composite plugins through the skills-switch CLI across Claude Code, Codex, Antigravity, and Pi, and audit every hook those clients can run. Use when the user asks to manage these resources for a project or user account, toggle composite plugins, edit hook policy, or inspect which hooks are active.
 ---
 
 # Skills Switch
@@ -39,13 +39,17 @@ Use `skills-switch` as the only mutation boundary. Let it preserve unmanaged pro
    skills-switch source list --json
    skills-switch --project "$PROJECT" skills list --json
    skills-switch --project "$PROJECT" mcp list --json
+   skills-switch mcp list --scope global --json
    skills-switch --project "$PROJECT" commands list --json
+   skills-switch commands list --scope global --json
    skills-switch --project "$PROJECT" hooks list --json
    skills-switch hooks bundle list --json
    skills-switch hooks policy show --json
    skills-switch agents list --json
+   skills-switch --project "$PROJECT" agents list --scope project --json
    skills-switch output-styles list --json
    skills-switch prompt list --json
+   skills-switch --project "$PROJECT" plugin list --json
    ```
 
 6. Mutating commands (`enable`, `disable`, `add`, `import`, `remove`, `delete`) also accept `--json` and report the applied change as structured data; prefer it over parsing localized human output.
@@ -181,9 +185,16 @@ skills-switch --project "$PROJECT" skills disable \
 
 Use `skills enable` with the same argument shape to re-enable it. If the user says “this project” without naming a client, target all currently registered compatible clients in one command.
 
-## Manage Project MCP Servers
+## Manage Project and User-global MCP Servers
 
-Resolve the server name with `mcp list --json`, then mutate all requested clients atomically:
+MCP servers support `--scope project|global` (default `project`). Global MCP commands (`--scope global`, plus `mcp add|import|remove`) work outside any Git project. Built-in targets are:
+
+- `claude`: `.mcp.json` (project) / `~/.claude.json` top-level `mcpServers` (global)
+- `codex`: `.codex/config.toml` (project) / `~/.codex/config.toml` (global)
+- `agy`: `.agents/mcp_config.json` (project) / `~/.gemini/config/mcp_config.json` (global)
+- `pi`: `.pi/mcp.json` (project) / `~/.pi/agent/mcp.json` (global)
+
+Resolve the server name with `mcp list --json` (and `mcp list --scope global --json`), then mutate all requested clients atomically:
 
 ```bash
 skills-switch --project "$PROJECT" mcp disable <server> \
@@ -191,9 +202,13 @@ skills-switch --project "$PROJECT" mcp disable <server> \
 
 skills-switch --project "$PROJECT" mcp enable <server> \
   --client <client-1> --client <client-2>
+
+# Enable globally (auto-promotes matching managed project entries)
+skills-switch mcp enable <server> --scope global \
+  --client claude --client codex --client agy --client pi
 ```
 
-Do not edit `.mcp.json`, `.codex/config.toml`, or another client config directly. The CLI appends or removes only its managed server entry and preserves unrelated project configuration.
+Project and global MCP scopes are mutually exclusive per server name and client: a server enabled globally reports `global` in project scope and refuses project enablement until disabled globally; enabling globally atomically retires an identical catalog-managed project entry in the current project while leaving user-owned project overrides untouched. Do not edit `.mcp.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`, or `~/.pi/agent/mcp.json` directly: the CLI uses byte-offset JSONC splicing and targeted TOML deletion to preserve unrelated keys, comments, formatting, and symlinks verbatim.
 
 Register a new server definition in the catalog SSOT. Transport is inferred from whether you pass a command or a URL; pass `--transport` only to override:
 
@@ -220,7 +235,7 @@ skills-switch mcp import --file servers.json
 pbpaste | skills-switch mcp import
 ```
 
-Remove a server definition from the catalog. This first clears its enabled projection from every registered client, then deletes the catalog entry. Adding is catalog-level, so it takes no `--client`; removing cleans the current `--project`:
+Remove a server definition from the catalog. This first clears its enabled projections across both project and global scopes from every registered client, then deletes the catalog entry (and restores them on failure):
 
 ```bash
 skills-switch --project "$PROJECT" mcp remove <server>
@@ -312,7 +327,7 @@ It refuses to overwrite an existing Skill and rejects invalid names. After scaff
 
 ## Manage User-global System Prompts
 
-System prompt operations are user-global. Skills have an explicit project/global scope; MCP servers, commands, and legacy project hook files are project-scoped (user-global managed hook bundles are managed separately under `hooks bundle` and `hooks policy`):
+System prompt operations are user-global (including `pi-prompt` -> `~/.pi/agent/AGENTS.md`). Skills and MCP servers have mutually exclusive `--scope project|global`; commands and agents support independent `--scope project|global`; legacy project hook files are project-scoped; user-global managed hook bundles are managed under `hooks bundle` and `hooks policy`:
 
 ```bash
 skills-switch prompt list --json
@@ -329,18 +344,36 @@ Commands and hooks are catalog files under `shared/<path>` or `<client>-only/<pa
 
 ```bash
 skills-switch --project "$PROJECT" commands list --json
+skills-switch commands list --scope global --json
 skills-switch --project "$PROJECT" commands enable shared/<path> --client <client-1> --client <client-2>
-skills-switch --project "$PROJECT" commands disable shared/<path> --client <client-1> --client <client-2>
+skills-switch commands enable shared/<path> --scope global --client claude --client codex --client pi
 
 skills-switch --project "$PROJECT" hooks list --json
-skills-switch --project "$PROJECT" hooks enable <client>-only/<path> --client <client>
-skills-switch --project "$PROJECT" hooks disable <client>-only/<path> --client <client>
+skills-switch hooks enable <client>-only/<path> --client <client>
+skills-switch hooks disable <client>-only/<path> --client <client>
 
+skills-switch agents list --json
 skills-switch agents enable <client>-only/<path> --client <client>
+skills-switch --project "$PROJECT" agents enable <client>-only/<path> --scope project --client claude --client codex
 skills-switch output-styles enable claude-only/<path> --client claude
 ```
 
-Commands and legacy project hook files are project-scoped. Agents and output styles are user-global; agents are model-specific and output styles currently have only a Claude adapter. All preserve unmanaged files. Do not create or remove target symlinks manually.
+Commands default to `project` and also accept `--scope global` (`codex`, `claude`, `pi`). Agents default to `global` (`codex`, `claude`, `agy`) and also accept `--scope project` (`codex`, `claude`). Commands and agents coexist independently across project and global scopes. Legacy project hook files are project-scoped (`codex`, `claude`); output styles are user-global (`claude`). All preserve unmanaged files. Do not create or remove target symlinks manually.
+
+## Manage Composite Plugins
+
+Composite plugins live as pure composition manifests under `~/.agents/resources/plugins/<id>.yaml` (`version: 1`, `id`, `description`, `resources: {skills, mcp, hookBundles, hooks, commands, agents, outputStyles}`). They reference existing SSOT resources (requiring explicit `scope: project|global` on `skills`, `mcp`, `commands`, and `agents`) and never duplicate files or replace `hooks/.bundles/`.
+
+```bash
+skills-switch --project "$PROJECT" plugin list --json
+skills-switch --project "$PROJECT" plugin show <id> --json
+skills-switch --project "$PROJECT" plugin validate [id] --json
+skills-switch --project "$PROJECT" plugin enable <id> --dry-run --json
+skills-switch --project "$PROJECT" plugin enable <id> --json
+skills-switch --project "$PROJECT" plugin disable <id> --json
+```
+
+`plugin enable` and `plugin disable` run one locked, preflighted two-phase transaction across every participating subsystem (`mcp`, `hook-bundles`, `skills`, `hooks`, `commands`, `agents`, `output-styles`). Incompatible members are skipped per client (reported in `skipped[]`); targeting a client with zero applicable members fails cleanly; any preflight conflict aborts with zero writes; any mid-apply failure rolls back every earlier subsystem in reverse order. Global-only plugins work outside any Git repository. Check `shifts[]` (Codex hook index shifts) and `warnings[]` (including resources shared with other enabled plugins) after `plugin disable --json`. `plugin validate` exits `1` after printing JSON/human issues when invalid; `doctor` also reports invalid plugins.
 
 ## Manage User-global Hook Bundles and Policy
 
@@ -399,16 +432,17 @@ Run the nearest read command after each change:
 
 - Skill or source projection: `skills-switch --project "$PROJECT" skills list --json` (enabled copy-mode Skills must not be `stale`; re-enable to refresh)
 - Local Skill scaffold or deletion: `skills-switch skills list --json` (the id appears or is gone)
-- MCP server projection or definition: `skills-switch --project "$PROJECT" mcp list --json`
-- Project command: `skills-switch --project "$PROJECT" commands list --json`
+- MCP server projection or definition: `skills-switch --project "$PROJECT" mcp list --json` and `skills-switch mcp list --scope global --json`
+- Commands: `skills-switch --project "$PROJECT" commands list --json` and `skills-switch commands list --scope global --json`
 - Project hook: `skills-switch --project "$PROJECT" hooks list --json`
 - User-global hook bundles: `skills-switch hooks bundle list --json`
 - Hook runtime policy: `skills-switch hooks policy show --json`
 - Hooks a client can run (read-only): `skills-switch --project "$PROJECT" hooks audit --json` (exit `6` means incomplete)
-- User-global agent: `skills-switch agents list --json`
+- Agents: `skills-switch agents list --json` and `skills-switch --project "$PROJECT" agents list --scope project --json`
 - User-global output style: `skills-switch output-styles list --json`
 - Source repository: `skills-switch source list --json`
 - System prompt: `skills-switch prompt list --json` (enabled concat prompts must not be `stale`)
+- Composite plugin: `skills-switch --project "$PROJECT" plugin show <id> --json` and `skills-switch --project "$PROJECT" plugin validate --json`
 
 Finish project mutations with:
 
