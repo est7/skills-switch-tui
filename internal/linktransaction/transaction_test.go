@@ -836,8 +836,10 @@ func TestConfinedChainedSymlinkWithParentSegmentResolvesBeforeCleaning(t *testin
 		if err := os.Symlink(filepath.Join("deep", "leaf"), filepath.Join(projectRoot, "hop")); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(linkTarget, filepath.Join(projectRoot, "link")); err != nil {
-			t.Fatal(err)
+		if linkTarget != "" {
+			if err := os.Symlink(linkTarget, filepath.Join(projectRoot, "link")); err != nil {
+				t.Fatal(err)
+			}
 		}
 		src = filepath.Join(t.TempDir(), "src.md")
 		if err := os.WriteFile(src, []byte("ok\n"), 0o644); err != nil {
@@ -868,9 +870,6 @@ func TestConfinedChainedSymlinkWithParentSegmentResolvesBeforeCleaning(t *testin
 
 	t.Run("absolute chained symlink with .. resolves hop before ..", func(t *testing.T) {
 		projectRoot, src := setup(t, "")
-		if err := os.Remove(filepath.Join(projectRoot, "link")); err != nil {
-			t.Fatal(err)
-		}
 		absTarget := projectRoot + string(filepath.Separator) + "hop" + string(filepath.Separator) + ".." + string(filepath.Separator) + "items"
 		if err := os.Symlink(absTarget, filepath.Join(projectRoot, "link")); err != nil {
 			t.Fatal(err)

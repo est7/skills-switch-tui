@@ -1159,17 +1159,19 @@ func (m Manager) resolveDualScopeTargets(clientID client.ID, server Server, addA
 		addAlias(projectPath, globalPath, projectCanonical)
 		return scopeTarget{}, scopeTarget{}, true, true, nil
 	}
-	return scopeTarget{
+	projectTarget = scopeTarget{
 		path:      projectPath,
 		canonical: projectCanonical,
 		format:    projectFormat,
 		expected:  projectExpected,
-	}, scopeTarget{
+	}
+	globalTarget = scopeTarget{
 		path:      globalPath,
 		canonical: globalCanonical,
 		format:    globalFormat,
 		expected:  globalExpected,
-	}, false, true, nil
+	}
+	return projectTarget, globalTarget, false, true, nil
 }
 
 func planHasCatalogServer(plan *filePlan, path string, format client.MCPFormat, serverName string, expected map[string]any) (bool, error) {
