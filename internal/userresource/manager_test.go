@@ -730,6 +730,83 @@ func TestConcurrentStandaloneApplySerializesWithoutClobber(t *testing.T) {
 	}
 }
 
+func TestScopeGlobalRollbackRetainsParentDirWhenSymlinkSwaps(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	root := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	writeResource(t, filepath.Join(root, "shared", "deploy.md"))
+
+	catalog, err := Discover(root, KindCommand, client.DefaultRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, ok := catalog.Resource("shared/deploy.md")
+	if !ok {
+		t.Fatal("shared/deploy.md not discovered")
+	}
+
+	claudeDir := filepath.Join(userHome, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	commandsLink := filepath.Join(claudeDir, "commands")
+	if err := os.Symlink(dirA, commandsLink); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := NewManager(projectRoot, userHome, client.DefaultRegistry())
+	if err := manager.Apply([]Operation{{Resource: cmd, Client: client.Claude, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatalf("initial global Apply(): %v", err)
+	}
+	linkA := filepath.Join(dirA, "deploy.md")
+	if _, err := os.Readlink(linkA); err != nil {
+		t.Fatalf("expected symlink in dirA %s: %v", linkA, err)
+	}
+
+	prepared, err := manager.Prepare([]Operation{{Resource: cmd, Client: client.Claude, Scope: ScopeGlobal, Enabled: false}})
+	if err != nil {
+		t.Fatalf("Prepare(disable global): %v", err)
+	}
+	defer func() { _ = prepared.Close() }()
+	if err := prepared.Verify(); err != nil {
+		t.Fatalf("Verify(): %v", err)
+	}
+	if err := prepared.Apply(); err != nil {
+		t.Fatalf("Apply(): %v", err)
+	}
+	if _, err := os.Lstat(linkA); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("linkA survived disable: %v", err)
+	}
+
+	// Redirect global commands symlink from dirA to dirB before Rollback.
+	if err := os.Remove(commandsLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dirB, commandsLink); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := prepared.Rollback(); err != nil {
+		t.Fatalf("Rollback(): %v", err)
+	}
+	gotTarget, err := os.Readlink(linkA)
+	if err != nil {
+		t.Fatalf("expected restored link in dirA %s: %v", linkA, err)
+	}
+	if gotTarget != cmd.SourcePath {
+		t.Fatalf("restored linkA target = %q, want %q", gotTarget, cmd.SourcePath)
+	}
+	if _, err := os.Lstat(filepath.Join(dirB, "deploy.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dirB should remain untouched on rollback, got lstat=%v", err)
+	}
+}
+
 func writeResource(t *testing.T, path string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

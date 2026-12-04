@@ -705,13 +705,15 @@ func (m Manager) RetireAndRemove(ops []Operation, ssotPath string, stageRemove f
 			}
 			return stageErr
 		}
-		finErr := prepared.Finalize()
+		if finErr := prepared.Finalize(); finErr != nil {
+			warnings = append(warnings, fmt.Sprintf("cleanup retired projection stashes: %v", finErr))
+		}
 		if cleanup != nil {
 			if cleanupErr := cleanup(); cleanupErr != nil {
 				warnings = append(warnings, fmt.Sprintf("cleanup removed resource staging directory: %v", cleanupErr))
 			}
 		}
-		return finErr
+		return nil
 	})
 	return warnings, err
 }

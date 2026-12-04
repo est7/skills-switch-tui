@@ -663,3 +663,74 @@ func TestPrepareChangesCanonicalDuplicateAndCaseSensitivity(t *testing.T) {
 		}
 	})
 }
+
+func TestHopDotDotInLinkTargetResolvesHopBeforeParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	root := t.TempDir()
+	ssotDemo := filepath.Join(root, "catalog", "demo.md")
+	otherDemo := filepath.Join(root, "other", "catalog", "demo.md")
+	writeRegular(t, ssotDemo, "ssot\n")
+	writeRegular(t, otherDemo, "external\n")
+	if err := os.MkdirAll(filepath.Join(root, "other", "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "other", "deep"), filepath.Join(root, "hop")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Externally-owned symlink pointing to hop/../catalog/demo.md resolves to
+	// P/other/catalog/demo.md (NOT SSOT P/catalog/demo.md), so State must report
+	// StateConflict and disable must refuse to delete it.
+	externalSlot := filepath.Join(root, "demo.md")
+	rawExternalTarget := strings.Join([]string{"hop", "..", "catalog", "demo.md"}, string(filepath.Separator))
+	if err := os.Symlink(rawExternalTarget, externalSlot); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := Manager{Label: "command"}
+	state, err := mgr.State([]File{{SourcePath: ssotDemo, TargetPath: externalSlot, Root: root}})
+	if err != nil {
+		t.Fatalf("State(hop/../catalog/demo.md): %v", err)
+	}
+	if state != StateConflict {
+		t.Fatalf("State(hop/../catalog/demo.md) = %q, want %q", state, StateConflict)
+	}
+
+	var conflictErr *ConflictError
+	if err := mgr.SetEnabled([]File{{SourcePath: ssotDemo, TargetPath: externalSlot, Root: root}}, false); !errors.As(err, &conflictErr) {
+		t.Fatalf("disable(hop/../catalog/demo.md) err = %v, want *ConflictError", err)
+	}
+	assertSymlinkTarget(t, externalSlot, rawExternalTarget)
+
+	// A managed symlink using hop/../../catalog/demo.md genuinely resolves to
+	// P/catalog/demo.md, reports StateEnabled, disables cleanly, and restores its
+	// exact raw Readlink string on Rollback.
+	managedSlot := filepath.Join(root, "managed.md")
+	rawManagedTarget := strings.Join([]string{"hop", "..", "..", "catalog", "demo.md"}, string(filepath.Separator))
+	if err := os.Symlink(rawManagedTarget, managedSlot); err != nil {
+		t.Fatal(err)
+	}
+	state, err = mgr.State([]File{{SourcePath: ssotDemo, TargetPath: managedSlot, Root: root}})
+	if err != nil {
+		t.Fatalf("State(hop/../../catalog/demo.md): %v", err)
+	}
+	if state != StateEnabled {
+		t.Fatalf("State(hop/../../catalog/demo.md) = %q, want %q", state, StateEnabled)
+	}
+	prepared, err := mgr.Prepare([]File{{SourcePath: ssotDemo, TargetPath: managedSlot, Root: root}}, false)
+	if err != nil {
+		t.Fatalf("Prepare(disable managed): %v", err)
+	}
+	defer func() { _ = prepared.Close() }()
+	if err := prepared.Apply(); err != nil {
+		t.Fatalf("Apply(): %v", err)
+	}
+	assertAbsent(t, managedSlot)
+	if err := prepared.Rollback(); err != nil {
+		t.Fatalf("Rollback(): %v", err)
+	}
+	assertSymlinkTarget(t, managedSlot, rawManagedTarget)
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/est7/skills-switch-tui/internal/atomicfile"
@@ -46,6 +47,29 @@ func (p *PreparedApply) TargetPaths() []string {
 // Changed reports whether applying this plan will mutate at least one slot.
 func (p *PreparedApply) Changed() bool {
 	return p != nil && len(p.changes) > 0
+}
+
+// ChangedSlots returns the sorted, deduplicated resolved slot paths mutated by
+// this prepared plan, including implicit project auto-promotion retirements.
+func (p *PreparedApply) ChangedSlots() []string {
+	if p == nil || len(p.changes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(p.changes))
+	slots := make([]string, 0, len(p.changes))
+	for _, change := range p.changes {
+		slot := slotPathKey(change.path)
+		if slot == "" {
+			continue
+		}
+		if _, exists := seen[slot]; exists {
+			continue
+		}
+		seen[slot] = struct{}{}
+		slots = append(slots, slot)
+	}
+	sort.Strings(slots)
+	return slots
 }
 
 // MutatesPath reports whether this prepared plan includes a slot mutation for

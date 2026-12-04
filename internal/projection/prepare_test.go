@@ -884,3 +884,130 @@ func TestRetireAndRemoveCommitsStageAndWarnsWhenCleanupFailsWithoutDanglingSibli
 	}
 	assertNoStagingEntries(t, filepath.Join(projectRoot, ".agents", "skills"))
 }
+
+func TestRetireAndRemoveWarnsWhenFinalizeStashCleanupFails(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o555 enforcement requires non-root POSIX")
+	}
+
+	skillsRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+
+	skillDir := filepath.Join(skillsRoot, "local", "shared", "alpha")
+	subDir := filepath.Join(skillDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: alpha\ndescription: Test.\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "data.txt"), []byte("payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := catalog.Load(skillsRoot, client.DefaultRegistry())
+	if err != nil {
+		t.Fatalf("catalog.Load(): %v", err)
+	}
+	manager := NewWithUserHome(projectRoot, userHome, loaded)
+	skill := loaded.Sources[0].Skills[0]
+
+	if err := manager.Apply([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientAgy, Enabled: true, Scope: ScopeProject},
+	}); err != nil {
+		t.Fatalf("setup Apply(): %v", err)
+	}
+
+	copyDir := filepath.Join(projectRoot, ".agents", "skills", "alpha")
+	copySub := filepath.Join(copyDir, "sub")
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(filepath.Join(projectRoot, ".agents"), func(path string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(path, 0o755)
+			}
+			return nil
+		})
+	})
+	if err := os.Chmod(copySub, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	warnings, err := manager.RetireAndRemove(manager.DisableEverywhere([]catalog.Skill{skill}), skill.Path, func() (func() error, error) {
+		return catalog.StageRemoveLocalResource(loaded.Root, skill.Path)
+	})
+	if err != nil {
+		t.Fatalf("RetireAndRemove() error = %v, want nil with stash warning", err)
+	}
+	if len(warnings) == 0 || !strings.Contains(strings.Join(warnings, "\n"), "stashes") {
+		t.Fatalf("RetireAndRemove() warnings = %v, want stash cleanup warning", warnings)
+	}
+	if _, statErr := os.Lstat(skill.Path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("SSOT skill dir survived RetireAndRemove: %v", statErr)
+	}
+	assertMissing(t, copyDir)
+}
+
+func TestPreparedApplyChangedSlotsIncludesAutoPromotionRetirements(t *testing.T) {
+	skillsRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+
+	skillDir := filepath.Join(skillsRoot, "local", "shared", "tool")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: tool\ndescription: Test.\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		client.Codex: {
+			ProjectSkillsDir:  ".custom/skills",
+			ProjectSkillsMode: client.SkillModeCopy,
+			UserSkillsDir:     ".global/skills",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := catalog.Load(skillsRoot, registry)
+	if err != nil {
+		t.Fatalf("catalog.Load(): %v", err)
+	}
+	manager := NewWithUserHome(projectRoot, userHome, loaded)
+	skill := loaded.Sources[0].Skills[0]
+
+	if err := manager.Apply([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: client.Codex, Enabled: true, Scope: ScopeProject},
+	}); err != nil {
+		t.Fatalf("setup project Apply(): %v", err)
+	}
+
+	prepared, err := manager.Plan([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: client.Codex, Enabled: true, Scope: ScopeGlobal},
+	})
+	if err != nil {
+		t.Fatalf("Prepare(global enable): %v", err)
+	}
+
+	gotSlots := prepared.ChangedSlots()
+	wantProject := slotPathKey(filepath.Join(projectRoot, ".custom", "skills", "tool"))
+	wantGlobal := slotPathKey(filepath.Join(userHome, ".global", "skills", "tool"))
+	if len(gotSlots) != 2 || !containsString(gotSlots, wantProject) || !containsString(gotSlots, wantGlobal) {
+		t.Fatalf("ChangedSlots() = %v, want [%s, %s]", gotSlots, wantProject, wantGlobal)
+	}
+	var nilPrepared *PreparedApply
+	if nilPrepared.ChangedSlots() != nil {
+		t.Fatalf("nil PreparedApply.ChangedSlots() = %v, want nil", nilPrepared.ChangedSlots())
+	}
+}
+
+func containsString(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}

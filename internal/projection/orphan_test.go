@@ -253,6 +253,72 @@ func TestPruneOrphansPreservesLinkReplacedSinceDetection(t *testing.T) {
 	}
 }
 
+func TestOrphanedProjectionsBestEffortIsolatesBrokenClientDir(t *testing.T) {
+	projectRoot := t.TempDir()
+	sourceRoot := t.TempDir()
+	gone := newSkill(t, sourceRoot, "gone")
+	kept := newSkill(t, sourceRoot, "kept")
+	modified := newSkill(t, sourceRoot, "modified")
+	modified.Targets[catalog.ClientAgy] = true
+	before := sourceWith(sourceRoot, gone, kept, modified)
+	manager := New(projectRoot, catalog.Catalog{Clients: client.DefaultRegistry(), Sources: []catalog.Source{before}})
+
+	if err := manager.Apply([]Operation{
+		{Skills: []catalog.Skill{gone, kept}, Client: catalog.ClientCodex, Enabled: true, Scope: ScopeProject},
+		{Skills: []catalog.Skill{modified}, Client: catalog.ClientAgy, Enabled: true, Scope: ScopeProject},
+	}); err != nil {
+		t.Fatalf("setup Apply(): %v", err)
+	}
+
+	// Corrupt claude's projection directory into a regular file.
+	claudeDir := filepath.Join(projectRoot, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeSkillsPath := filepath.Join(claudeDir, "skills")
+	if err := os.WriteFile(claudeSkillsPath, []byte("not-a-dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify agy's copy locally and delete upstream gone & modified.
+	if err := os.WriteFile(filepath.Join(projectRoot, ".agents", "skills", "modified", "SKILL.md"), []byte("modified locally\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(gone.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(modified.Path); err != nil {
+		t.Fatal(err)
+	}
+	after := sourceWith(sourceRoot, kept)
+
+	// Fail-fast methods continue to reject broken projection directories for write callers.
+	if _, err := manager.OrphanedProjections([]catalog.Source{after}); err == nil {
+		t.Fatal("OrphanedProjections() succeeded despite regular file at .claude/skills")
+	}
+	if _, err := manager.OrphanedModifiedCopiesAt([]catalog.Source{after}, ScopeProject); err == nil {
+		t.Fatal("OrphanedModifiedCopiesAt() succeeded despite regular file at .claude/skills")
+	}
+
+	// Best-effort helpers surface claude's directory error as an InspectionIssue while
+	// still returning healthy sibling client (codex/agy) orphans and modified copies.
+	orphans, orphanIssues := manager.OrphanedProjectionsBestEffort([]catalog.Source{after}, ScopeProject)
+	if len(orphans) != 1 || orphans[0].Name != "gone" {
+		t.Fatalf("OrphanedProjectionsBestEffort() orphans = %#v, want [gone]", orphans)
+	}
+	if len(orphanIssues) != 1 || orphanIssues[0].Client != client.Claude || orphanIssues[0].Path != claudeSkillsPath {
+		t.Fatalf("OrphanedProjectionsBestEffort() issues = %#v, want 1 issue for claude %s", orphanIssues, claudeSkillsPath)
+	}
+
+	conflicts, conflictIssues := manager.OrphanedModifiedCopiesAtBestEffort([]catalog.Source{after}, ScopeProject)
+	if len(conflicts) != 1 || conflicts[0].Name != "modified" {
+		t.Fatalf("OrphanedModifiedCopiesAtBestEffort() conflicts = %#v, want [modified]", conflicts)
+	}
+	if len(conflictIssues) != 1 || conflictIssues[0].Client != client.Claude || conflictIssues[0].Path != claudeSkillsPath {
+		t.Fatalf("OrphanedModifiedCopiesAtBestEffort() issues = %#v, want 1 issue for claude %s", conflictIssues, claudeSkillsPath)
+	}
+}
+
 func sourceWith(root string, skills ...catalog.Skill) catalog.Source {
 	return catalog.Source{ID: "vendor-shared/test", Kind: catalog.SourceVendor, Path: root, Skills: skills}
 }

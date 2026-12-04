@@ -23,24 +23,68 @@ type Orphan struct {
 	Target string
 }
 
+// InspectionIssue records a non-fatal directory or entry inspection failure
+// encountered during best-effort orphan scanning.
+type InspectionIssue struct {
+	Client client.ID
+	Scope  Scope
+	Path   string
+	Err    error
+}
+
+type issueCollector struct {
+	issues []InspectionIssue
+	seen   map[string]bool
+}
+
+func (c *issueCollector) add(clientID client.ID, scope Scope, path string, err error) {
+	if err == nil {
+		return
+	}
+	if c.seen == nil {
+		c.seen = make(map[string]bool)
+	}
+	key := string(clientID) + "\x00" + string(scope) + "\x00" + canonicalSlotPath(path)
+	if c.seen[key] {
+		return
+	}
+	c.seen[key] = true
+	c.issues = append(c.issues, InspectionIssue{
+		Client: clientID,
+		Scope:  scope,
+		Path:   path,
+		Err:    err,
+	})
+}
+
 func (m Manager) OrphanedProjections(sources []catalog.Source) ([]Orphan, error) {
 	return m.OrphanedProjectionsAt(sources, ScopeProject)
 }
 
 func (m Manager) OrphanedProjectionsAt(sources []catalog.Source, scope Scope) ([]Orphan, error) {
-	orphans, err := m.orphanedProjectionsAt(sources, scope, false)
+	orphans, err := m.orphanedProjectionsAt(sources, scope, false, nil)
 	if err != nil {
 		return nil, err
 	}
-	stale, err := m.staleProjectionsAt(scope)
+	stale, err := m.staleProjectionsAt(scope, nil)
 	if err != nil {
 		return nil, err
 	}
 	return append(orphans, stale...), nil
 }
 
+// OrphanedProjectionsBestEffort scans every client in scope for orphaned and
+// stale projections, recording per-client directory or entry inspection
+// errors in issues instead of aborting healthy sibling clients.
+func (m Manager) OrphanedProjectionsBestEffort(sources []catalog.Source, scope Scope) ([]Orphan, []InspectionIssue) {
+	var issues issueCollector
+	orphans, _ := m.orphanedProjectionsAt(sources, scope, false, &issues)
+	stale, _ := m.staleProjectionsAt(scope, &issues)
+	return append(orphans, stale...), issues.issues
+}
+
 func (m Manager) OrphanedProjectionsAfterRefreshAt(sources []catalog.Source, scope Scope) ([]Orphan, error) {
-	return m.orphanedProjectionsAt(sources, scope, true)
+	return m.orphanedProjectionsAt(sources, scope, true, nil)
 }
 
 // OrphanedConflict is a managed copy whose upstream provider is no longer live
@@ -60,8 +104,26 @@ type OrphanedConflict struct {
 // Doctor uses this so modified orphaned copies stay visible as conflicts even
 // though PruneOrphans refuses to delete them.
 func (m Manager) OrphanedModifiedCopiesAt(sources []catalog.Source, scope Scope) ([]OrphanedConflict, error) {
+	return m.orphanedModifiedCopiesAt(sources, scope, nil)
+}
+
+// OrphanedModifiedCopiesAtBestEffort scans every client in scope for locally
+// modified or corrupt-marker managed copies, recording per-client directory or
+// entry inspection errors in issues instead of aborting healthy sibling clients.
+func (m Manager) OrphanedModifiedCopiesAtBestEffort(sources []catalog.Source, scope Scope) ([]OrphanedConflict, []InspectionIssue) {
+	var issues issueCollector
+	conflicts, _ := m.orphanedModifiedCopiesAt(sources, scope, &issues)
+	return conflicts, issues.issues
+}
+
+func (m Manager) orphanedModifiedCopiesAt(sources []catalog.Source, scope Scope, issues *issueCollector) ([]OrphanedConflict, error) {
 	if scope == ScopeGlobal && m.userHome == "" {
-		return nil, errors.New("global skill scope requires a user home")
+		err := errors.New("global skill scope requires a user home")
+		if issues == nil {
+			return nil, err
+		}
+		issues.add("", scope, "", err)
+		return nil, nil
 	}
 	liveNames := make(map[string]bool)
 	for _, source := range sources {
@@ -90,7 +152,12 @@ func (m Manager) OrphanedModifiedCopiesAt(sources []catalog.Source, scope Scope)
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read projection directory %s: %w", targetDir, err)
+			readErr := fmt.Errorf("read projection directory %s: %w", targetDir, err)
+			if issues == nil {
+				return nil, readErr
+			}
+			issues.add(clientID, scope, targetDir, readErr)
+			continue
 		}
 		for _, dirEntry := range entries {
 			if isStagingEntryName(dirEntry.Name()) || liveNames[dirEntry.Name()] {
@@ -99,7 +166,12 @@ func (m Manager) OrphanedModifiedCopiesAt(sources []catalog.Source, scope Scope)
 			entryPath := filepath.Join(targetDir, dirEntry.Name())
 			entry, err := inspectEntry(entryPath)
 			if err != nil {
-				return nil, fmt.Errorf("inspect projection %s: %w", entryPath, err)
+				inspectErr := fmt.Errorf("inspect projection %s: %w", entryPath, err)
+				if issues == nil {
+					return nil, inspectErr
+				}
+				issues.add(clientID, scope, entryPath, inspectErr)
+				continue
 			}
 			if entry.kind != entryModifiedManagedCopy {
 				continue
@@ -117,9 +189,14 @@ func (m Manager) OrphanedModifiedCopiesAt(sources []catalog.Source, scope Scope)
 	return conflicts, nil
 }
 
-func (m Manager) orphanedProjectionsAt(sources []catalog.Source, scope Scope, refreshed bool) ([]Orphan, error) {
+func (m Manager) orphanedProjectionsAt(sources []catalog.Source, scope Scope, refreshed bool, issues *issueCollector) ([]Orphan, error) {
 	if scope == ScopeGlobal && m.userHome == "" {
-		return nil, errors.New("global skill scope requires a user home")
+		err := errors.New("global skill scope requires a user home")
+		if issues == nil {
+			return nil, err
+		}
+		issues.add("", scope, "", err)
+		return nil, nil
 	}
 	orphans := make([]Orphan, 0)
 	for _, source := range sources {
@@ -162,7 +239,12 @@ func (m Manager) orphanedProjectionsAt(sources []catalog.Source, scope Scope, re
 				continue
 			}
 			if err != nil {
-				return nil, fmt.Errorf("read projection directory %s: %w", targetDir, err)
+				readErr := fmt.Errorf("read projection directory %s: %w", targetDir, err)
+				if issues == nil {
+					return nil, readErr
+				}
+				issues.add(clientID, scope, targetDir, readErr)
+				continue
 			}
 			for _, dirEntry := range entries {
 				if isStagingEntryName(dirEntry.Name()) {
@@ -171,7 +253,12 @@ func (m Manager) orphanedProjectionsAt(sources []catalog.Source, scope Scope, re
 				entryPath := filepath.Join(targetDir, dirEntry.Name())
 				entry, err := inspectEntry(entryPath)
 				if err != nil {
-					return nil, fmt.Errorf("inspect projection %s: %w", entryPath, err)
+					inspectErr := fmt.Errorf("inspect projection %s: %w", entryPath, err)
+					if issues == nil {
+						return nil, inspectErr
+					}
+					issues.add(clientID, scope, entryPath, inspectErr)
+					continue
 				}
 				if entry.kind != entrySymlink && entry.kind != entryManagedCopy {
 					// Never treat a user-owned regular file, directory, or
@@ -200,9 +287,14 @@ func (m Manager) orphanedProjectionsAt(sources []catalog.Source, scope Scope, re
 	return orphans, nil
 }
 
-func (m Manager) staleProjectionsAt(scope Scope) ([]Orphan, error) {
+func (m Manager) staleProjectionsAt(scope Scope, issues *issueCollector) ([]Orphan, error) {
 	if scope == ScopeGlobal && m.userHome == "" {
-		return nil, errors.New("global skill scope requires a user home")
+		err := errors.New("global skill scope requires a user home")
+		if issues == nil {
+			return nil, err
+		}
+		issues.add("", scope, "", err)
+		return nil, nil
 	}
 	capability := client.CapabilityProjectSkills
 	if scope == ScopeGlobal {
@@ -225,7 +317,12 @@ func (m Manager) staleProjectionsAt(scope Scope) ([]Orphan, error) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read projection directory %s: %w", targetDir, err)
+			readErr := fmt.Errorf("read projection directory %s: %w", targetDir, err)
+			if issues == nil {
+				return nil, readErr
+			}
+			issues.add(clientID, scope, targetDir, readErr)
+			continue
 		}
 		for _, dirEntry := range entries {
 			if isStagingEntryName(dirEntry.Name()) {
@@ -234,7 +331,12 @@ func (m Manager) staleProjectionsAt(scope Scope) ([]Orphan, error) {
 			entryPath := filepath.Join(targetDir, dirEntry.Name())
 			entry, err := inspectEntry(entryPath)
 			if err != nil {
-				return nil, fmt.Errorf("inspect projection %s: %w", entryPath, err)
+				inspectErr := fmt.Errorf("inspect projection %s: %w", entryPath, err)
+				if issues == nil {
+					return nil, inspectErr
+				}
+				issues.add(clientID, scope, entryPath, inspectErr)
+				continue
 			}
 			if entry.kind != entrySymlink && entry.kind != entryManagedCopy {
 				continue

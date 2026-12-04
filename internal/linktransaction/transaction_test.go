@@ -1070,27 +1070,7 @@ func TestRollbackUsesRetainedParentHandleWhenRealParentDirectoryIsReplaced(t *te
 }
 
 func TestResolveAbsoluteSymlinkInsideCanonicalIsCaseSensitive(t *testing.T) {
-	t.Run("relWithinCanonicalRoot rejects case mismatch and sibling prefixes", func(t *testing.T) {
-		sep := string(filepath.Separator)
-		root := filepath.Clean(sep + "P" + sep + "Dev")
-		if rel, ok := relWithinCanonicalRoot(root, filepath.Clean(sep+"P"+sep+"dev"+sep+"items")); ok {
-			t.Fatalf("relWithinCanonicalRoot(%q, P/dev/items) = (%q, true), want false", root, rel)
-		}
-		if rel, ok := relWithinCanonicalRoot(root, filepath.Clean(sep+"P"+sep+"Dev2"+sep+"items")); ok {
-			t.Fatalf("relWithinCanonicalRoot(%q, P/Dev2/items) = (%q, true), want false", root, rel)
-		}
-		if rel, ok := relWithinCanonicalRoot(root, root); !ok || rel != "." {
-			t.Fatalf("relWithinCanonicalRoot(%q, same) = (%q, %v), want (\".\", true)", root, rel, ok)
-		}
-		if rel, ok := relWithinCanonicalRoot(root, filepath.Join(root, "items")); !ok || rel != "items" {
-			t.Fatalf("relWithinCanonicalRoot(%q, items) = (%q, %v), want (\"items\", true)", root, rel, ok)
-		}
-	})
-
-	t.Run("resolveAbsoluteSymlinkInsideCanonical handles valid, dangling, sibling, and case-sensitive paths", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("symlinks require privileges on Windows")
-		}
+	t.Run("relWithinRootByIdentity enforces filesystem identity and sibling boundaries", func(t *testing.T) {
 		base := t.TempDir()
 		devRoot := filepath.Join(base, "Dev")
 		devItems := filepath.Join(devRoot, "items")
@@ -1101,10 +1081,70 @@ func TestResolveAbsoluteSymlinkInsideCanonicalIsCaseSensitive(t *testing.T) {
 		if err := os.MkdirAll(siblingItems, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		rootInfo, err := os.Stat(devRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if rel, ok, err := relWithinRootByIdentity(rootInfo, siblingItems); err != nil || ok {
+			t.Fatalf("relWithinRootByIdentity(%q, Dev2/items) = (%q, %v, %v), want false", devRoot, rel, ok, err)
+		}
+		if rel, ok, err := relWithinRootByIdentity(rootInfo, devRoot); err != nil || !ok || rel != "." {
+			t.Fatalf("relWithinRootByIdentity(%q, same) = (%q, %v, %v), want (\".\", true, nil)", devRoot, rel, ok, err)
+		}
+		if rel, ok, err := relWithinRootByIdentity(rootInfo, devItems); err != nil || !ok || rel != "items" {
+			t.Fatalf("relWithinRootByIdentity(%q, items) = (%q, %v, %v), want (\"items\", true, nil)", devRoot, rel, ok, err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(base, "dev")); errors.Is(statErr, os.ErrNotExist) {
+			lowerItems := filepath.Join(base, "dev", "items")
+			if err := os.MkdirAll(lowerItems, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if rel, ok, err := relWithinRootByIdentity(rootInfo, lowerItems); err != nil || ok {
+				t.Fatalf("relWithinRootByIdentity(CS dev/items) = (%q, %v, %v), want false", rel, ok, err)
+			}
+		}
+	})
+
+	t.Run("resolveAbsoluteSymlinkInsideCanonical handles valid, dangling, sibling, and case-variant identity paths", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require privileges on Windows")
+		}
+		base := t.TempDir()
+		devRoot := filepath.Join(base, "Dev")
+		devItems := filepath.Join(devRoot, "items")
+		sensitiveItems := filepath.Join(devRoot, "Sensitive", "items")
+		siblingItems := filepath.Join(base, "Dev2", "items")
+		if err := os.MkdirAll(devItems, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(sensitiveItems, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(siblingItems, 0o755); err != nil {
+			t.Fatal(err)
+		}
 
 		rel, broken, err := resolveAbsoluteSymlinkInsideCanonical(devRoot, devItems, devRoot, devItems)
 		if err != nil || broken || rel != "items" {
 			t.Fatalf("resolveAbsoluteSymlinkInsideCanonical(inside) = (%q, %v, %v), want (\"items\", false, nil)", rel, broken, err)
+		}
+
+		// When parent filesystem is case-insensitive (e.g. Windows C:\Repo vs c:\repo),
+		// os.SameFile accepts the mixed-case child while preserving exact relative segments.
+		lowerRoot := filepath.Join(base, "dev")
+		if lowerInfo, statErr := os.Stat(lowerRoot); statErr == nil {
+			devInfo, err := os.Stat(devRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if os.SameFile(devInfo, lowerInfo) {
+				rel, broken, err := resolveAbsoluteSymlinkInsideCanonical(lowerRoot, sensitiveItems, lowerRoot, sensitiveItems)
+				wantRel := filepath.Join("Sensitive", "items")
+				if err != nil || broken || rel != wantRel {
+					t.Fatalf("resolveAbsoluteSymlinkInsideCanonical(mixed-case CI root) = (%q, %v, %v), want (%q, false, nil)", rel, broken, err, wantRel)
+				}
+			}
 		}
 
 		_, broken, err = resolveAbsoluteSymlinkInsideCanonical(devRoot, filepath.Join(devRoot, "missing"), devRoot, "missing")
@@ -1126,5 +1166,118 @@ func TestResolveAbsoluteSymlinkInsideCanonicalIsCaseSensitive(t *testing.T) {
 				t.Fatalf("resolveAbsoluteSymlinkInsideCanonical(case-mismatch on CS dir) err = %v, want escapes root", err)
 			}
 		}
+	})
+}
+
+func TestUnconfinedRollbackAndDirCleanupRetainParentHandle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("remove rollback restores link in original dir A after symlink swaps A to B", func(t *testing.T) {
+		root := t.TempDir()
+		dirA := filepath.Join(root, "dirA")
+		dirB := filepath.Join(root, "dirB")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dirB, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ssotDir := filepath.Join(root, "ssot")
+		if err := os.MkdirAll(ssotDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srcOld := filepath.Join(ssotDir, "old.md")
+		if err := os.WriteFile(srcOld, []byte("old\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		commandsLink := filepath.Join(root, "commands")
+		if err := os.Symlink(dirA, commandsLink); err != nil {
+			t.Fatal(err)
+		}
+		slot := filepath.Join(commandsLink, "cmd.md")
+		if err := os.Symlink(srcOld, slot); err != nil {
+			t.Fatal(err)
+		}
+
+		applied, err := (Engine{Label: "command"}).Execute([]Change{
+			Remove(slot, srcOld),
+		})
+		if err != nil {
+			t.Fatalf("Execute(Remove): %v", err)
+		}
+		assertMissing(t, filepath.Join(dirA, "cmd.md"))
+
+		// Swap global commands symlink from dirA to dirB before rollback.
+		if err := os.Remove(commandsLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirB, commandsLink); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := applied.Restore(); err != nil {
+			t.Fatalf("Restore(): %v", err)
+		}
+		assertTarget(t, filepath.Join(dirA, "cmd.md"), srcOld)
+		assertMissing(t, filepath.Join(dirB, "cmd.md"))
+	})
+
+	t.Run("create rollback removes link and cleans up created dir inside A after symlink swaps A to B", func(t *testing.T) {
+		root := t.TempDir()
+		dirA := filepath.Join(root, "dirA")
+		dirB := filepath.Join(root, "dirB")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dirB, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ssotDir := filepath.Join(root, "ssot")
+		if err := os.MkdirAll(ssotDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srcNew := filepath.Join(ssotDir, "new.md")
+		srcKeep := filepath.Join(ssotDir, "keep.md")
+		if err := os.WriteFile(srcNew, []byte("new\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(srcKeep, []byte("keep\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(srcKeep, filepath.Join(dirB, "sub", "cmd.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		commandsLink := filepath.Join(root, "commands")
+		if err := os.Symlink(dirA, commandsLink); err != nil {
+			t.Fatal(err)
+		}
+		slot := filepath.Join(commandsLink, "sub", "cmd.md")
+
+		applied, err := (Engine{Label: "command"}).Execute([]Change{
+			Create(slot, srcNew),
+		})
+		if err != nil {
+			t.Fatalf("Execute(Create): %v", err)
+		}
+		assertTarget(t, filepath.Join(dirA, "sub", "cmd.md"), srcNew)
+
+		// Swap global commands symlink from dirA to dirB before rollback.
+		if err := os.Remove(commandsLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirB, commandsLink); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := applied.Restore(); err != nil {
+			t.Fatalf("Restore(): %v", err)
+		}
+		assertMissing(t, filepath.Join(dirA, "sub", "cmd.md"))
+		assertMissing(t, filepath.Join(dirA, "sub"))
+		assertTarget(t, filepath.Join(dirB, "sub", "cmd.md"), srcKeep)
 	})
 }

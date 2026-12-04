@@ -650,6 +650,9 @@ func canonicalTargetParent(path string) string {
 }
 
 func resolveLinkTargetWithRoots(roots *linktransaction.RootSet, root, linkPath, rawTarget string) string {
+	if rawTarget == "" {
+		return ""
+	}
 	resolved := rawTarget
 	if isRelativeTarget(rawTarget) {
 		parentDir := filepath.Dir(linkPath)
@@ -660,9 +663,70 @@ func resolveLinkTargetWithRoots(roots *linktransaction.RootSet, root, linkPath, 
 		} else if canonParent, err := atomicfile.CanonicalPath(parentDir); err == nil {
 			parentDir = canonParent
 		}
-		resolved = filepath.Join(parentDir, rawTarget)
+		if strings.HasSuffix(parentDir, string(filepath.Separator)) {
+			resolved = parentDir + rawTarget
+		} else {
+			resolved = parentDir + string(filepath.Separator) + rawTarget
+		}
 	}
-	return canonicalTargetParent(resolved)
+	return resolveRawTargetParent(resolved)
+}
+
+// resolveRawTargetParent expands intermediate symlinks segment-by-segment via
+// atomicfile.EvalPath before resolving ".." segments, without dereferencing a
+// final non-traversal leaf segment.
+func resolveRawTargetParent(rawPath string) string {
+	if rawPath == "" {
+		return ""
+	}
+	if os.IsPathSeparator(rawPath[len(rawPath)-1]) {
+		canon, err := atomicfile.CanonicalPath(rawPath)
+		if err != nil {
+			return ""
+		}
+		return canon
+	}
+	rawDir, base := splitRawParentLeaf(rawPath)
+	if base == "" || base == "." || base == ".." {
+		canon, err := atomicfile.CanonicalPath(rawPath)
+		if err != nil {
+			return ""
+		}
+		return canon
+	}
+	evalDir, err := atomicfile.EvalPath(rawDir)
+	if err != nil {
+		return ""
+	}
+	canonDir, err := atomicfile.CanonicalPath(evalDir)
+	if err != nil {
+		canonDir = evalDir
+	}
+	if dirIsCaseInsensitive(canonDir) {
+		base = strings.ToLower(base)
+	}
+	return filepath.Join(canonDir, base)
+}
+
+func splitRawParentLeaf(path string) (parent, leaf string) {
+	volLen := len(filepath.VolumeName(path))
+	lastSep := -1
+	for i := len(path) - 1; i >= volLen; i-- {
+		if os.IsPathSeparator(path[i]) {
+			lastSep = i
+			break
+		}
+	}
+	if lastSep < 0 {
+		if volLen > 0 {
+			return path[:volLen], path[volLen:]
+		}
+		return ".", path
+	}
+	if lastSep == volLen || lastSep == 0 {
+		return path[:lastSep+1], path[lastSep+1:]
+	}
+	return path[:lastSep], path[lastSep+1:]
 }
 
 func matchingLegacySourceWithRoots(roots *linktransaction.RootSet, root, path string, sources []string) (string, bool, error) {
