@@ -30,18 +30,20 @@ type rootOptions struct {
 }
 
 type runtime struct {
-	catalog       catalog.Catalog
-	projectRoot   string
-	userHome      string
-	projection    projection.Manager
-	translator    i18n.Translator
-	resources     resource.Layout
-	manager       source.Manager
-	mcpCatalog    mcp.Catalog
-	mcpManager    mcp.Manager
-	prompts       systemprompt.Catalog
-	promptMgr     systemprompt.Manager
-	userResources map[userresource.Kind]managedUserResource
+	catalog          catalog.Catalog
+	projectRoot      string
+	userHome         string
+	projection       projection.Manager
+	translator       i18n.Translator
+	resources        resource.Layout
+	manager          source.Manager
+	mcpCatalog       mcp.Catalog
+	mcpManager       mcp.Manager
+	prompts          systemprompt.Catalog
+	promptsErr       error
+	promptMgr        systemprompt.Manager
+	userResources    map[userresource.Kind]managedUserResource
+	userResourceErrs map[userresource.Kind]error
 }
 
 type managedUserResource struct {
@@ -352,10 +354,18 @@ func skillClientIDs(registry client.Registry, scope projection.Scope) []client.I
 }
 
 func loadRuntime(options *rootOptions) (runtime, error) {
-	return loadRuntimeWithProjectRequired(options, true)
+	return loadRuntimeWithOptions(options, true, false)
+}
+
+func loadDoctorRuntime(options *rootOptions) (runtime, error) {
+	return loadRuntimeWithOptions(options, true, true)
 }
 
 func loadRuntimeWithProjectRequired(options *rootOptions, requireProject bool) (runtime, error) {
+	return loadRuntimeWithOptions(options, requireProject, false)
+}
+
+func loadRuntimeWithOptions(options *rootOptions, requireProject bool, tolerateDiscoveryErrs bool) (runtime, error) {
 	base, err := loadCatalogRuntime(options)
 	if err != nil {
 		return runtime{}, err
@@ -372,15 +382,27 @@ func loadRuntimeWithProjectRequired(options *rootOptions, requireProject bool) (
 	if err != nil {
 		return runtime{}, err
 	}
-	prompts, err := systemprompt.Discover(base.resources.SystemPromptsRoot(), base.catalog.Clients)
-	if err != nil {
-		return runtime{}, err
+	prompts, promptsErr := systemprompt.Discover(base.resources.SystemPromptsRoot(), base.catalog.Clients)
+	if promptsErr != nil {
+		if !tolerateDiscoveryErrs {
+			return runtime{}, promptsErr
+		}
+		prompts = systemprompt.Catalog{Root: base.resources.SystemPromptsRoot()}
 	}
 	userResources := make(map[userresource.Kind]managedUserResource)
+	var userResourceErrs map[userresource.Kind]error
 	for _, descriptor := range userresource.Descriptors() {
-		resources, discoverErr := userresource.Discover(base.resources.UserResourceRoot(descriptor.Directory), descriptor.Kind, base.catalog.Clients)
+		root := base.resources.UserResourceRoot(descriptor.Directory)
+		resources, discoverErr := userresource.Discover(root, descriptor.Kind, base.catalog.Clients)
 		if discoverErr != nil {
-			return runtime{}, discoverErr
+			if !tolerateDiscoveryErrs {
+				return runtime{}, discoverErr
+			}
+			if userResourceErrs == nil {
+				userResourceErrs = make(map[userresource.Kind]error)
+			}
+			userResourceErrs[descriptor.Kind] = discoverErr
+			resources = userresource.Catalog{Kind: descriptor.Kind, Root: root}
 		}
 		userResources[descriptor.Kind] = managedUserResource{
 			catalog: resources,
@@ -388,18 +410,20 @@ func loadRuntimeWithProjectRequired(options *rootOptions, requireProject bool) (
 		}
 	}
 	return runtime{
-		catalog:       base.catalog,
-		projectRoot:   projectRoot,
-		userHome:      userHome,
-		projection:    projection.NewWithUserHome(projectRoot, userHome, base.catalog),
-		translator:    base.translator,
-		resources:     base.resources,
-		manager:       base.manager,
-		mcpCatalog:    mcpCatalog,
-		mcpManager:    mcp.NewManagerWithUserHome(projectRoot, userHome, mcpCatalog, base.catalog.Clients),
-		prompts:       prompts,
-		promptMgr:     systemprompt.NewManager(userHome, base.catalog.Clients),
-		userResources: userResources,
+		catalog:          base.catalog,
+		projectRoot:      projectRoot,
+		userHome:         userHome,
+		projection:       projection.NewWithUserHome(projectRoot, userHome, base.catalog),
+		translator:       base.translator,
+		resources:        base.resources,
+		manager:          base.manager,
+		mcpCatalog:       mcpCatalog,
+		mcpManager:       mcp.NewManagerWithUserHome(projectRoot, userHome, mcpCatalog, base.catalog.Clients),
+		prompts:          prompts,
+		promptsErr:       promptsErr,
+		promptMgr:        systemprompt.NewManager(userHome, base.catalog.Clients),
+		userResources:    userResources,
+		userResourceErrs: userResourceErrs,
 	}, nil
 }
 

@@ -318,7 +318,7 @@ type userResourceSlotKey struct {
 }
 
 func (m Model) userResourceSlot(descriptor userresource.Descriptor, res userresource.Resource, clientID client.ID, scope userresource.Scope) (userResourceSlotKey, bool) {
-	if !m.catalog.Clients.Supports(clientID, mustUserResourceCap(descriptor, scope)) {
+	if !res.Supports(clientID) || !m.catalog.Clients.Supports(clientID, mustUserResourceCap(descriptor, scope)) {
 		return userResourceSlotKey{}, false
 	}
 	baseDir := m.project
@@ -349,7 +349,7 @@ func mustUserResourceCap(descriptor userresource.Descriptor, scope userresource.
 
 func (m *Model) refreshUserResourceOperationStates(operations []userresource.Operation) {
 	touched := make(map[userResourceClientKey]userresource.Resource, len(operations))
-	slotsByKind := make(map[userresource.Kind]map[userResourceSlotKey]struct{})
+	wantedSlots := make(map[userResourceSlotKey]struct{})
 
 	for _, operation := range operations {
 		kind := operation.Resource.Kind
@@ -364,10 +364,7 @@ func (m *Model) refreshUserResourceOperationStates(operations []userresource.Ope
 			scope = descriptor.DefaultScope
 		}
 		if slot, ok := m.userResourceSlot(descriptor, operation.Resource, operation.Client, scope); ok {
-			if slotsByKind[kind] == nil {
-				slotsByKind[kind] = make(map[userResourceSlotKey]struct{})
-			}
-			slotsByKind[kind][slot] = struct{}{}
+			wantedSlots[slot] = struct{}{}
 		}
 		// Always refresh the toggled resource across all supporting clients.
 		for _, scopeTarget := range descriptor.Scopes {
@@ -378,24 +375,23 @@ func (m *Model) refreshUserResourceOperationStates(operations []userresource.Ope
 		}
 	}
 
-	// Refresh every resource (e.g. shared/foo.md vs claude-only/foo.md) whose
-	// target slot resolves to the same canonical parent directory + filename.
-	for kind, wantedSlots := range slotsByKind {
-		descriptor, err := userresource.Describe(kind)
-		if err != nil {
-			continue
-		}
-		set := m.userResourceSets[kind]
-		for _, res := range set.Catalog.Resources {
-			for _, scopeTarget := range descriptor.Scopes {
-				for _, clientID := range m.catalog.Clients.IDsFor(scopeTarget.Capability) {
-					slot, ok := m.userResourceSlot(descriptor, res, clientID, scopeTarget.Scope)
-					if !ok {
-						continue
-					}
-					if _, match := wantedSlots[slot]; match {
-						key := userResourceClientKey{kind: kind, resource: res.ID, client: clientID}
-						touched[key] = res
+	if len(wantedSlots) > 0 {
+		// Refresh every resource across all kinds whose target slot resolves to
+		// the same canonical parent directory + filename (e.g. shared/foo.md vs
+		// claude-only/foo.md, or projectCommandsDir == projectAgentsDir).
+		for _, descriptor := range userresource.Descriptors() {
+			set := m.userResourceSets[descriptor.Kind]
+			for _, res := range set.Catalog.Resources {
+				for _, scopeTarget := range descriptor.Scopes {
+					for _, clientID := range m.catalog.Clients.IDsFor(scopeTarget.Capability) {
+						slot, ok := m.userResourceSlot(descriptor, res, clientID, scopeTarget.Scope)
+						if !ok {
+							continue
+						}
+						if _, match := wantedSlots[slot]; match {
+							key := userResourceClientKey{kind: descriptor.Kind, resource: res.ID, client: clientID}
+							touched[key] = res
+						}
 					}
 				}
 			}

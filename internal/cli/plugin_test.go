@@ -575,5 +575,114 @@ func TestSkillsListGlobalWithValidNonGitProjectFlag(t *testing.T) {
 	}
 }
 
+func TestDoctorJSONKeepsDistinctProjectMCPErrorWithPrefixOverlappingGlobalPath(t *testing.T) {
+	userHome := t.TempDir()
+	projectRoot := filepath.Join(userHome, "sub-repo")
+	resourceRoot := t.TempDir()
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	if err := os.MkdirAll(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(resourceRoot, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Configure a client whose global MCP path (<home>/sub) is a literal string
+	// prefix of its project MCP path (<home>/sub-repo/.prefixclient-mcp.json).
+	writePluginTestFile(t, filepath.Join(resourceRoot, "registry.yaml"), `version: 1
+clients:
+  prefixclient:
+    userMCPFile: sub
+    userMCPFormat: claude-json
+    projectMCPFile: .prefixclient-mcp.json
+    projectMCPFormat: claude-json
+`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "mcp", "mcp.json"), `{"mcpServers":{"alpha":{"url":"https://alpha.example.com/mcp"}}}`)
+
+	globalCfg := filepath.Join(userHome, "sub")
+	projectCfg := filepath.Join(projectRoot, ".prefixclient-mcp.json")
+	writePluginTestFile(t, globalCfg, `{"mcpServers": null}`)
+	writePluginTestFile(t, projectCfg, `{"mcpServers": "bad"}`)
+
+	out, err := execute(t, "--resources", resourceRoot, "--project", projectRoot, "doctor", "--json")
+	if err == nil {
+		t.Fatal("expected doctor to report unhealthy when both global and project MCP configs are invalid")
+	}
+	doc := decodeJSON[doctorOutput](t, out)
+
+	var seenGlobal, seenProject bool
+	for _, issue := range doc.Issues {
+		if issue.Kind == "mcp" && issue.Client == "prefixclient" && issue.State == "invalid" {
+			if issue.Scope == "global" && issue.Path == globalCfg {
+				seenGlobal = true
+			}
+			if issue.Scope == "project" && issue.Path == projectCfg {
+				seenProject = true
+			}
+		}
+	}
+	if !seenGlobal || !seenProject {
+		t.Fatalf("expected both global (%s) and project (%s) invalid MCP issues, got %+v", globalCfg, projectCfg, doc.Issues)
+	}
+}
+
+func TestDoctorJSONCapturesDiscoveryErrorsAndContinuesFullDiagnostics(t *testing.T) {
+	userHome := t.TempDir()
+	projectRoot := t.TempDir()
+	resourceRoot := t.TempDir()
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	if err := os.MkdirAll(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(resourceRoot, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt both system-prompts/ and commands/ discovery layouts.
+	writePluginTestFile(t, filepath.Join(resourceRoot, "system-prompts", "bogus", "README.md"), "# invalid dir\n")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "commands", "stray.md"), "# stray root file\n")
+
+	// Also plant an invalid project MCP config and an invalid plugin manifest.
+	writePluginTestFile(t, filepath.Join(resourceRoot, "mcp", "mcp.json"), `{"mcpServers":{}}`)
+	writePluginTestFile(t, filepath.Join(projectRoot, ".mcp.json"), `{"mcpServers": null}`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "broken-ref.yaml"), `version: 1
+id: broken-ref
+resources:
+  skills:
+    - id: local-shared/missing/nope
+      scope: global
+`)
+
+	out, err := execute(t, "--resources", resourceRoot, "--project", projectRoot, "doctor", "--json")
+	if err == nil {
+		t.Fatal("expected doctor to report unhealthy when discovery, MCP, and plugins fail")
+	}
+	doc := decodeJSON[doctorOutput](t, out)
+	if doc.Healthy {
+		t.Fatalf("expected healthy=false, got %+v", doc)
+	}
+
+	var foundPromptInvalid, foundCommandInvalid, foundMCPInvalid, foundPluginInvalid bool
+	for _, issue := range doc.Issues {
+		switch {
+		case issue.Kind == "system-prompt" && issue.State == "invalid":
+			foundPromptInvalid = true
+		case issue.Kind == "command" && issue.State == "invalid":
+			foundCommandInvalid = true
+		case issue.Kind == "mcp" && issue.State == "invalid" && issue.Client == "claude":
+			foundMCPInvalid = true
+		case issue.Kind == "plugin" && issue.Resource == "broken-ref" && issue.State == "invalid":
+			foundPluginInvalid = true
+		}
+	}
+	if !foundPromptInvalid || !foundCommandInvalid || !foundMCPInvalid || !foundPluginInvalid {
+		t.Fatalf("doctor --json missing expected diagnostic issues (prompt=%v cmd=%v mcp=%v plugin=%v): %+v",
+			foundPromptInvalid, foundCommandInvalid, foundMCPInvalid, foundPluginInvalid, doc.Issues)
+	}
+}
+
 // Keep unused import check satisfied if hooks.IndexShift is referenced in assertions.
 var _ hooks.IndexShift

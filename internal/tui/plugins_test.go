@@ -530,3 +530,161 @@ func TestTUISingleResourceCacheRefreshesAliasedSkillsMCPAndSameSlotUserResources
 		t.Fatalf("same-slot command alpha-only/build.md on alpha after disable = %q (err=%v), want disabled", st, err)
 	}
 }
+
+func TestDeleteLocalSkillFailureRollsBackRetiredProjections(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only directory does not fail removal for root")
+	}
+	resourcesRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+
+	groupDir := filepath.Join(resourcesRoot, "skills", "local", "shared", "demo")
+	skillDir := filepath.Join(groupDir, "alpha")
+	writeSkill(t, skillDir, "alpha")
+
+	registry := client.DefaultRegistry()
+	loaded, err := catalog.Load(filepath.Join(resourcesRoot, "skills"), registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skill, ok := loaded.Skill("local-shared/demo/alpha")
+	if !ok {
+		t.Fatal("missing local-shared/demo/alpha")
+	}
+	proj := projection.NewWithUserHome(projectRoot, userHome, loaded)
+	if err := proj.Apply([]projection.Operation{{
+		Skills:  []catalog.Skill{skill},
+		Client:  client.Claude,
+		Enabled: true,
+		Scope:   projection.ScopeProject,
+	}}); err != nil {
+		t.Fatalf("enable alpha: %v", err)
+	}
+	link, err := proj.TargetPathAt(skill, client.Claude, projection.ScopeProject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Readlink(link); err != nil {
+		t.Fatalf("expected projection symlink %s before delete: %v", link, err)
+	}
+
+	model := NewModel(loaded, projectRoot, proj, nil, i18n.New(i18n.English), Resources{UserHome: userHome})
+	model = switchToTab(model, tabSkills)
+	model = selectClient(model, client.Claude)
+	model = selectFirstSkill(model)
+
+	// Make skillDir and its parent read-only so RemoveLocalResource fails inside RetireAndRemove.
+	if err := os.Chmod(skillDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(groupDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(groupDir, 0o755)
+		_ = os.Chmod(skillDir, 0o755)
+	})
+
+	updated, _ := model.Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	model = updated.(Model)
+	if model.pendingDelete == nil || model.pendingDelete.kind != deleteLocalSkill {
+		t.Fatalf("pendingDelete = %+v, want deleteLocalSkill", model.pendingDelete)
+	}
+	updated, command := model.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	model = updated.(Model)
+	if command == nil {
+		t.Fatal("expected delete command on confirmation")
+	}
+	updated, _ = model.Update(runOperationCommand(t, command))
+	model = updated.(Model)
+	if model.err == nil {
+		t.Fatal("expected TUI delete to fail when SSOT directories are read-only")
+	}
+
+	target, err := os.Readlink(link)
+	if err != nil {
+		t.Fatalf("retired projection was not rolled back after failed SSOT delete: %v", err)
+	}
+	if target != skillDir {
+		t.Fatalf("rolled-back projection target = %q, want %q", target, skillDir)
+	}
+	if st, err := model.skillState(skill, client.Claude); err != nil || st != projection.StateEnabled {
+		t.Fatalf("cached skill state after rollback = %q (err=%v), want enabled", st, err)
+	}
+}
+
+func TestSharedUserResourceSlotRefreshesAcrossKinds(t *testing.T) {
+	resourcesRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "commands", "shared", "check.md"), "# command check\n")
+	writePluginFixtureFile(t, filepath.Join(resourcesRoot, "agents", "shared", "check.md"), "# agent check\n")
+
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		"custom": {
+			ProjectCommandsDir: ".custom/items",
+			ProjectAgentsDir:   ".custom/items",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(resourcesRoot, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := catalog.Load(filepath.Join(resourcesRoot, "skills"), registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userResources := make(map[userresource.Kind]UserResourceSet)
+	for _, descriptor := range userresource.Descriptors() {
+		cat, err := userresource.Discover(filepath.Join(resourcesRoot, descriptor.Directory), descriptor.Kind, registry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		userResources[descriptor.Kind] = UserResourceSet{
+			Catalog: cat,
+			Manager: userresource.NewManager(projectRoot, userHome, registry),
+		}
+	}
+
+	model := NewModel(loaded, projectRoot, projection.NewWithUserHome(projectRoot, userHome, loaded), nil, i18n.New(i18n.English), Resources{
+		UserResources: userResources,
+		UserHome:      userHome,
+	})
+
+	cmdRes, ok := userResources[userresource.KindCommand].Catalog.Resource("shared/check.md")
+	if !ok {
+		t.Fatal("missing shared/check.md command")
+	}
+	agentRes, ok := userResources[userresource.KindAgent].Catalog.Resource("shared/check.md")
+	if !ok {
+		t.Fatal("missing shared/check.md agent")
+	}
+
+	model.userResourceScopes[userresource.KindCommand] = userresource.ScopeProject
+	model.userResourceScopes[userresource.KindAgent] = userresource.ScopeProject
+	model = switchToTab(model, tabCommands)
+	model = selectClient(model, "custom")
+	model.cursor = 0
+	model.toggleUserResourceSelection()
+	if model.err != nil {
+		t.Fatalf("enable command shared/check.md: %v", model.err)
+	}
+	if st, err := model.userResourceState(cmdRes, "custom"); err != nil || st != userresource.StateEnabled {
+		t.Fatalf("command state after enable = %q (err=%v), want enabled", st, err)
+	}
+	if st, err := model.userResourceState(agentRes, "custom"); err != nil || st != userresource.StateConflict {
+		t.Fatalf("cross-kind agent state after command enable = %q (err=%v), want conflict", st, err)
+	}
+
+	model.toggleUserResourceSelection()
+	if model.err != nil {
+		t.Fatalf("disable command shared/check.md: %v", model.err)
+	}
+	if st, err := model.userResourceState(agentRes, "custom"); err != nil || st != userresource.StateDisabled {
+		t.Fatalf("cross-kind agent state after command disable = %q (err=%v), want disabled", st, err)
+	}
+}

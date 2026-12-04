@@ -161,7 +161,7 @@ func newStatusCommand(options *rootOptions) *cobra.Command {
 		Short: "Summarize project projection state by client",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			runtime, err := loadRuntime(options)
+			runtime, err := loadDoctorRuntime(options)
 			if err != nil {
 				return err
 			}
@@ -244,7 +244,7 @@ func newDoctorCommand(options *rootOptions) *cobra.Command {
 		Short: "Check catalog and project projection health",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			runtime, err := loadRuntime(options)
+			runtime, err := loadDoctorRuntime(options)
 			if err != nil {
 				return err
 			}
@@ -417,7 +417,11 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 		}
 		return filepath.Clean(path)
 	}
-	recordMCPErr := func(clientID client.ID, scope mcp.Scope, targetPath string, stateErr error) {
+	sameCanonicalPath := func(a, b string) bool {
+		ca, cb := canonicalPathKey(a), canonicalPathKey(b)
+		return ca != "" && ca == cb
+	}
+	recordMCPErr := func(clientID client.ID, scope mcp.Scope, targetPath string, stateErr error, fromStateAt bool) {
 		key := mcpErrKey{client: clientID, scope: scope}
 		if _, seen := mcpErrs[key]; seen {
 			return
@@ -428,13 +432,15 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 		errMsg := stateErr.Error()
 		mcpErrs[key] = errMsg
 		// Project-scope StateAt also inspects global config for mutual-exclusion/
-		// duplicate checks; avoid reporting an already-recorded global parse error
-		// a second time under project scope (the server name inside the error text
-		// varies per server, so match on the global config path).
-		if scope == mcp.ScopeProject {
+		// duplicate checks. Deduplicate only when both scopes resolve to the same
+		// canonical file or ValidateConfig confirms the project file itself is valid.
+		if fromStateAt && scope == mcp.ScopeProject {
 			if _, globalFailed := mcpErrs[mcpErrKey{client: clientID, scope: mcp.ScopeGlobal}]; globalFailed {
 				globalPath, _, _ := runtime.mcpManager.TargetFile(clientID, mcp.ScopeGlobal)
-				if globalPath != "" && strings.Contains(errMsg, globalPath) {
+				if sameCanonicalPath(targetPath, globalPath) {
+					return
+				}
+				if _, projValErr := runtime.mcpManager.ValidateConfig(clientID, mcp.ScopeProject); projValErr == nil {
 					return
 				}
 			}
@@ -469,7 +475,7 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				continue
 			}
 			if path, valErr := runtime.mcpManager.ValidateConfig(clientID, scope); valErr != nil {
-				recordMCPErr(clientID, scope, path, valErr)
+				recordMCPErr(clientID, scope, path, valErr, false)
 			}
 		}
 	}
@@ -487,7 +493,7 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				if _, failed := mcpErrs[mcpErrKey{client: clientID, scope: mcp.ScopeGlobal}]; !failed {
 					state, err := runtime.mcpManager.StateAt(name, clientID, mcp.ScopeGlobal)
 					if err != nil {
-						recordMCPErr(clientID, mcp.ScopeGlobal, "", err)
+						recordMCPErr(clientID, mcp.ScopeGlobal, "", err, true)
 					} else if state == mcp.StateConflict {
 						path, _, pathErr := runtime.mcpManager.TargetFile(clientID, mcp.ScopeGlobal)
 						if pathErr != nil {
@@ -509,7 +515,7 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				if _, failed := mcpErrs[mcpErrKey{client: clientID, scope: mcp.ScopeProject}]; !failed {
 					state, err := runtime.mcpManager.StateAt(name, clientID, mcp.ScopeProject)
 					if err != nil {
-						recordMCPErr(clientID, mcp.ScopeProject, "", err)
+						recordMCPErr(clientID, mcp.ScopeProject, "", err, true)
 					} else if state == mcp.StateConflict || state == mcp.StateDuplicate {
 						path, _, pathErr := runtime.mcpManager.TargetFile(clientID, mcp.ScopeProject)
 						if pathErr != nil {
@@ -528,6 +534,16 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				}
 			}
 		}
+	}
+	if runtime.promptsErr != nil {
+		result.Healthy = false
+		result.Issues = append(result.Issues, doctorIssue{
+			Kind:     "system-prompt",
+			Resource: "catalog",
+			State:    "invalid",
+			Path:     runtime.resources.SystemPromptsRoot(),
+			Detail:   runtime.promptsErr.Error(),
+		})
 	}
 	for _, group := range runtime.prompts.Groups {
 		state, err := runtime.promptMgr.State(group)
@@ -558,6 +574,17 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 		result.Issues = append(result.Issues, doctorIssue{Kind: "system-prompt", Resource: group.ID, Client: string(group.Client), State: string(state), Path: path})
 	}
 	for _, descriptor := range userresource.Descriptors() {
+		if discoverErr := runtime.userResourceErrs[descriptor.Kind]; discoverErr != nil {
+			result.Healthy = false
+			result.Issues = append(result.Issues, doctorIssue{
+				Kind:     string(descriptor.Kind),
+				Resource: "catalog",
+				State:    "invalid",
+				Path:     runtime.resources.UserResourceRoot(descriptor.Directory),
+				Detail:   discoverErr.Error(),
+			})
+			continue
+		}
 		managed := runtime.userResources[descriptor.Kind]
 		for _, resource := range managed.catalog.Resources {
 			for _, scopeTarget := range descriptor.Scopes {

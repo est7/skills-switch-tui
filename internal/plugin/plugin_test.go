@@ -1830,3 +1830,113 @@ resources:
 		t.Fatalf("expected incompatible explicit client error for cursor, got %v", err)
 	}
 }
+
+func TestExplicitClientReportsRogueConflictInsteadOfNoCompatibleResources(t *testing.T) {
+	f := newTestFixture(t)
+	// claude-guard has ONLY a claude-json fragment (no agy-plugin-dir fragment).
+	// A rogue on-disk agy plugin directory for claude-guard must surface as a
+	// StateConflict error even when Apply explicitly targets --client agy.
+	f.writePlugin("claude-guard-only", `version: 1
+id: claude-guard-only
+resources:
+  hookBundles:
+    - claude-guard
+`)
+	rogueDir := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-claude-guard")
+	f.writeFile(filepath.Join(rogueDir, "plugin.json"), "{}\n", 0o644)
+
+	mgr := f.manager()
+	_, err := mgr.Apply(ApplyRequest{
+		PluginID: "claude-guard-only",
+		Clients:  []client.ID{client.Agy},
+		Enabled:  true,
+	})
+	if err == nil {
+		t.Fatal("expected Apply --client agy to fail on rogue hook projection")
+	}
+	if !strings.Contains(err.Error(), "conflicts on incompatible targets") {
+		t.Fatalf("Apply --client agy error = %v, want conflicts on incompatible targets", err)
+	}
+}
+
+func TestDisableDuplicateProjectSkillEmitsSharedWithWarning(t *testing.T) {
+	f := newTestFixture(t)
+	f.writePlugin("dup-skill-a", `version: 1
+id: dup-skill-a
+resources:
+  skills:
+    - id: local-shared/common/common
+      scope: project
+`)
+	f.writePlugin("dup-skill-b", `version: 1
+id: dup-skill-b
+resources:
+  skills:
+    - id: local-shared/common/common
+      scope: project
+`)
+	// Unrelated sibling whose only member on claude is a non-duplicate StateConflict override.
+	f.writePlugin("unrelated-conflict", `version: 1
+id: unrelated-conflict
+resources:
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: project
+`)
+	skillCommon, ok := f.skills.Skill("local-shared/common/common")
+	if !ok {
+		t.Fatal("missing local-shared/common/common")
+	}
+	proj := projection.NewWithUserHome(f.project, f.home, f.skills)
+	if err := proj.Apply([]projection.Operation{
+		{Skills: []catalog.Skill{skillCommon}, Client: client.Claude, Enabled: true, Scope: projection.ScopeGlobal},
+	}); err != nil {
+		t.Fatalf("enable global common skill: %v", err)
+	}
+	projectSkillTarget := filepath.Join(f.project, ".claude", "skills", "common")
+	if err := os.MkdirAll(filepath.Dir(projectSkillTarget), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(skillCommon.Path, projectSkillTarget); err != nil {
+		t.Fatal(err)
+	}
+	// Manually place an unrelated handwritten override for rtk on claude project scope.
+	f.writeFile(filepath.Join(f.project, ".claude", "skills", "rtk", "SKILL.md"), "# manual override\n", 0o644)
+
+	if state, err := proj.StateAt(skillCommon, client.Claude, projection.ScopeProject); err != nil || state != projection.StateDuplicate {
+		t.Fatalf("precondition project skill state = %q (err=%v), want duplicate", state, err)
+	}
+
+	mgr := f.manager()
+	inspB, err := mgr.Inspect("dup-skill-b")
+	if err != nil {
+		t.Fatalf("Inspect dup-skill-b: %v", err)
+	}
+	if inspB.Clients[client.Claude] != StateConflict {
+		t.Fatalf("dup-skill-b claude state = %q, want conflict", inspB.Clients[client.Claude])
+	}
+
+	res, err := mgr.Apply(ApplyRequest{
+		PluginID: "dup-skill-a",
+		Clients:  []client.ID{client.Claude},
+		Enabled:  false,
+	})
+	if err != nil {
+		t.Fatalf("disable dup-skill-a: %v", err)
+	}
+	if !res.Changed {
+		t.Fatalf("expected Changed=true when disabling duplicate project skill, got %+v", res)
+	}
+	foundB := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "dup-skill-b") {
+			foundB = true
+		}
+		if strings.Contains(w, "unrelated-conflict") {
+			t.Fatalf("unexpected shared warning for unrelated conflict plugin: %+v", res.Warnings)
+		}
+	}
+	if !foundB {
+		t.Fatalf("expected sharedWith warning naming dup-skill-b, got %+v", res.Warnings)
+	}
+}

@@ -73,7 +73,6 @@ type txStep interface {
 	Apply() error
 	Rollback() error
 	Finalize() []string
-	Close() error
 }
 
 type mcpTxStep struct {
@@ -86,7 +85,6 @@ func (s mcpTxStep) Verify() error      { return s.prepared.Verify() }
 func (s mcpTxStep) Apply() error       { return s.prepared.Apply() }
 func (s mcpTxStep) Rollback() error    { return s.prepared.Rollback() }
 func (s mcpTxStep) Finalize() []string { return nil }
-func (s mcpTxStep) Close() error       { return nil }
 
 type hooksTxStep struct {
 	prepared *hooks.PreparedApply
@@ -98,7 +96,6 @@ func (s hooksTxStep) Verify() error      { return s.prepared.Verify() }
 func (s hooksTxStep) Apply() error       { return s.prepared.Apply() }
 func (s hooksTxStep) Rollback() error    { return s.prepared.Rollback() }
 func (s hooksTxStep) Finalize() []string { return s.prepared.Finalize() }
-func (s hooksTxStep) Close() error       { return nil }
 
 type skillsTxStep struct {
 	prepared *projection.PreparedApply
@@ -115,7 +112,6 @@ func (s skillsTxStep) Finalize() []string {
 	}
 	return nil
 }
-func (s skillsTxStep) Close() error { return nil }
 
 type userResourceTxStep struct {
 	name     string
@@ -133,7 +129,6 @@ func (s userResourceTxStep) Finalize() []string {
 	}
 	return nil
 }
-func (s userResourceTxStep) Close() error { return s.prepared.Close() }
 
 // Apply executes a composite plugin enable or disable across all applicable
 // subsystems in one locked, preflighted, reversible two-phase transaction.
@@ -600,6 +595,7 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 	skillGroupOrder := make([]skillBatchKey, 0)
 
 	var rogueConflicts []error
+	var incompatibleClients []client.ID
 	var missingWarnings []string
 	seenMissing := make(map[string]struct{})
 	for _, cid := range candidateClients {
@@ -721,7 +717,7 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 
 		if applicableCount == 0 {
 			if explicitClients && missingApplicableCount == 0 {
-				return plannedBatches{}, fmt.Errorf("plugin %s has no resources compatible with client %s", p.ID, cid)
+				incompatibleClients = append(incompatibleClients, cid)
 			}
 			batches.skipped = append(batches.skipped, clientSkipped...)
 			continue
@@ -732,6 +728,9 @@ func (m Manager) buildPlannedBatches(p Plugin, candidateClients []client.ID, exp
 
 	if err := errors.Join(rogueConflicts...); err != nil {
 		return plannedBatches{}, fmt.Errorf("plugin %s conflicts on incompatible targets: %w", p.ID, err)
+	}
+	if len(incompatibleClients) > 0 {
+		return plannedBatches{}, fmt.Errorf("plugin %s has no resources compatible with client %s", p.ID, incompatibleClients[0])
 	}
 	if len(batches.activeClients) == 0 {
 		if len(missingWarnings) > 0 {
@@ -1009,13 +1008,17 @@ func (m Manager) sharedDisableWarnings(target Plugin, ops []OperationResult, exi
 			}
 		}
 
-		for _, member := range sibling.Members {
+		for idx, member := range sibling.Members {
 			for _, cid := range affectedList {
 				if _, ok := disabling[opKey{kind: member.Kind, id: member.ID, scope: member.Scope, client: cid}]; !ok {
 					continue
 				}
 				if inspected {
 					state := siblingInspection.Clients[cid]
+					var memberView MemberClientView
+					if idx < len(siblingInspection.Resources) {
+						memberView = siblingInspection.Resources[idx].Clients[cid]
+					}
 					switch state {
 					case StateEnabled:
 						warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects enabled plugin %s", member.Kind, member.ID, member.Scope, cid, sibling.ID))
@@ -1026,6 +1029,15 @@ func (m Manager) sharedDisableWarnings(target Plugin, ops []OperationResult, exi
 							warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects partially enabled plugin %s", member.Kind, member.ID, member.Scope, cid, sibling.ID))
 						} else {
 							warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects %s plugin %s", member.Kind, member.ID, member.Scope, cid, state, sibling.ID))
+						}
+					case StateConflict:
+						switch {
+						case siblingInspection.Summaries[cid].Enabled > 0:
+							warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects partially enabled plugin %s", member.Kind, member.ID, member.Scope, cid, sibling.ID))
+						case memberView.duplicate:
+							warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects duplicate plugin %s", member.Kind, member.ID, member.Scope, cid, sibling.ID))
+						case memberView.State == StateStale || memberView.State == StateBroken:
+							warnings = append(warnings, fmt.Sprintf("disabling %s %s (%s) on %s affects %s plugin %s", member.Kind, member.ID, member.Scope, cid, memberView.State, sibling.ID))
 						}
 					default:
 						if siblingInspection.Summaries[cid].Enabled > 0 {

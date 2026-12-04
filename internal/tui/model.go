@@ -814,10 +814,9 @@ func (m Model) executeDelete() (tea.Model, tea.Cmd) {
 			err := (source.Lifecycle{Manager: manager, ProjectRoot: projectRoot, UserHome: userHome}).Remove(ctx, plan.source)
 			return deleteFinishedMsg{plan: plan, err: err}
 		}
-		if err := proj.Apply(proj.DisableEverywhere(plan.skills)); err != nil {
-			return deleteFinishedMsg{plan: plan, err: fmt.Errorf("clear projections before delete: %w", err)}
-		}
-		err := catalog.RemoveLocalResource(root, plan.path)
+		err := proj.RetireAndRemove(proj.DisableEverywhere(plan.skills), plan.path, func() error {
+			return catalog.RemoveLocalResource(root, plan.path)
+		})
 		return deleteFinishedMsg{plan: plan, err: err}
 	}
 	return m, m.withSpinner(command)
