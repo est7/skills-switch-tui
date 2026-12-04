@@ -746,21 +746,27 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		// while leaving user-owned project overrides untouched.
 		if operation.Scope == ScopeGlobal && operation.Enabled && m.SupportsScope(operation.Client, ScopeProject) {
 			plan.verifyOnly = true
-			if err := m.planAutoPromotion(operation, server, path, plan.canonicalPath, plans, addAlias); err != nil {
+			if err := m.planAutoPromotion(operation, server, plans, addAlias); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if len(conflicts) == 0 {
+		checked := make(map[string]struct{}, len(ordered))
 		for _, operation := range ordered {
-			if operation.Scope != ScopeProject || !operation.Enabled || !m.SupportsScope(operation.Client, ScopeGlobal) {
+			if !operation.Enabled || !m.SupportsScope(operation.Client, ScopeProject) || !m.SupportsScope(operation.Client, ScopeGlobal) {
 				continue
 			}
+			pairKey := string(operation.Client) + "\x00" + operation.Server
+			if _, seen := checked[pairKey]; seen {
+				continue
+			}
+			checked[pairKey] = struct{}{}
 			server, ok := liveCatalog.Server(operation.Server)
 			if !ok {
 				continue
 			}
-			conflict, err := m.checkGlobalMutualExclusion(operation, server, plans, addAlias)
+			conflict, err := m.checkPostMergeMutualExclusion(operation.Client, server, plans, addAlias)
 			if err != nil {
 				return nil, err
 			}
@@ -812,91 +818,141 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 	return prepared, nil
 }
 
-func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) (*Conflict, error) {
-	globalPath, globalFormat, err := m.TargetFile(operation.Client, ScopeGlobal)
+type scopeTarget struct {
+	path      string
+	canonical string
+	format    client.MCPFormat
+	expected  map[string]any
+}
+
+func (m Manager) resolveDualScopeTargets(clientID client.ID, server Server, addAlias func(string, string, string)) (projectTarget, globalTarget scopeTarget, sameTarget, ok bool, err error) {
+	projectPath, projectFormat, err := m.TargetFile(clientID, ScopeProject)
 	if err != nil {
-		return nil, nil
+		return scopeTarget{}, scopeTarget{}, false, false, nil
+	}
+	globalPath, globalFormat, err := m.TargetFile(clientID, ScopeGlobal)
+	if err != nil {
+		return scopeTarget{}, scopeTarget{}, false, false, nil
+	}
+	projectExpected, err := projectDefinition(projectFormat, server)
+	if err != nil {
+		return scopeTarget{}, scopeTarget{}, false, false, nil
 	}
 	globalExpected, err := projectDefinition(globalFormat, server)
 	if err != nil {
-		return nil, nil
-	}
-	projectPath, _, err := m.TargetFile(operation.Client, ScopeProject)
-	if err != nil {
-		return nil, err
+		return scopeTarget{}, scopeTarget{}, false, false, nil
 	}
 	projectCanonical, err := atomicfile.CanonicalPath(projectPath)
 	if err != nil {
-		return nil, fmt.Errorf("resolve MCP config %s: %w", projectPath, err)
+		return scopeTarget{}, scopeTarget{}, false, false, fmt.Errorf("resolve MCP config %s: %w", projectPath, err)
 	}
 	globalCanonical, err := atomicfile.CanonicalPath(globalPath)
 	if err != nil {
-		return nil, fmt.Errorf("resolve MCP config %s: %w", globalPath, err)
+		return scopeTarget{}, scopeTarget{}, false, false, fmt.Errorf("resolve MCP config %s: %w", globalPath, err)
 	}
 	if projectCanonical == globalCanonical {
 		addAlias(projectPath, globalPath, projectCanonical)
-		return nil, nil
+		return scopeTarget{}, scopeTarget{}, true, true, nil
 	}
-	globalPlan, err := loadPlan(globalPath, globalFormat, defaultGlobalFileMode, plans)
+	return scopeTarget{
+		path:      projectPath,
+		canonical: projectCanonical,
+		format:    projectFormat,
+		expected:  projectExpected,
+	}, scopeTarget{
+		path:      globalPath,
+		canonical: globalCanonical,
+		format:    globalFormat,
+		expected:  globalExpected,
+	}, false, true, nil
+}
+
+func planHasCatalogServer(plan *filePlan, path string, format client.MCPFormat, serverName string, expected map[string]any) (bool, error) {
+	if !plan.existed && !plan.changed {
+		return false, nil
+	}
+	existing, exists, err := plan.document.server(serverName)
+	if err != nil {
+		return false, fmt.Errorf("inspect %s server %s: %w", path, serverName, err)
+	}
+	return exists && definitionsEqual(format, existing, expected), nil
+}
+
+func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) (*Conflict, error) {
+	_, glob, sameTarget, ok, err := m.resolveDualScopeTargets(operation.Client, server, addAlias)
+	if err != nil || !ok || sameTarget {
+		return nil, err
+	}
+	globalPlan, err := loadPlan(glob.path, glob.format, defaultGlobalFileMode, plans)
 	if err != nil {
 		return nil, err
 	}
 	globalPlan.verifyOnly = true
-	if !globalPlan.existed && !globalPlan.changed {
-		return nil, nil
+	globEnabled, err := planHasCatalogServer(globalPlan, glob.path, glob.format, operation.Server, glob.expected)
+	if err != nil || !globEnabled {
+		return nil, err
 	}
-	existing, exists, err := globalPlan.document.server(operation.Server)
-	if err != nil {
-		return nil, fmt.Errorf("inspect %s server %s: %w", globalPath, operation.Server, err)
-	}
-	if exists && definitionsEqual(globalFormat, existing, globalExpected) {
-		return &Conflict{
-			Path:   globalPath,
-			Reason: fmt.Sprintf("server %q is globally configured; disable global scope first", operation.Server),
-		}, nil
-	}
-	return nil, nil
+	return &Conflict{
+		Path:   glob.path,
+		Reason: fmt.Sprintf("server %q is globally configured; disable global scope first", operation.Server),
+	}, nil
 }
 
-func (m Manager) planAutoPromotion(operation Operation, server Server, globalPath, globalCanonical string, plans map[string]*filePlan, addAlias func(string, string, string)) error {
-	projectPath, projectFormat, err := m.TargetFile(operation.Client, ScopeProject)
+func (m Manager) checkPostMergeMutualExclusion(clientID client.ID, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) (*Conflict, error) {
+	proj, glob, sameTarget, ok, err := m.resolveDualScopeTargets(clientID, server, addAlias)
+	if err != nil || !ok || sameTarget {
+		return nil, err
+	}
+	globalPlan, err := loadPlan(glob.path, glob.format, defaultGlobalFileMode, plans)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	projectExpected, err := projectDefinition(projectFormat, server)
+	globalPlan.verifyOnly = true
+	globEnabled, err := planHasCatalogServer(globalPlan, glob.path, glob.format, server.Name, glob.expected)
+	if err != nil || !globEnabled {
+		return nil, err
+	}
+	projectDefaultMode, err := m.defaultModeForTarget(ScopeProject, proj.path)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	projectCanonical, err := atomicfile.CanonicalPath(projectPath)
+	projectPlan, err := loadPlan(proj.path, proj.format, projectDefaultMode, plans)
 	if err != nil {
-		return fmt.Errorf("resolve MCP config %s: %w", projectPath, err)
+		return nil, err
 	}
-	if projectCanonical == globalCanonical {
-		addAlias(projectPath, globalPath, globalCanonical)
-		return nil
+	projectPlan.verifyOnly = true
+	projEnabled, err := planHasCatalogServer(projectPlan, proj.path, proj.format, server.Name, proj.expected)
+	if err != nil || !projEnabled {
+		return nil, err
 	}
-	defaultMode, err := m.defaultModeForTarget(ScopeProject, projectPath)
+	return &Conflict{
+		Path:   glob.path,
+		Reason: fmt.Sprintf("server %q is globally configured; disable global scope first", server.Name),
+	}, nil
+}
+
+func (m Manager) planAutoPromotion(operation Operation, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) error {
+	proj, _, sameTarget, ok, err := m.resolveDualScopeTargets(operation.Client, server, addAlias)
+	if err != nil || !ok || sameTarget {
+		return err
+	}
+	defaultMode, err := m.defaultModeForTarget(ScopeProject, proj.path)
 	if err != nil {
 		return err
 	}
-	projectPlan, err := loadPlan(projectPath, projectFormat, defaultMode, plans)
+	projectPlan, err := loadPlan(proj.path, proj.format, defaultMode, plans)
 	if err != nil {
 		return err
 	}
 	projectPlan.verifyOnly = true
-	if !projectPlan.existed && !projectPlan.changed {
-		return nil
+	projEnabled, err := planHasCatalogServer(projectPlan, proj.path, proj.format, operation.Server, proj.expected)
+	if err != nil || !projEnabled {
+		return err
 	}
-	existing, exists, err := projectPlan.document.server(operation.Server)
-	if err != nil {
-		return fmt.Errorf("inspect %s server %s: %w", projectPath, operation.Server, err)
+	if err := projectPlan.document.remove(operation.Server); err != nil {
+		return fmt.Errorf("plan MCP auto-promotion removal in %s: %w", proj.path, err)
 	}
-	if exists && definitionsEqual(projectFormat, existing, projectExpected) {
-		if err := projectPlan.document.remove(operation.Server); err != nil {
-			return fmt.Errorf("plan MCP auto-promotion removal in %s: %w", projectPath, err)
-		}
-		projectPlan.changed = true
-	}
+	projectPlan.changed = true
 	return nil
 }
 

@@ -1,6 +1,7 @@
 package atomicfile
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -212,7 +213,7 @@ func TestResolveAndCanonicalPathDanglingSymlinkDotDotThroughIntermediateSymlink(
 	}
 
 	// Dangling intermediate hop: danglingHop -> deep/missing, viaDangling -> danglingHop/../config.json
-	// must collapse "missing/.." back to deep and resolve to deep/config.json.
+	// must fail with os.ErrNotExist because "missing" does not exist to traverse "..".
 	if err := os.Symlink(filepath.Join("deep", "missing"), filepath.Join(root, "danglinghop")); err != nil {
 		t.Fatal(err)
 	}
@@ -220,15 +221,33 @@ func TestResolveAndCanonicalPathDanglingSymlinkDotDotThroughIntermediateSymlink(
 	if err := os.Symlink("danglinghop"+string(filepath.Separator)+".."+string(filepath.Separator)+"config.json", viaDanglingHop); err != nil {
 		t.Fatal(err)
 	}
-	gotViaDanglingHop, err := Resolve(viaDanglingHop)
-	if err != nil {
-		t.Fatalf("Resolve(viaDanglingHop): %v", err)
+	if _, err := Resolve(viaDanglingHop); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Resolve(viaDanglingHop) error = %v, want os.ErrNotExist", err)
 	}
-	if gotViaDanglingHop != wantResolve {
-		t.Fatalf("Resolve(viaDanglingHop) = %q, want %q", gotViaDanglingHop, wantResolve)
+	if _, err := CanonicalPath(viaDanglingHop); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CanonicalPath(viaDanglingHop) error = %v, want os.ErrNotExist", err)
 	}
 
-	// Non-directory traversal via "." or ".." must fail.
+	// Direct ".." or "." across non-existent intermediate segment must fail with os.ErrNotExist.
+	missingParentDotDot := filepath.Join(root, "missing") + string(filepath.Separator) + ".." + string(filepath.Separator) + "config.json"
+	for _, fn := range []struct {
+		name string
+		call func(string) (string, error)
+	}{
+		{"Resolve", Resolve},
+		{"CanonicalPath", CanonicalPath},
+		{"EvalPath", EvalPath},
+	} {
+		if _, err := fn.call(missingParentDotDot); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s(missing/../config.json) error = %v, want os.ErrNotExist", fn.name, err)
+		}
+		missingDot := filepath.Join(root, "missing") + string(filepath.Separator) + "."
+		if _, err := fn.call(missingDot); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s(missing/.) error = %v, want os.ErrNotExist", fn.name, err)
+		}
+	}
+
+	// Non-directory traversal via ".", "..", or trailing separator must fail.
 	regFile := filepath.Join(root, "regular.json")
 	if err := os.WriteFile(regFile, []byte("{}\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -238,6 +257,40 @@ func TestResolveAndCanonicalPathDanglingSymlinkDotDotThroughIntermediateSymlink(
 	}
 	if _, err := Resolve(regFile + string(filepath.Separator) + ".."); err == nil {
 		t.Fatal("Resolve(regular.json/..) unexpectedly succeeded")
+	}
+	for _, fn := range []struct {
+		name string
+		call func(string) (string, error)
+	}{
+		{"Resolve", Resolve},
+		{"CanonicalPath", CanonicalPath},
+		{"EvalPath", EvalPath},
+	} {
+		if _, err := fn.call(regFile + string(filepath.Separator)); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("%s(regular.json/) error = %v, want not a directory error", fn.name, err)
+		}
+	}
+
+	// Trailing separator on an existing directory or non-existent path succeeds for CanonicalPath/EvalPath.
+	if gotDir, err := CanonicalPath(deepNested + string(filepath.Separator)); err != nil {
+		t.Fatalf("CanonicalPath(dir/): %v", err)
+	} else if wantDir, err := CanonicalPath(deepNested); err != nil || gotDir != wantDir {
+		t.Fatalf("CanonicalPath(dir/) = %q (err=%v), want %q", gotDir, err, wantDir)
+	}
+	missingDirWithSlash := filepath.Join(root, "future-dir") + string(filepath.Separator)
+	if gotMissing, err := CanonicalPath(missingDirWithSlash); err != nil {
+		t.Fatalf("CanonicalPath(future-dir/): %v", err)
+	} else if wantMissing, err := CanonicalPath(filepath.Join(root, "future-dir")); err != nil || gotMissing != wantMissing {
+		t.Fatalf("CanonicalPath(future-dir/) = %q (err=%v), want %q", gotMissing, err, wantMissing)
+	}
+
+	// Symlink whose target has a trailing separator onto a regular file must also fail.
+	regTrailingLink := filepath.Join(root, "link-to-reg-slash")
+	if err := os.Symlink(regFile+string(filepath.Separator), regTrailingLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CanonicalPath(regTrailingLink); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("CanonicalPath(symlink -> regular.json/) error = %v, want not a directory error", err)
 	}
 }
 

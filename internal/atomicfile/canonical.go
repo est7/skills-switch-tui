@@ -45,7 +45,9 @@ func CanonicalPath(path string) (string, error) {
 // resolvePath walks path segment-by-segment from the filesystem root without
 // pre-cleaning ".." across unexpanded symlinks, so intermediate symlinks
 // (including dangling ones) are expanded before ".." pops from the resolved
-// prefix or non-existent tail.
+// prefix, and traversal ("." or "..") across non-existent tail segments fails
+// with os.ErrNotExist. A trailing path separator requires any existing target
+// to be a directory.
 func resolvePath(path string) (resolvedPath, error) {
 	if path == "" {
 		return resolvedPath{}, errors.New("path must not be empty")
@@ -55,7 +57,7 @@ func resolvePath(path string) (resolvedPath, error) {
 		return resolvedPath{}, err
 	}
 
-	dest, parts := splitVolumeAndRawSegments(absRaw)
+	dest, parts, trailingSep := splitVolumeAndRawSegments(absRaw)
 	volLen := len(dest)
 	var tail []string
 	hops := 0
@@ -64,13 +66,10 @@ func resolvePath(path string) (resolvedPath, error) {
 	for i := 0; i < len(parts); {
 		seg := parts[i]
 		if len(tail) > 0 {
-			switch seg {
-			case ".":
-			case "..":
-				tail = tail[:len(tail)-1]
-			default:
-				tail = append(tail, seg)
+			if seg == "." || seg == ".." {
+				return resolvedPath{}, fmt.Errorf("%w: %s", os.ErrNotExist, path)
 			}
+			tail = append(tail, seg)
 			i++
 			continue
 		}
@@ -119,17 +118,24 @@ func resolvePath(path string) (resolvedPath, error) {
 			if target == "" {
 				return resolvedPath{}, fmt.Errorf("empty symlink target at %s", nextDest)
 			}
+			isLast := i+1 == len(parts)
 			if isAbsoluteSymlinkTarget(target) {
-				newPrefix, targetSegs := splitVolumeAndRawSegments(target)
+				newPrefix, targetSegs, targetTrailingSep := splitVolumeAndRawSegments(target)
 				if os.PathSeparator == '\\' && filepath.VolumeName(target) == "" {
 					newPrefix = filepath.VolumeName(dest) + newPrefix
 				}
 				dest = newPrefix
 				volLen = len(dest)
 				parts = concatSegments(targetSegs, parts[i+1:])
+				if isLast && targetTrailingSep {
+					trailingSep = true
+				}
 			} else {
-				_, targetSegs := splitVolumeAndRawSegments(target)
+				_, targetSegs, targetTrailingSep := splitVolumeAndRawSegments(target)
 				parts = concatSegments(targetSegs, parts[i+1:])
+				if isLast && targetTrailingSep {
+					trailingSep = true
+				}
 			}
 			i = 0
 			continue
@@ -154,7 +160,7 @@ func resolvePath(path string) (resolvedPath, error) {
 		}
 		return resolvedPath{}, err
 	}
-	if len(tail) > 0 {
+	if len(tail) > 0 || trailingSep {
 		info, statErr := os.Stat(exact)
 		if statErr != nil {
 			return resolvedPath{}, statErr
@@ -204,7 +210,7 @@ func rawAbsPath(path string) (string, error) {
 	return base + string(filepath.Separator) + rest, nil
 }
 
-func splitVolumeAndRawSegments(rawPath string) (string, []string) {
+func splitVolumeAndRawSegments(rawPath string) (string, []string, bool) {
 	volLen := len(filepath.VolumeName(rawPath))
 	if volLen < len(rawPath) && os.IsPathSeparator(rawPath[volLen]) {
 		volLen++
@@ -214,6 +220,7 @@ func splitVolumeAndRawSegments(rawPath string) (string, []string) {
 		prefix = strings.ReplaceAll(prefix, "/", `\`)
 	}
 	rest := rawPath[volLen:]
+	trailingSep := len(rest) > 0 && os.IsPathSeparator(rawPath[len(rawPath)-1])
 	var segs []string
 	for start := 0; start < len(rest); {
 		for start < len(rest) && os.IsPathSeparator(rest[start]) {
@@ -228,7 +235,7 @@ func splitVolumeAndRawSegments(rawPath string) (string, []string) {
 		}
 		start = end
 	}
-	return prefix, segs
+	return prefix, segs, trailingSep
 }
 
 func isAbsoluteSymlinkTarget(target string) bool {

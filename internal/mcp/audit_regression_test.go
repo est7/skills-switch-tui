@@ -2113,3 +2113,101 @@ func TestWriteModeUsesNormalizedModeAndDetectsPostWriteChmodOnRollback(t *testin
 		t.Fatalf("externally chmodded mode = %#o, want 0600 preserved", info.Mode().Perm())
 	}
 }
+
+// R6-B1: When alpha.project and beta.global share the same physical file
+// (initially containing srv), enabling global srv on both alpha and beta must
+// detect the post-merge global+project conflict on alpha and reject the batch
+// with ConflictError and zero writes instead of auto-promoting and re-adding.
+func TestBatchGlobalEnablesRejectAliasedProjectReAdd(t *testing.T) {
+	alphaClient := client.ID("alpha")
+	betaClient := client.ID("beta")
+	newAlphaBetaManager := func(t *testing.T, project, home string) Manager {
+		t.Helper()
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			alphaClient: {
+				ProjectMCPFile:   ".alpha/mcp.json",
+				ProjectMCPFormat: client.MCPClaudeJSON,
+				UserMCPFile:      ".alpha-global.json",
+				UserMCPFormat:    client.MCPClaudeJSON,
+			},
+			betaClient: {
+				ProjectMCPFile:   ".beta.json",
+				ProjectMCPFormat: client.MCPClaudeJSON,
+				UserMCPFile:      ".beta-global.json",
+				UserMCPFormat:    client.MCPClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		return NewManagerWithUserHome(project, home, Catalog{Servers: map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		}}, registry)
+	}
+
+	t.Run("shared file initially contains srv and both global enables run together", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		sharedFile := filepath.Join(home, ".beta-global.json")
+		origShared := "{\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"srv-bin\"\n    }\n  }\n}\n"
+		writeTestFile(t, sharedFile, origShared)
+		alphaProjectDir := filepath.Join(project, ".alpha")
+		if err := os.MkdirAll(alphaProjectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(sharedFile, filepath.Join(alphaProjectDir, "mcp.json")); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := newAlphaBetaManager(t, project, home)
+		alphaGlobal := filepath.Join(home, ".alpha-global.json")
+
+		err := manager.Apply([]Operation{
+			{Server: "srv", Client: alphaClient, Scope: ScopeGlobal, Enabled: true},
+			{Server: "srv", Client: betaClient, Scope: ScopeGlobal, Enabled: true},
+		})
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) || !strings.Contains(err.Error(), "globally configured") {
+			t.Fatalf("Apply() error = %v, want ConflictError mentioning globally configured", err)
+		}
+		if _, statErr := os.Lstat(alphaGlobal); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("alpha global config created despite conflict: %v", statErr)
+		}
+		if got := readTestFile(t, sharedFile); got != origShared {
+			t.Fatalf("shared file mutated despite conflict:\ngot:\n%s\nwant:\n%s", got, origShared)
+		}
+	})
+
+	t.Run("alpha global enable + beta project enable where alpha.project aliases beta.project", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		sharedProject := filepath.Join(project, ".beta.json")
+		origShared := "{\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"srv-bin\"\n    }\n  }\n}\n"
+		writeTestFile(t, sharedProject, origShared)
+		alphaProjectDir := filepath.Join(project, ".alpha")
+		if err := os.MkdirAll(alphaProjectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(sharedProject, filepath.Join(alphaProjectDir, "mcp.json")); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := newAlphaBetaManager(t, project, home)
+		alphaGlobal := filepath.Join(home, ".alpha-global.json")
+
+		err := manager.Apply([]Operation{
+			{Server: "srv", Client: alphaClient, Scope: ScopeGlobal, Enabled: true},
+			{Server: "srv", Client: betaClient, Scope: ScopeProject, Enabled: true},
+		})
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) || !strings.Contains(err.Error(), "globally configured") {
+			t.Fatalf("Apply() error = %v, want ConflictError mentioning globally configured", err)
+		}
+		if _, statErr := os.Lstat(alphaGlobal); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("alpha global config created despite conflict: %v", statErr)
+		}
+		if got := readTestFile(t, sharedProject); got != origShared {
+			t.Fatalf("shared project file mutated despite conflict:\ngot:\n%s\nwant:\n%s", got, origShared)
+		}
+	})
+}
