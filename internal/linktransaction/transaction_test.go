@@ -1281,3 +1281,161 @@ func TestUnconfinedRollbackAndDirCleanupRetainParentHandle(t *testing.T) {
 		assertTarget(t, filepath.Join(dirB, "sub", "cmd.md"), srcKeep)
 	})
 }
+
+func TestAliasFlipMidBatchCleansUpCreatedDirsInBothTargets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	setupAliasFlip := func(t *testing.T) (root, dirA, dirB, commandsLink, src1, src2 string) {
+		t.Helper()
+		root = t.TempDir()
+		dirA = filepath.Join(root, "dirA")
+		dirB = filepath.Join(root, "dirB")
+		for _, dir := range []string{dirA, dirB} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ssotDir := filepath.Join(root, "ssot")
+		if err := os.MkdirAll(ssotDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		src1 = filepath.Join(ssotDir, "one.md")
+		src2 = filepath.Join(ssotDir, "two.md")
+		for _, p := range []string{src1, src2} {
+			if err := os.WriteFile(p, []byte("ok\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commandsLink = filepath.Join(root, "commands")
+		if err := os.Symlink(dirA, commandsLink); err != nil {
+			t.Fatal(err)
+		}
+		return root, dirA, dirB, commandsLink, src1, src2
+	}
+
+	t.Run("Applied.Restore removes created subdirs in both A and B after alias flip", func(t *testing.T) {
+		_, dirA, dirB, commandsLink, src1, src2 := setupAliasFlip(t)
+		slotOne := filepath.Join(commandsLink, "sub", "deep", "one.md")
+		slotTwo := filepath.Join(commandsLink, "sub", "deep", "two.md")
+
+		engine := Engine{
+			Label: "command",
+			beforeApply: func(next Change) {
+				if next.path != slotTwo {
+					return
+				}
+				if err := os.Remove(commandsLink); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(dirB, commandsLink); err != nil {
+					t.Fatal(err)
+				}
+			},
+		}
+		applied, err := engine.Execute([]Change{
+			Create(slotOne, src1),
+			Create(slotTwo, src2),
+		})
+		if err != nil {
+			t.Fatalf("Execute(): %v", err)
+		}
+		assertTarget(t, filepath.Join(dirA, "sub", "deep", "one.md"), src1)
+		assertTarget(t, filepath.Join(dirB, "sub", "deep", "two.md"), src2)
+
+		if err := applied.Restore(); err != nil {
+			t.Fatalf("Restore(): %v", err)
+		}
+		assertMissing(t, filepath.Join(dirA, "sub", "deep", "one.md"))
+		assertMissing(t, filepath.Join(dirA, "sub", "deep"))
+		assertMissing(t, filepath.Join(dirA, "sub"))
+		assertMissing(t, filepath.Join(dirB, "sub", "deep", "two.md"))
+		assertMissing(t, filepath.Join(dirB, "sub", "deep"))
+		assertMissing(t, filepath.Join(dirB, "sub"))
+	})
+
+	t.Run("failWithRoots removes created subdirs in both A and B after alias flip", func(t *testing.T) {
+		root, dirA, dirB, commandsLink, src1, src2 := setupAliasFlip(t)
+		slotOne := filepath.Join(commandsLink, "sub", "deep", "one.md")
+		slotTwo := filepath.Join(commandsLink, "sub", "deep", "two.md")
+		blocker := filepath.Join(root, "blocker.md")
+
+		engine := Engine{
+			Label: "command",
+			beforeApply: func(next Change) {
+				switch next.path {
+				case slotTwo:
+					if err := os.Remove(commandsLink); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(dirB, commandsLink); err != nil {
+						t.Fatal(err)
+					}
+				case blocker:
+					if err := os.WriteFile(blocker, []byte("conflict\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+		}
+		_, err := engine.Execute([]Change{
+			Create(slotOne, src1),
+			Create(slotTwo, src2),
+			Create(blocker, src1),
+		})
+		if err == nil {
+			t.Fatal("Execute() succeeded, want conflict error on blocker")
+		}
+		assertMissing(t, filepath.Join(dirA, "sub", "deep", "one.md"))
+		assertMissing(t, filepath.Join(dirA, "sub", "deep"))
+		assertMissing(t, filepath.Join(dirA, "sub"))
+		assertMissing(t, filepath.Join(dirB, "sub", "deep", "two.md"))
+		assertMissing(t, filepath.Join(dirB, "sub", "deep"))
+		assertMissing(t, filepath.Join(dirB, "sub"))
+	})
+
+	t.Run("Restore ignores non-empty created parent while removing empty subdirs", func(t *testing.T) {
+		_, dirA, dirB, commandsLink, src1, src2 := setupAliasFlip(t)
+		slotOne := filepath.Join(commandsLink, "sub", "deep", "one.md")
+		slotTwo := filepath.Join(commandsLink, "sub", "deep", "two.md")
+
+		engine := Engine{
+			Label: "command",
+			beforeApply: func(next Change) {
+				if next.path != slotTwo {
+					return
+				}
+				if err := os.Remove(commandsLink); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(dirB, commandsLink); err != nil {
+					t.Fatal(err)
+				}
+			},
+		}
+		applied, err := engine.Execute([]Change{
+			Create(slotOne, src1),
+			Create(slotTwo, src2),
+		})
+		if err != nil {
+			t.Fatalf("Execute(): %v", err)
+		}
+
+		// Plant an unrelated file inside dirA/sub so dirA/sub stays non-empty.
+		keepFile := filepath.Join(dirA, "sub", "keep.txt")
+		if err := os.WriteFile(keepFile, []byte("keep\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := applied.Restore(); err != nil {
+			t.Fatalf("Restore() error = %v, want nil when created dir became non-empty", err)
+		}
+		assertMissing(t, filepath.Join(dirA, "sub", "deep"))
+		if _, err := os.Stat(keepFile); err != nil {
+			t.Fatalf("keepFile removed unexpectedly: %v", err)
+		}
+		assertMissing(t, filepath.Join(dirB, "sub", "deep"))
+		assertMissing(t, filepath.Join(dirB, "sub"))
+	})
+}

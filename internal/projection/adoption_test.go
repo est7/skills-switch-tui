@@ -414,6 +414,73 @@ func TestAdoptSkillsRespectsScopeOnSharedAgentsDirAndCanonicalizesPath(t *testin
 	})
 }
 
+func TestAdoptSkillsRollsBackAndPreservesBackupWhenProjectionManifestUnreadable(t *testing.T) {
+	t.Run("symlink projection becomes unreadable before backup removal", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		skillsRoot := filepath.Join(t.TempDir(), "skills")
+		if err := os.MkdirAll(skillsRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		original := filepath.Join(projectRoot, ".claude", "skills", "symlink-unreadable")
+		writeAdoptionSkill(t, original, "symlink-unreadable")
+		if err := os.WriteFile(filepath.Join(original, "extra.txt"), []byte("keep-me\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		want := adoptionTreeSnapshot(t, original)
+
+		manager := adoptionManager(projectRoot, t.TempDir(), skillsRoot)
+		manager.afterAdoptLink = func(path, backupPath, ssotPath string) error {
+			// Simulate an unusable projection (e.g. Windows file-symlink to dir)
+			// where SKILL.md cannot be read through the created projection.
+			return os.Remove(filepath.Join(ssotPath, "SKILL.md"))
+		}
+
+		results, err := manager.AdoptSkills([]string{original}, "shared", "")
+		if err == nil || !strings.Contains(err.Error(), "verify adopted SKILL.md") {
+			t.Fatalf("AdoptSkills() error = %v, want verify adopted SKILL.md error", err)
+		}
+		if len(results) != 1 || results[0].Status != AdoptionFailed {
+			t.Fatalf("results = %#v, want AdoptionFailed", results)
+		}
+		if got := adoptionTreeSnapshot(t, original); !reflect.DeepEqual(got, want) {
+			t.Fatalf("restored tree differs:\n got %#v\nwant %#v", got, want)
+		}
+		assertMissing(t, original+".adopting-backup")
+		assertMissing(t, filepath.Join(skillsRoot, "local", "shared", "symlink-unreadable"))
+	})
+
+	t.Run("copy projection manifest missing before backup removal preserves backup", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		skillsRoot := filepath.Join(t.TempDir(), "skills")
+		if err := os.MkdirAll(skillsRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		original := filepath.Join(projectRoot, ".agents", "skills", "copy-unreadable")
+		writeAdoptionSkill(t, original, "copy-unreadable")
+		want := adoptionTreeSnapshot(t, original)
+
+		manager := adoptionManager(projectRoot, t.TempDir(), skillsRoot)
+		manager.afterAdoptLink = func(path, backupPath, ssotPath string) error {
+			return os.Remove(filepath.Join(path, "SKILL.md"))
+		}
+
+		results, err := manager.AdoptSkills([]string{original}, "shared", "")
+		if err == nil || !strings.Contains(err.Error(), "verify adopted SKILL.md") {
+			t.Fatalf("AdoptSkills() error = %v, want verify adopted SKILL.md error", err)
+		}
+		// Deleting SKILL.md inside the managed copy alters its content hash, so
+		// Restore() preserves the modified copy and leaves backup intact (stranded)
+		// instead of deleting backupPath.
+		if len(results) != 1 || results[0].Status != AdoptionStranded {
+			t.Fatalf("results = %#v, want AdoptionStranded", results)
+		}
+		if got := adoptionTreeSnapshot(t, original+".adopting-backup"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("preserved backup differs:\n got %#v\nwant %#v", got, want)
+		}
+		assertMissing(t, filepath.Join(skillsRoot, "local", "shared", "copy-unreadable"))
+	})
+}
+
 func adoptionManager(projectRoot, userHome, skillsRoot string) Manager {
 	return NewWithUserHome(projectRoot, userHome, catalog.Catalog{Root: skillsRoot, Clients: client.DefaultRegistry()})
 }

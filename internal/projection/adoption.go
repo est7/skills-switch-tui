@@ -130,6 +130,14 @@ func (m Manager) adoptSkill(path, scope, group string) (Adoption, error) {
 			}
 		}
 	}
+	if operationErr == nil && m.afterAdoptLink != nil {
+		operationErr = m.afterAdoptLink(unmanaged.Path, backupPath, target.Path)
+	}
+	if operationErr == nil {
+		if err := verifyAdoptedProjection(unmanaged.Path); err != nil {
+			operationErr = err
+		}
+	}
 	if operationErr == nil {
 		if err := os.RemoveAll(backupPath); err != nil {
 			operationErr = fmt.Errorf("remove adoption backup: %w", err)
@@ -238,6 +246,21 @@ func adoptionLinkEngine() linktransaction.Engine {
 		MatchTarget:    linktransaction.EquivalentTarget,
 		ValidateTarget: validateAdoptionTarget,
 	}
+}
+
+func verifyAdoptedProjection(projectionPath string) error {
+	manifestPath := filepath.Join(projectionPath, "SKILL.md")
+	info, err := os.Stat(manifestPath)
+	if err != nil {
+		return fmt.Errorf("verify adopted SKILL.md through projection %s: %w", projectionPath, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("verify adopted SKILL.md through projection %s: SKILL.md is a directory", projectionPath)
+	}
+	if _, err := os.ReadFile(manifestPath); err != nil {
+		return fmt.Errorf("verify adopted SKILL.md through projection %s: %w", projectionPath, err)
+	}
+	return nil
 }
 
 func validateAdoptionTarget(path string) error {

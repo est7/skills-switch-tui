@@ -400,7 +400,7 @@ func (s *RootSet) symlinkPinned(root, target, linkPath string) (pinnedLocation, 
 		if err != nil {
 			return pinnedLocation{}, err
 		}
-		if err := parent.root.Symlink(target, leaf); err != nil {
+		if err := createSymlinkInParent(parent.root, target, leaf); err != nil {
 			_ = parent.close()
 			return pinnedLocation{}, err
 		}
@@ -423,7 +423,7 @@ func (s *RootSet) symlinkPinned(root, target, linkPath string) (pinnedLocation, 
 	if err != nil {
 		return pinnedLocation{}, wrapRootEscapeErr(root, linkPath, err)
 	}
-	if err := parent.root.Symlink(target, leaf); err != nil {
+	if err := createSymlinkInParent(parent.root, target, leaf); err != nil {
 		_ = parent.close()
 		return pinnedLocation{}, wrapRootEscapeErr(root, linkPath, err)
 	}
@@ -540,7 +540,7 @@ func splitResolvedParentLeaf(resolvedRel string) (parentRel, leaf string) {
 }
 
 func replaceSymlinkInRoot(parentRoot *os.Root, target, leaf string) error {
-	tmpRel, err := createTempSymlinkInRoot(parentRoot, "", target)
+	tmpRel, err := createTempSymlinkInRoot(parentRoot, target)
 	if err != nil {
 		return err
 	}
@@ -551,13 +551,9 @@ func replaceSymlinkInRoot(parentRoot *os.Root, target, leaf string) error {
 	return nil
 }
 
-func createTempSymlinkInRoot(r *os.Root, parentRel, target string) (string, error) {
+func createTempSymlinkInRoot(r *os.Root, target string) (string, error) {
 	return createTempSymlinkWith(func(name string) (string, error) {
-		rel := name
-		if parentRel != "" && parentRel != "." {
-			rel = filepath.Join(parentRel, name)
-		}
-		return rel, r.Symlink(target, rel)
+		return name, createSymlinkInParent(r, target, name)
 	})
 }
 
@@ -635,13 +631,15 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 	hops := 0
 	existRetries := 0
 
-	rollbackCreated := func() {
+	rollbackCreated := func(cause error) error {
 		if !createMissing || len(created) == 0 {
-			return
+			return cause
 		}
 		rev := reverseCreatedDirs(created)
-		cleanupDirectoriesWithRoots(rev, roots)
-		_ = closeCreatedDirectoryHandles(rev)
+		if cleanupErr := cleanupDirectoriesWithRoots(rev, roots); cleanupErr != nil {
+			return errors.Join(cause, cleanupErr)
+		}
+		return cause
 	}
 
 	for len(parts) > 0 {
@@ -652,8 +650,7 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 		}
 		if comp.name == ".." {
 			if resolvedDir == "" {
-				rollbackCreated()
-				return "", nil, fmt.Errorf("path %s escapes root %s", targetLabel, rootLabel)
+				return "", nil, rollbackCreated(fmt.Errorf("path %s escapes root %s", targetLabel, rootLabel))
 			}
 			resolvedDir = filepath.Dir(resolvedDir)
 			if resolvedDir == "." {
@@ -670,8 +667,7 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 		info, lstatErr := pinned.root.Lstat(candidate)
 		if errors.Is(lstatErr, os.ErrNotExist) {
 			if comp.originSymlink != "" {
-				rollbackCreated()
-				return "", nil, fmt.Errorf("parent %s is a broken symlink", filepath.Join(rootLabel, comp.originSymlink))
+				return "", nil, rollbackCreated(fmt.Errorf("parent %s is a broken symlink", filepath.Join(rootLabel, comp.originSymlink)))
 			}
 			if !createMissing {
 				remaining := make([]string, 0, 1+len(parts))
@@ -683,8 +679,7 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 			}
 			parent, parentErr := openRetainedParent(pinned.root, resolvedDir)
 			if parentErr != nil {
-				rollbackCreated()
-				return "", nil, wrapRootEscapeErr(rootLabel, filepath.Join(absRoot, candidate), parentErr)
+				return "", nil, rollbackCreated(wrapRootEscapeErr(rootLabel, filepath.Join(absRoot, candidate), parentErr))
 			}
 			mkErr := parent.root.Mkdir(comp.name, 0o755)
 			if mkErr != nil {
@@ -694,19 +689,16 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 					parts = append([]walkComponent{comp}, parts...)
 					continue
 				}
-				rollbackCreated()
-				return "", nil, wrapRootEscapeErr(rootLabel, filepath.Join(absRoot, candidate), mkErr)
+				return "", nil, rollbackCreated(wrapRootEscapeErr(rootLabel, filepath.Join(absRoot, candidate), mkErr))
 			}
 			dirInfo, statErr := parent.root.Lstat(comp.name)
 			if statErr != nil {
 				_ = parent.close()
-				rollbackCreated()
-				return "", nil, wrapRootEscapeErr(rootLabel, filepath.Join(absRoot, candidate), statErr)
+				return "", nil, rollbackCreated(wrapRootEscapeErr(rootLabel, filepath.Join(absRoot, candidate), statErr))
 			}
 			if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
 				_ = parent.close()
-				rollbackCreated()
-				return "", nil, fmt.Errorf("%s exists and is not a directory", filepath.Join(rootLabel, candidate))
+				return "", nil, rollbackCreated(fmt.Errorf("%s exists and is not a directory", filepath.Join(rootLabel, candidate)))
 			}
 			created = append(created, createdDirectory{
 				path:          filepath.Join(absRoot, candidate),
@@ -721,28 +713,25 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 			continue
 		}
 		if lstatErr != nil {
-			rollbackCreated()
 			wrapped := wrapRootEscapeErr(rootLabel, targetLabel, lstatErr)
 			if wrapped != lstatErr {
-				return "", nil, wrapped
+				return "", nil, rollbackCreated(wrapped)
 			}
-			return "", nil, fmt.Errorf("inspect %s: %w", filepath.Join(rootLabel, candidate), lstatErr)
+			return "", nil, rollbackCreated(fmt.Errorf("inspect %s: %w", filepath.Join(rootLabel, candidate), lstatErr))
 		}
 
 		if info.Mode()&os.ModeSymlink != 0 {
 			hops++
 			if hops > maxSymlinkHops {
-				rollbackCreated()
-				return "", nil, fmt.Errorf("inspect %s: too many levels of symbolic links", filepath.Join(rootLabel, candidate))
+				return "", nil, rollbackCreated(fmt.Errorf("inspect %s: too many levels of symbolic links", filepath.Join(rootLabel, candidate)))
 			}
 			linkTarget, readErr := pinned.root.Readlink(candidate)
 			if readErr != nil {
-				rollbackCreated()
 				wrapped := wrapRootEscapeErr(rootLabel, targetLabel, readErr)
 				if wrapped != readErr {
-					return "", nil, wrapped
+					return "", nil, rollbackCreated(wrapped)
 				}
-				return "", nil, fmt.Errorf("inspect %s: %w", filepath.Join(rootLabel, candidate), readErr)
+				return "", nil, rollbackCreated(fmt.Errorf("inspect %s: %w", filepath.Join(rootLabel, candidate), readErr))
 			}
 			origin := comp.originSymlink
 			if origin == "" {
@@ -755,17 +744,14 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 			}
 			rootInfo, rootInfoErr := pinned.root.Stat(".")
 			if rootInfoErr != nil {
-				rollbackCreated()
-				return "", nil, fmt.Errorf("inspect %s: %w", rootLabel, wrapRootEscapeErr(rootLabel, targetLabel, rootInfoErr))
+				return "", nil, rollbackCreated(fmt.Errorf("inspect %s: %w", rootLabel, wrapRootEscapeErr(rootLabel, targetLabel, rootInfoErr)))
 			}
 			relInsideRoot, brokenInside, absErr := resolveAbsoluteSymlinkInsideRootInfo(rootInfo, linkTarget, rootLabel, targetLabel)
 			if absErr != nil {
-				rollbackCreated()
-				return "", nil, absErr
+				return "", nil, rollbackCreated(absErr)
 			}
 			if brokenInside {
-				rollbackCreated()
-				return "", nil, fmt.Errorf("parent %s is a broken symlink", filepath.Join(rootLabel, origin))
+				return "", nil, rollbackCreated(fmt.Errorf("parent %s is a broken symlink", filepath.Join(rootLabel, origin)))
 			}
 			resolvedDir = ""
 			if relInsideRoot != "." {
@@ -776,8 +762,7 @@ func walkDirWithinPinnedRoot(pinned pinnedRoot, absRoot, rootLabel, targetLabel,
 		}
 
 		if !info.IsDir() {
-			rollbackCreated()
-			return "", nil, fmt.Errorf("%s exists and is not a directory", filepath.Join(rootLabel, candidate))
+			return "", nil, rollbackCreated(fmt.Errorf("%s exists and is not a directory", filepath.Join(rootLabel, candidate)))
 		}
 		resolvedDir = candidate
 	}
@@ -996,8 +981,11 @@ type Applied struct {
 
 func (a Applied) Restore() error {
 	err := a.engine.rollbackWithRoots(a.changes, a.roots)
-	cleanupDirectoriesWithRoots(a.createdDirectories, a.roots)
-	err = errors.Join(err, closeRetainedHandles(a.changes, a.createdDirectories))
+	// Close retained link-parent handles before removing created subdirectories:
+	// on Windows os.OpenRoot opens directory handles without FILE_SHARE_DELETE,
+	// so keeping rec.parent.root open on a newly created dir blocks its removal.
+	err = errors.Join(err, closeRetainedChangeHandles(a.changes))
+	err = errors.Join(err, cleanupDirectoriesWithRoots(a.createdDirectories, a.roots))
 	if a.ownsRoots && a.roots != nil {
 		err = errors.Join(err, a.roots.Close())
 	}
@@ -1024,17 +1012,21 @@ func closeCreatedDirectoryHandles(dirs []createdDirectory) error {
 	return errors.Join(errs...)
 }
 
-func closeRetainedHandles(changes []appliedChange, dirs []createdDirectory) error {
+func closeRetainedChangeHandles(changes []appliedChange) error {
 	var errs []error
 	for i := len(changes) - 1; i >= 0; i-- {
 		if err := changes[i].parent.close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if err := closeCreatedDirectoryHandles(dirs); err != nil {
-		errs = append(errs, err)
-	}
 	return errors.Join(errs...)
+}
+
+func closeRetainedHandles(changes []appliedChange, dirs []createdDirectory) error {
+	return errors.Join(
+		closeRetainedChangeHandles(changes),
+		closeCreatedDirectoryHandles(dirs),
+	)
 }
 
 func (e Engine) Execute(changes []Change) (Applied, error) {
@@ -1165,9 +1157,11 @@ func (e Engine) applyWithRoots(next Change, roots *RootSet) (appliedChange, erro
 
 func (e Engine) failWithRoots(applyErr error, executed []appliedChange, createdDirectories []createdDirectory, roots *RootSet) error {
 	rollbackErr := e.rollbackWithRoots(executed, roots)
-	cleanupDirectoriesWithRoots(createdDirectories, roots)
-	closeErr := closeRetainedHandles(executed, createdDirectories)
-	combinedRollback := errors.Join(rollbackErr, closeErr)
+	// Close retained link-parent handles before removing created directories so
+	// handles held on a newly created subdirectory do not block removal on Windows.
+	closeErr := closeRetainedChangeHandles(executed)
+	cleanupErr := cleanupDirectoriesWithRoots(createdDirectories, roots)
+	combinedRollback := errors.Join(rollbackErr, closeErr, cleanupErr)
 	if combinedRollback == nil {
 		return applyErr
 	}
@@ -1245,7 +1239,7 @@ func pinnedLinkOps(parentRoot *os.Root, leaf, rootLabel, targetLabel string) lin
 			return target, wrapRootEscapeErr(rootLabel, targetLabel, err)
 		},
 		symlink: func(target string) error {
-			return wrapRootEscapeErr(rootLabel, targetLabel, parentRoot.Symlink(target, leaf))
+			return wrapRootEscapeErr(rootLabel, targetLabel, createSymlinkInParent(parentRoot, target, leaf))
 		},
 		replace: func(target string) error {
 			return wrapRootEscapeErr(rootLabel, targetLabel, replaceSymlinkInRoot(parentRoot, target, leaf))
@@ -1515,13 +1509,15 @@ func ensureUnconfinedDirectory(path string) ([]createdDirectory, error) {
 	defer func() { _ = baseRoot.Close() }()
 
 	created := make([]createdDirectory, 0, len(missingSegs))
-	rollbackCreated := func() {
+	rollbackCreated := func(cause error) error {
 		if len(created) == 0 {
-			return
+			return cause
 		}
 		rev := reverseCreatedDirs(created)
-		cleanupDirectoriesWithRoots(rev, nil)
-		_ = closeCreatedDirectoryHandles(rev)
+		if cleanupErr := cleanupDirectoriesWithRoots(rev, nil); cleanupErr != nil {
+			return errors.Join(cause, cleanupErr)
+		}
+		return cause
 	}
 
 	resolvedDir := ""
@@ -1532,38 +1528,32 @@ func ensureUnconfinedDirectory(path string) ([]createdDirectory, error) {
 		}
 		parent, parentErr := openOwnedParent(baseRoot, resolvedDir)
 		if parentErr != nil {
-			rollbackCreated()
-			return nil, parentErr
+			return nil, rollbackCreated(parentErr)
 		}
 		if mkErr := parent.root.Mkdir(seg, 0o755); mkErr != nil {
 			if errors.Is(mkErr, os.ErrExist) {
 				existingInfo, statErr := parent.root.Lstat(seg)
 				_ = parent.close()
 				if statErr != nil {
-					rollbackCreated()
-					return nil, statErr
+					return nil, rollbackCreated(statErr)
 				}
 				if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.IsDir() {
-					rollbackCreated()
-					return nil, fmt.Errorf("%s exists and is not a directory", filepath.Join(existingAncestor, candidate))
+					return nil, rollbackCreated(fmt.Errorf("%s exists and is not a directory", filepath.Join(existingAncestor, candidate)))
 				}
 				resolvedDir = candidate
 				continue
 			}
 			_ = parent.close()
-			rollbackCreated()
-			return nil, mkErr
+			return nil, rollbackCreated(mkErr)
 		}
 		dirInfo, statErr := parent.root.Lstat(seg)
 		if statErr != nil {
 			_ = parent.close()
-			rollbackCreated()
-			return nil, statErr
+			return nil, rollbackCreated(statErr)
 		}
 		if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
 			_ = parent.close()
-			rollbackCreated()
-			return nil, fmt.Errorf("%s exists and is not a directory", filepath.Join(existingAncestor, candidate))
+			return nil, rollbackCreated(fmt.Errorf("%s exists and is not a directory", filepath.Join(existingAncestor, candidate)))
 		}
 		created = append(created, createdDirectory{
 			path:          filepath.Join(existingAncestor, candidate),
@@ -1605,23 +1595,9 @@ func reverseCreatedDirs(items []createdDirectory) []createdDirectory {
 	return out
 }
 
-func cleanupDirectoriesWithRoots(dirs []createdDirectory, roots *RootSet) {
+func cleanupDirectoriesWithRoots(dirs []createdDirectory, roots *RootSet) error {
 	if len(dirs) == 0 {
-		return
-	}
-	ordered := make([]createdDirectory, 0, len(dirs))
-	seen := make(map[string]struct{}, len(dirs))
-	for _, dir := range dirs {
-		keyPath := filepath.Clean(dir.path)
-		if dir.root != "" {
-			keyPath = filepath.Clean(dir.relPath)
-		}
-		key := dir.root + "\x00" + keyPath
-		if _, exists := seen[key]; exists {
-			continue
-		}
-		seen[key] = struct{}{}
-		ordered = append(ordered, dir)
+		return nil
 	}
 	canonicalPathFor := func(dir createdDirectory) string {
 		if dir.canonicalPath != "" {
@@ -1632,14 +1608,39 @@ func cleanupDirectoriesWithRoots(dirs []createdDirectory, roots *RootSet) {
 				return filepath.ToSlash(filepath.Clean(filepath.Join(pinned.canonicalPath, dir.relPath)))
 			}
 		}
-		if resolved, err := filepath.EvalSymlinks(dir.path); err == nil {
+		if resolved, err := atomicfile.CanonicalPath(dir.path); err == nil {
 			return filepath.ToSlash(filepath.Clean(resolved))
 		}
 		return filepath.ToSlash(filepath.Clean(dir.path))
 	}
+
+	type orderedDir struct {
+		dir       createdDirectory
+		canonPath string
+	}
+	ordered := make([]orderedDir, 0, len(dirs))
+	var errs []error
+	for _, dir := range dirs {
+		canon := canonicalPathFor(dir)
+		duplicate := false
+		for _, prev := range ordered {
+			if sameCreatedDirectory(dir, prev.dir, canon, prev.canonPath) {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			if err := dir.parent.close(); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		ordered = append(ordered, orderedDir{dir: dir, canonPath: canon})
+	}
+
 	sort.Slice(ordered, func(i, j int) bool {
-		pi := canonicalPathFor(ordered[i])
-		pj := canonicalPathFor(ordered[j])
+		pi := ordered[i].canonPath
+		pj := ordered[j].canonPath
 		di := strings.Count(pi, "/")
 		dj := strings.Count(pj, "/")
 		if di != dj {
@@ -1650,36 +1651,57 @@ func cleanupDirectoriesWithRoots(dirs []createdDirectory, roots *RootSet) {
 		}
 		return pi > pj
 	})
-	for _, dir := range ordered {
-		if dir.root != "" {
-			if _, ok := roots.get(dir.root); !ok {
-				continue
-			}
+
+	for _, item := range ordered {
+		if err := cleanupSingleCreatedDirectory(item.dir, roots); err != nil {
+			errs = append(errs, err)
 		}
-		if dir.parent.root != nil && dir.leaf != "" {
-			if dir.parent.info != nil {
-				curParent, statErr := dir.parent.root.Stat(".")
-				if statErr != nil || !os.SameFile(dir.parent.info, curParent) {
-					continue
-				}
-			}
-			info, err := dir.parent.root.Lstat(dir.leaf)
-			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-				continue
-			}
-			if dir.dirInfo != nil && !os.SameFile(dir.dirInfo, info) {
-				continue
-			}
-			_ = dir.parent.root.Remove(dir.leaf)
-			continue
-		}
-		if dir.root != "" {
-			continue
-		}
-		info, err := os.Lstat(dir.path)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			continue
-		}
-		_ = os.Remove(dir.path)
 	}
+	return errors.Join(errs...)
+}
+
+func sameCreatedDirectory(a, b createdDirectory, canonA, canonB string) bool {
+	if a.dirInfo != nil && b.dirInfo != nil {
+		return os.SameFile(a.dirInfo, b.dirInfo)
+	}
+	return canonA == canonB
+}
+
+func cleanupSingleCreatedDirectory(dir createdDirectory, roots *RootSet) error {
+	if dir.root != "" {
+		if _, ok := roots.get(dir.root); !ok {
+			return dir.parent.close()
+		}
+	}
+	var removeErr error
+	if dir.parent.root != nil && dir.leaf != "" {
+		if dir.parent.info != nil {
+			curParent, statErr := dir.parent.root.Stat(".")
+			if statErr != nil || !os.SameFile(dir.parent.info, curParent) {
+				return dir.parent.close()
+			}
+		}
+		info, err := dir.parent.root.Lstat(dir.leaf)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return dir.parent.close()
+		}
+		if dir.dirInfo != nil && !os.SameFile(dir.dirInfo, info) {
+			return dir.parent.close()
+		}
+		if err := dir.parent.root.Remove(dir.leaf); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) {
+			removeErr = fmt.Errorf("remove created directory %s: %w", dir.path, err)
+		}
+		return errors.Join(removeErr, dir.parent.close())
+	}
+	if dir.root != "" {
+		return dir.parent.close()
+	}
+	info, err := os.Lstat(dir.path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return dir.parent.close()
+	}
+	if err := os.Remove(dir.path); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) {
+		removeErr = fmt.Errorf("remove created directory %s: %w", dir.path, err)
+	}
+	return errors.Join(removeErr, dir.parent.close())
 }

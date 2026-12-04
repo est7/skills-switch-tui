@@ -21,6 +21,7 @@ type Manager struct {
 	clients         client.Registry
 	providersByPath map[string]catalog.Skill
 	beforeAdoptLink func(path, backupPath, ssotPath string) error
+	afterAdoptLink  func(path, backupPath, ssotPath string) error
 }
 
 func New(projectRoot string, loaded catalog.Catalog) Manager {
