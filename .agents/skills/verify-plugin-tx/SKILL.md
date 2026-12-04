@@ -20,23 +20,23 @@ description: "Formally verify the composite plugin two-phase transaction (intern
 
 ## Sync commit and coverage table
 
-- **Last synced commit:** `19deade`
+- **Last synced commit:** `dba4714` (`dba4714eb106081c86c0625ca5280f583d128664`)
 - Check whether a change touches covered code before editing or merging:
 
 ```sh
-git diff 19deade -- internal/plugin/tx.go internal/filelock/set.go internal/mcp/atomic.go internal/mcp/manager.go internal/hooks/bundlemanager.go internal/projection/transaction.go internal/linkprojection/manager.go
+git diff dba4714 -- internal/plugin/tx.go internal/filelock/set.go internal/mcp/atomic.go internal/mcp/manager.go internal/hooks/bundlemanager.go internal/projection/transaction.go internal/linkprojection/manager.go
 ```
 
 If that diff is non-empty, inspect the changed lines against the mapping below, update `PluginTx.tla` / `PluginTx.cfg` / `PluginTx.view.mjs` if the protocol changed, re-run verification, and bump **Last synced commit** only after confirming the model accurately describes the code at the new commit.
 
-| Model element | Repo file & symbol | Line anchor (at `19deade`) |
+| Model element | Repo file & symbol | Line anchor (at `dba4714`) |
 | --- | --- | --- |
-| `Tx1AcquireNextLock`, `Tx1ReleaseNextLock`, `Tx2*` | `internal/plugin/tx.go` (`Apply`, `collectLockTargets`) & `internal/filelock/set.go` (`WithExclusiveSet`) | `tx.go:167-177,238-351`; `set.go:28-70` |
-| `Tx1PrepareOk`, `Tx1PrepareOrBeforeCommitAbort` | `internal/plugin/tx.go` (`applyLocked` Phase 1: `Prepare`/`Plan`, cross-step overlap checks, `Verify`, `BeforeCommit`) | `tx.go:386-565` |
-| `Tx1PreApplyVerifyOk`, `Tx1PreApplyVerifyFail` | `internal/plugin/tx.go` (`applyLocked` Phase 2 pre-apply `step.Verify()`) | `tx.go:570-574` |
-| `Tx1Step1*`, `Tx1Step2*`, `Tx1Step3*` | `internal/plugin/tx.go` (`assembleSteps`, per-step `step.Verify()` + `step.Apply()`) | `tx.go:576-596,1274-1326` |
-| `Tx1RollbackStep` | `internal/plugin/tx.go` (`rollbackSteps`), `internal/mcp/atomic.go` (`rollbackPlans`), `internal/hooks/bundlemanager.go` (`rollbackTargets`), `internal/projection/transaction.go` (`Restore`), `internal/linkprojection/manager.go` (`Rollback`) | `tx.go:590,1328-1337`; `atomic.go:79-103`; `bundlemanager.go:376-385,705-711`; `transaction.go:169-178,226-244`; `manager.go:177-189` |
-| `Tx1Finalize` | `internal/plugin/tx.go` (`applyLocked` Phase 3 `step.Finalize()`) | `tx.go:598-603` |
+| `Tx1AcquireNextLock`, `Tx1ReleaseNextLock`, `Tx2*` | `internal/plugin/tx.go` (`Apply`, `collectLockTargets`) & `internal/filelock/set.go` (`WithExclusiveSet`) | `tx.go:167-177,244-357`; `set.go:28-70` |
+| `Tx1PrepareOk`, `Tx1PrepareOrBeforeCommitAbort` | `internal/plugin/tx.go` (`applyLocked` Phase 1: `Prepare`/`Plan`, `captureConfigChainBaseline`, `verifyPreflightInvariants` overlap checks, `step.Verify()`, `BeforeCommit`) | `tx.go:392-579` |
+| `Tx1PreApplyVerifyOk`, `Tx1PreApplyVerifyFail` | `internal/plugin/tx.go` (`applyLocked` Phase 2 post-`BeforeCommit` `verifyPreflightInvariants` (`verifyConfigChainBaseline` + cross-step overlap re-check) + pre-apply `step.Verify()`) | `tx.go:581-591` |
+| `Tx1Step1*`, `Tx1Step2*`, `Tx1Step3*` | `internal/plugin/tx.go` (`assembleSteps`, per-step `verifyPreflightInvariants` + `step.Verify()` + `step.Apply()`) | `tx.go:593-616,1963-2015` |
+| `Tx1RollbackStep` | `internal/plugin/tx.go` (`rollbackSteps`), `internal/mcp/atomic.go` (`rollbackPlans`), `internal/hooks/bundlemanager.go` (`rollbackTargets`), `internal/projection/transaction.go` (`Restore`), `internal/linkprojection/manager.go` (`Rollback`) | `tx.go:610,2017-2025`; `atomic.go:105-135`; `bundlemanager.go:376-385,705-711`; `transaction.go:204-213,311-331`; `manager.go:177-191` |
+| `Tx1Finalize` | `internal/plugin/tx.go` (`applyLocked` Phase 3 `step.Finalize()`) | `tx.go:618-623` |
 | `ExternalWrite` | Lock-free external writers (e.g., Claude Code or user editing configs/slots on disk) | Unsynchronized filesystem writes |
 
 ## Scope, bounds, and assumptions

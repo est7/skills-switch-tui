@@ -67,7 +67,7 @@ Tx1ReleaseNextLock ==
        /\ tx1Phase' = IF tx1LockIdx - 1 = 0 THEN "done" ELSE "releasing"
     /\ UNCHANGED <<disk, snap, extActive, extWrites, tx1Applied, tx1ApplyLog, tx1RbLog, tx1Outcome, tx1Finalized, tx1RbRefused, tx2Phase>>
 
-(* ---- Composite tx1 Phase 1: Prepare + Verify + BeforeCommit (internal/plugin/tx.go:386-565) ---- *)
+(* ---- Composite tx1 Phase 1: Prepare + Baseline + Verify + BeforeCommit (internal/plugin/tx.go:392-579) ---- *)
 
 Tx1PrepareOk ==
     /\ tx1Phase = "prepare"
@@ -82,7 +82,7 @@ Tx1PrepareOrBeforeCommitAbort ==
     /\ tx1Phase' = "releasing"
     /\ UNCHANGED <<lockOwner, disk, snap, extActive, extWrites, tx1LockIdx, tx1Applied, tx1ApplyLog, tx1RbLog, tx1Finalized, tx1RbRefused, tx2Phase>>
 
-(* ---- Phase 2: Pre-apply Verify all steps (internal/plugin/tx.go:570-574) ---- *)
+(* ---- Phase 2: Post-BeforeCommit verifyPreflightInvariants + Verify all steps (internal/plugin/tx.go:581-591) ---- *)
 
 Tx1PreApplyVerifyOk ==
     /\ tx1Phase = "pre_verify"
@@ -97,7 +97,7 @@ Tx1PreApplyVerifyFail ==
     /\ tx1Phase' = "releasing"
     /\ UNCHANGED <<lockOwner, disk, snap, extActive, extWrites, tx1LockIdx, tx1Applied, tx1ApplyLog, tx1RbLog, tx1Finalized, tx1RbRefused, tx2Phase>>
 
-(* ---- Step 1: mcp (internal/plugin/tx.go:577-596) ---- *)
+(* ---- Step 1: mcp (internal/plugin/tx.go:593-616, 1963-2015) ---- *)
 
 Tx1Step1ApplyOk ==
     /\ tx1Phase = "s1_mcp"
@@ -114,7 +114,7 @@ Tx1Step1Fail ==
     /\ tx1Phase' = "releasing"
     /\ UNCHANGED <<lockOwner, disk, snap, extActive, extWrites, tx1LockIdx, tx1Applied, tx1ApplyLog, tx1RbLog, tx1Finalized, tx1RbRefused, tx2Phase>>
 
-(* ---- Step 2: hook-bundles (internal/plugin/tx.go:577-596) ---- *)
+(* ---- Step 2: hook-bundles (internal/plugin/tx.go:593-616, 1963-2015) ---- *)
 
 Tx1Step2ApplyOk ==
     /\ tx1Phase = "s2_hooks"
@@ -130,7 +130,7 @@ Tx1Step2Fail ==
     /\ tx1Phase' = "rb"
     /\ UNCHANGED <<lockOwner, disk, snap, extActive, extWrites, tx1LockIdx, tx1Applied, tx1ApplyLog, tx1RbLog, tx1Outcome, tx1Finalized, tx1RbRefused, tx2Phase>>
 
-(* ---- Step 3: skills (internal/plugin/tx.go:577-596) ---- *)
+(* ---- Step 3: skills (internal/plugin/tx.go:593-616, 1963-2015) ---- *)
 
 Tx1Step3ApplyOk ==
     /\ tx1Phase = "s3_skills"
@@ -146,7 +146,7 @@ Tx1Step3Fail ==
     /\ tx1Phase' = "rb"
     /\ UNCHANGED <<lockOwner, disk, snap, extActive, extWrites, tx1LockIdx, tx1Applied, tx1ApplyLog, tx1RbLog, tx1Outcome, tx1Finalized, tx1RbRefused, tx2Phase>>
 
-(* ---- Reverse-order rollback with non-clobbering check (tx.go:590, 1328-1337) ---- *)
+(* ---- Reverse-order rollback with non-clobbering check (tx.go:610, 2017-2025) ---- *)
 
 Tx1RollbackStep ==
     /\ tx1Phase = "rb"
@@ -167,7 +167,7 @@ Tx1RollbackStep ==
           ELSE /\ UNCHANGED <<tx1Outcome, tx1Phase>>
     /\ UNCHANGED <<lockOwner, snap, extActive, extWrites, tx1LockIdx, tx1ApplyLog, tx1Finalized, tx2Phase>>
 
-(* ---- Phase 3: Finalize only after all steps commit (tx.go:600-602) ---- *)
+(* ---- Phase 3: Finalize only after all steps commit (tx.go:618-623) ---- *)
 
 Tx1Finalize ==
     /\ tx1Phase = "finalize"
