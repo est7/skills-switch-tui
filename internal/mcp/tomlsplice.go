@@ -272,6 +272,19 @@ func parseTOMLBasicString(data []byte, pos int) (string, int, error) {
 		case '\\':
 			out.WriteByte('\\')
 			pos++
+		case 'e':
+			out.WriteByte(0x1b)
+			pos++
+		case 'x':
+			if pos+3 > len(data) {
+				return "", pos, errors.New("invalid \\x escape")
+			}
+			v, err := strconv.ParseUint(string(data[pos+1:pos+3]), 16, 8)
+			if err != nil {
+				return "", pos, err
+			}
+			out.WriteRune(rune(v))
+			pos += 3
 		case 'u':
 			if pos+5 > len(data) {
 				return "", pos, errors.New("invalid \\u escape")
@@ -659,6 +672,459 @@ func mergeByteSpans(spans []splice) []splice {
 		merged = append(merged, span)
 	}
 	return merged
+}
+
+type tomlInlineMember struct {
+	serverName string
+	start      int
+	end        int
+}
+
+func parseTOMLInlineMembers(data []byte, openBrace, closeBrace int) ([]tomlInlineMember, error) {
+	if openBrace < 0 || closeBrace <= openBrace || closeBrace >= len(data) || data[openBrace] != '{' || data[closeBrace] != '}' {
+		return nil, errors.New("invalid TOML inline table bounds")
+	}
+	var members []tomlInlineMember
+	pos := openBrace + 1
+	for {
+		pos = skipTOMLInlineSpaceAndComments(data, pos, closeBrace)
+		if pos >= closeBrace {
+			break
+		}
+		memberStart := pos
+		keyPath, nextPos, err := parseTOMLKeyPath(data, pos)
+		if err != nil {
+			return nil, fmt.Errorf("parse TOML inline table key at offset %d: %w", memberStart, err)
+		}
+		pos = skipTOMLInlineSpaceAndComments(data, nextPos, closeBrace)
+		if pos >= closeBrace || data[pos] != '=' {
+			return nil, fmt.Errorf("expected '=' after TOML inline table key at offset %d", memberStart)
+		}
+		pos = skipTOMLInlineSpaceAndComments(data, pos+1, closeBrace)
+		valEnd, nextAfterVal, commaPos, err := scanTOMLInlineValue(data, pos, closeBrace)
+		if err != nil {
+			return nil, fmt.Errorf("parse TOML inline table value at offset %d: %w", memberStart, err)
+		}
+		members = append(members, tomlInlineMember{
+			serverName: keyPath[0],
+			start:      memberStart,
+			end:        valEnd,
+		})
+		if commaPos >= 0 {
+			pos = commaPos + 1
+			continue
+		}
+		pos = skipTOMLInlineSpaceAndComments(data, nextAfterVal, closeBrace)
+		if pos < closeBrace {
+			return nil, fmt.Errorf("expected ',' or '}' in TOML inline table at offset %d", pos)
+		}
+		break
+	}
+	return members, nil
+}
+
+func skipTOMLInlineSpaceAndComments(data []byte, pos, limit int) int {
+	for pos < limit {
+		switch data[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		case '#':
+			for pos < limit && data[pos] != '\n' {
+				pos++
+			}
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+func scanTOMLInlineValue(data []byte, start, closeBrace int) (valEnd int, nextPos int, commaPos int, err error) {
+	pos := start
+	bracketDepth := 0
+	braceDepth := 0
+	lastTokenEnd := start
+
+	for pos < closeBrace {
+		ch := data[pos]
+		switch ch {
+		case '"':
+			if pos+2 < closeBrace && data[pos+1] == '"' && data[pos+2] == '"' {
+				next, skipErr := skipTOMLMultilineBasicString(data, pos)
+				if skipErr != nil {
+					return 0, 0, -1, skipErr
+				}
+				pos = next
+				lastTokenEnd = pos
+			} else {
+				next, skipErr := skipTOMLBasicString(data, pos)
+				if skipErr != nil {
+					return 0, 0, -1, skipErr
+				}
+				pos = next
+				lastTokenEnd = pos
+			}
+		case '\'':
+			if pos+2 < closeBrace && data[pos+1] == '\'' && data[pos+2] == '\'' {
+				next, skipErr := skipTOMLMultilineLiteralString(data, pos)
+				if skipErr != nil {
+					return 0, 0, -1, skipErr
+				}
+				pos = next
+				lastTokenEnd = pos
+			} else {
+				next, skipErr := skipTOMLLiteralString(data, pos)
+				if skipErr != nil {
+					return 0, 0, -1, skipErr
+				}
+				pos = next
+				lastTokenEnd = pos
+			}
+		case '[':
+			bracketDepth++
+			pos++
+			lastTokenEnd = pos
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			pos++
+			lastTokenEnd = pos
+		case '{':
+			braceDepth++
+			pos++
+			lastTokenEnd = pos
+		case '}':
+			if braceDepth == 0 {
+				return 0, 0, -1, errors.New("unexpected '}' in TOML inline table value")
+			}
+			braceDepth--
+			pos++
+			lastTokenEnd = pos
+		case ',':
+			if bracketDepth == 0 && braceDepth == 0 {
+				if lastTokenEnd == start {
+					return 0, 0, -1, errors.New("missing value in TOML inline table")
+				}
+				return lastTokenEnd, pos + 1, pos, nil
+			}
+			pos++
+			lastTokenEnd = pos
+		case '#':
+			for pos < closeBrace && data[pos] != '\n' {
+				pos++
+			}
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			pos++
+			lastTokenEnd = pos
+		}
+	}
+	if bracketDepth != 0 || braceDepth != 0 {
+		return 0, 0, -1, errors.New("unterminated composite value in TOML inline table")
+	}
+	if lastTokenEnd == start {
+		return 0, 0, -1, errors.New("missing value in TOML inline table")
+	}
+	return lastTokenEnd, pos, -1, nil
+}
+
+func editTOMLInlineTable(data []byte, openBrace, closeBrace int, members []tomlInlineMember, removed map[int]bool, items [][]byte, nl string) []splice {
+	if len(members) == 0 {
+		if len(items) == 0 {
+			return nil
+		}
+		if !bytes.ContainsRune(data[openBrace:closeBrace], '\n') {
+			return []splice{{
+				start: openBrace + 1,
+				end:   closeBrace,
+				text:  []byte(" " + string(bytes.Join(items, []byte(", "))) + " "),
+			}}
+		}
+		indent := tomlInlineChildIndent(data, openBrace, nil)
+		lineStart := bytes.LastIndexByte(data[:closeBrace], '\n') + 1
+		if lineStart > openBrace && strings.TrimSpace(string(data[lineStart:closeBrace])) == "" {
+			var text bytes.Buffer
+			for index, item := range items {
+				if index > 0 {
+					text.WriteByte(',')
+					text.WriteString(nl)
+				}
+				text.WriteString(indent)
+				text.Write(item)
+			}
+			text.WriteString(nl)
+			return []splice{{start: lineStart, end: lineStart, text: text.Bytes()}}
+		}
+		var text bytes.Buffer
+		for index, item := range items {
+			if index > 0 {
+				text.WriteByte(',')
+			}
+			text.WriteString(nl + indent)
+			text.Write(item)
+		}
+		return []splice{{start: closeBrace, end: closeBrace, text: text.Bytes()}}
+	}
+
+	kept := 0
+	for index := range members {
+		if !removed[index] {
+			kept++
+		}
+	}
+
+	separator := tomlInlineSeparator(data, openBrace, closeBrace, members, nl)
+	trailingComma := findTOMLComma(data, members[len(members)-1].end, closeBrace)
+
+	if kept == 0 && !hasCommentBetweenTOMLMembers(data, members) {
+		open, closing := openBrace+1, closeBrace
+		if len(items) > 0 {
+			if bytes.ContainsRune(data[open:members[0].start], '#') ||
+				bytes.ContainsRune(data[members[len(members)-1].end:closing], '#') {
+				return []splice{{
+					start: members[0].start,
+					end:   members[len(members)-1].end,
+					text:  bytes.Join(items, []byte(separator)),
+				}}
+			}
+			removeEnd := members[len(members)-1].end
+			if trailingComma >= 0 {
+				removeEnd = trailingComma + 1
+			}
+			return []splice{{
+				start: members[0].start,
+				end:   removeEnd,
+				text:  bytes.Join(items, []byte(separator)),
+			}}
+		}
+		if !bytes.ContainsRune(data[open:closing], '#') {
+			return []splice{{start: open, end: closing}}
+		}
+		removeEnd := members[len(members)-1].end
+		if trailingComma >= 0 && !bytes.ContainsRune(data[members[len(members)-1].end:trailingComma], '#') {
+			removeEnd = trailingComma + 1
+		}
+		delStart, delEnd := expandTOMLLineRemoval(data, members[0].start, removeEnd, open, closing)
+		return []splice{{start: delStart, end: delEnd}}
+	}
+
+	var splices []splice
+	appending := len(items) > 0
+	for first := 0; first < len(members); first++ {
+		if !removed[first] {
+			continue
+		}
+		last := first
+		for last+1 < len(members) && removed[last+1] {
+			last++
+		}
+		switch {
+		case first == 0 && last == len(members)-1:
+			// Every member was removed while preserving an inter-member comment:
+			// remove each member individually around the surviving comments.
+			for i := first; i <= last; i++ {
+				if i == 0 {
+					splices = append(splices, removeTOMLLeadingRun(data, openBrace, members, 0)...)
+				} else {
+					tailSplices, placed := removeTOMLMiddleOrTailRun(data, openBrace, closeBrace, members, i, i, trailingComma, items, separator)
+					splices = append(splices, tailSplices...)
+					if placed {
+						items = nil
+						appending = false
+					}
+				}
+			}
+		case first == 0:
+			splices = append(splices, removeTOMLLeadingRun(data, openBrace, members, last)...)
+		default:
+			tailSplices, placed := removeTOMLMiddleOrTailRun(data, openBrace, closeBrace, members, first, last, trailingComma, items, separator)
+			splices = append(splices, tailSplices...)
+			if placed {
+				items = nil
+				appending = false
+			}
+		}
+		first = last
+	}
+
+	if appending {
+		lastIdx := len(members) - 1
+		lastEnd := members[lastIdx].end
+		if removed[lastIdx] {
+			var text bytes.Buffer
+			for _, item := range items {
+				text.WriteString(separator)
+				text.Write(item)
+			}
+			splices = append(splices, splice{start: lastEnd, end: lastEnd, text: text.Bytes()})
+		} else {
+			splices = append(splices, appendTOMLAfterKeptTail(data, closeBrace, lastEnd, trailingComma, items, separator)...)
+		}
+	}
+	return splices
+}
+
+func hasCommentBetweenTOMLMembers(data []byte, members []tomlInlineMember) bool {
+	for i := 0; i+1 < len(members); i++ {
+		if bytes.ContainsRune(data[members[i].end:members[i+1].start], '#') {
+			return true
+		}
+	}
+	return false
+}
+
+func removeTOMLLeadingRun(data []byte, openBrace int, members []tomlInlineMember, last int) []splice {
+	nextStart := members[last+1].start
+	comma := findTOMLComma(data, members[last].end, nextStart)
+	if comma < 0 || !bytes.ContainsRune(data[members[last].end:nextStart], '#') {
+		return []splice{{start: members[0].start, end: nextStart}}
+	}
+	start, end := expandTOMLLineRemoval(data, members[0].start, comma+1, openBrace+1, nextStart)
+	return []splice{{start: start, end: end}}
+}
+
+func removeTOMLMiddleOrTailRun(data []byte, openBrace, closeBrace int, members []tomlInlineMember, first, last, trailingComma int, items [][]byte, separator string) ([]splice, bool) {
+	prevEnd := members[first-1].end
+	firstStart := members[first].start
+	lastEnd := members[last].end
+	isTail := last == len(members)-1
+	appending := len(items) > 0
+
+	if !bytes.ContainsRune(data[prevEnd:firstStart], '#') {
+		end := lastEnd
+		if isTail && !appending && trailingComma >= 0 && !bytes.ContainsRune(data[lastEnd:trailingComma], '#') {
+			end = trailingComma + 1
+		}
+		return []splice{{start: prevEnd, end: end}}, false
+	}
+
+	if !isTail {
+		nextStart := members[last+1].start
+		comma := findTOMLComma(data, lastEnd, nextStart)
+		if comma < 0 || !bytes.ContainsRune(data[lastEnd:nextStart], '#') {
+			return []splice{{start: firstStart, end: nextStart}}, false
+		}
+		start, end := expandTOMLLineRemoval(data, firstStart, comma+1, prevEnd, nextStart)
+		return []splice{{start: start, end: end}}, false
+	}
+
+	if appending {
+		return []splice{{start: firstStart, end: lastEnd, text: bytes.Join(items, []byte(separator))}}, true
+	}
+
+	var splices []splice
+	if comma := findTOMLComma(data, prevEnd, firstStart); comma >= 0 {
+		splices = append(splices, splice{start: comma, end: comma + 1})
+	}
+	removeEnd := lastEnd
+	if trailingComma >= 0 && !bytes.ContainsRune(data[lastEnd:trailingComma], '#') {
+		removeEnd = trailingComma + 1
+	}
+	start, end := expandTOMLLineRemoval(data, firstStart, removeEnd, prevEnd, closeBrace)
+	splices = append(splices, splice{start: start, end: end})
+	return splices, false
+}
+
+func appendTOMLAfterKeptTail(data []byte, closeBrace, lastEnd, trailingComma int, items [][]byte, separator string) []splice {
+	itemPrefix := strings.TrimPrefix(separator, ",")
+	if trailingComma >= 0 {
+		insertAt := trailingSameLineTOMLCommentEnd(data, trailingComma+1, closeBrace)
+		var text bytes.Buffer
+		text.WriteString(itemPrefix)
+		text.Write(bytes.Join(items, []byte(separator)))
+		return []splice{{start: insertAt, end: insertAt, text: text.Bytes()}}
+	}
+	afterComment := trailingSameLineTOMLCommentEnd(data, lastEnd, closeBrace)
+	if afterComment == lastEnd {
+		var text bytes.Buffer
+		for _, item := range items {
+			text.WriteString(separator)
+			text.Write(item)
+		}
+		return []splice{{start: lastEnd, end: lastEnd, text: text.Bytes()}}
+	}
+	var text bytes.Buffer
+	text.WriteString(itemPrefix)
+	text.Write(bytes.Join(items, []byte(separator)))
+	return []splice{
+		{start: lastEnd, end: lastEnd, text: []byte(",")},
+		{start: afterComment, end: afterComment, text: text.Bytes()},
+	}
+}
+
+func trailingSameLineTOMLCommentEnd(data []byte, start, limit int) int {
+	cursor := start
+	for cursor < limit && (data[cursor] == ' ' || data[cursor] == '\t') {
+		cursor++
+	}
+	if cursor < limit && data[cursor] == '#' {
+		cursor++
+		for cursor < limit && data[cursor] != '\n' && data[cursor] != '\r' {
+			cursor++
+		}
+		return cursor
+	}
+	return start
+}
+
+func expandTOMLLineRemoval(data []byte, start, end, minStart, maxEnd int) (int, int) {
+	cursor := end
+	for cursor < maxEnd && (data[cursor] == ' ' || data[cursor] == '\t') {
+		cursor++
+	}
+	if cursor < maxEnd && data[cursor] == '\r' {
+		cursor++
+	}
+	if cursor < maxEnd && data[cursor] == '\n' {
+		lineStart := bytes.LastIndexByte(data[:start], '\n') + 1
+		if lineStart >= minStart && strings.TrimSpace(string(data[lineStart:start])) == "" {
+			start = lineStart
+		}
+		end = cursor + 1
+	} else {
+		end = cursor
+	}
+	return start, end
+}
+
+func findTOMLComma(data []byte, start, end int) int {
+	for i := start; i < end; i++ {
+		if data[i] == '#' {
+			for i < end && data[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if data[i] == ',' {
+			return i
+		}
+	}
+	return -1
+}
+
+func tomlInlineSeparator(data []byte, openBrace, closeBrace int, members []tomlInlineMember, nl string) string {
+	if bytes.ContainsRune(data[openBrace:closeBrace], '\n') {
+		return "," + nl + tomlInlineChildIndent(data, openBrace, members)
+	}
+	if len(members) >= 2 {
+		if between := data[members[0].end:members[1].start]; strings.TrimSpace(string(between)) == "," {
+			return string(between)
+		}
+	}
+	return ", "
+}
+
+func tomlInlineChildIndent(data []byte, openBrace int, members []tomlInlineMember) string {
+	if len(members) > 0 {
+		start := members[0].start
+		lineStart := bytes.LastIndexByte(data[:start], '\n') + 1
+		if lineStart > openBrace && strings.TrimSpace(string(data[lineStart:start])) == "" {
+			return string(data[lineStart:start])
+		}
+	}
+	return lineIndent(data, openBrace) + "  "
 }
 
 // verifyTOMLMCPServers strictly parses rendered TOML with BurntSushi/toml and

@@ -228,7 +228,11 @@ func mutateCatalogServers(path string, mutate func(map[string]any) error) error 
 }
 
 func mutateCatalogServersLocked(path string, mutate func(map[string]any) error) error {
-	data, exists, mode, err := atomicfile.Read(path)
+	resolved, err := atomicfile.Resolve(path)
+	if err != nil {
+		return fmt.Errorf("resolve MCP catalog %s: %w", path, err)
+	}
+	data, exists, mode, err := atomicfile.Read(resolved)
 	if err != nil {
 		return fmt.Errorf("read MCP catalog %s: %w", path, err)
 	}
@@ -260,10 +264,24 @@ func mutateCatalogServersLocked(path string, mutate func(map[string]any) error) 
 	if mode == 0 {
 		mode = 0o644
 	}
-	if _, err := atomicfile.EnsureParentDirectory(filepath.Dir(path)); err != nil {
+	currentResolved, err := atomicfile.Resolve(path)
+	if err != nil {
+		return fmt.Errorf("verify MCP catalog %s: %w", path, err)
+	}
+	if currentResolved != resolved {
+		return fmt.Errorf("MCP catalog %s changed target during operation: now %s, was %s", path, currentResolved, resolved)
+	}
+	currentData, currentExists, currentMode, err := atomicfile.Read(currentResolved)
+	if err != nil {
+		return fmt.Errorf("verify MCP catalog %s: %w", path, err)
+	}
+	if currentExists != exists || !bytes.Equal(currentData, data) || (exists && currentMode != mode.Perm()) {
+		return fmt.Errorf("MCP catalog %s changed during operation", path)
+	}
+	if _, err := atomicfile.EnsureParentDirectory(filepath.Dir(resolved)); err != nil {
 		return fmt.Errorf("prepare MCP catalog directory: %w", err)
 	}
-	return atomicfile.Write(path, encoded, mode)
+	return atomicfile.Write(resolved, encoded, mode)
 }
 
 // ParseServers parses a pasted MCP definition. It accepts either a full

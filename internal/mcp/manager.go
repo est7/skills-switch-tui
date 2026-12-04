@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -98,11 +99,27 @@ func normalizeScope(scope Scope) (Scope, error) {
 	}
 }
 
-func defaultModeForScope(scope Scope) os.FileMode {
+func (m Manager) defaultModeForTarget(scope Scope, targetPath string) (os.FileMode, error) {
 	if scope == ScopeGlobal {
-		return defaultGlobalFileMode
+		return defaultGlobalFileMode, nil
 	}
-	return defaultProjectFileMode
+	if m.userHome != "" {
+		targetCanonical, err := atomicfile.CanonicalPath(targetPath)
+		if err != nil {
+			return 0, fmt.Errorf("canonicalize MCP config %s: %w", targetPath, err)
+		}
+		for _, id := range m.clients.IDsFor(client.CapabilityGlobalMCP) {
+			globalPath, _, err := m.clients.MCPUserFile(m.userHome, id)
+			if err != nil {
+				continue
+			}
+			globalCanonical, err := atomicfile.CanonicalPath(globalPath)
+			if err == nil && targetCanonical == globalCanonical {
+				return defaultGlobalFileMode, nil
+			}
+		}
+	}
+	return defaultProjectFileMode, nil
 }
 
 func conflictOwnerLabel(scope Scope) string {
@@ -219,6 +236,35 @@ func (m Manager) directState(server Server, clientID client.ID, scope Scope) (St
 	return StateConflict, nil
 }
 
+// ValidateConfig resolves clientID's target config file at scope, reads it if
+// present, and validates that it parses cleanly as a supported MCP document.
+// Missing files return (path, nil); corrupt or invalid files return (path, err).
+func (m Manager) ValidateConfig(clientID client.ID, scope Scope) (string, error) {
+	path, format, err := m.TargetFile(clientID, scope)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := atomicfile.Resolve(path)
+	if err != nil {
+		return path, fmt.Errorf("resolve MCP config %s: %w", path, err)
+	}
+	data, exists, _, err := atomicfile.Read(resolved)
+	if err != nil {
+		return path, fmt.Errorf("read MCP config %s: %w", path, err)
+	}
+	if !exists {
+		return path, nil
+	}
+	document, err := parseDocument(format, data)
+	if err != nil {
+		return path, fmt.Errorf("parse MCP config %s: %w", path, err)
+	}
+	if err := document.validate(); err != nil {
+		return path, fmt.Errorf("validate MCP config %s: %w", path, err)
+	}
+	return path, nil
+}
+
 // sameResolvedTarget reports whether clientID's project and global MCP config
 // paths resolve to the exact same canonical file (for example, when projectRoot
 // is the user's home directory, a parent directory is symlinked, or paths alias
@@ -247,21 +293,22 @@ func (m Manager) sameResolvedTarget(clientID client.ID) (bool, error) {
 }
 
 type filePlan struct {
-	requestedPath string
-	resolvedPath  string
-	canonicalPath string
-	format        client.MCPFormat
-	original      []byte
-	originalMode  os.FileMode
-	defaultMode   os.FileMode
-	writtenMode   os.FileMode
-	existed       bool
-	document      configDocument
-	result        []byte
-	changed       bool
-	verifyOnly    bool
-	createdDirs   []string
-	rolledBack    bool
+	requestedPath  string
+	requestedPaths []string
+	resolvedPath   string
+	canonicalPath  string
+	format         client.MCPFormat
+	original       []byte
+	originalMode   os.FileMode
+	defaultMode    os.FileMode
+	writtenMode    os.FileMode
+	existed        bool
+	document       configDocument
+	result         []byte
+	changed        bool
+	verifyOnly     bool
+	createdDirs    []string
+	rolledBack     bool
 }
 
 // PreparedApply is a validated, lock-free two-phase transaction over one or more
@@ -278,14 +325,17 @@ type PreparedApply struct {
 	writeFile      func(string, []byte, os.FileMode) error
 }
 
-// TargetPaths returns the deduplicated, sorted resolved paths inspected or
-// modified by this prepared transaction.
+// TargetPaths returns the deduplicated resolved paths targeted or modified by
+// this prepared transaction (excluding read-only cross-scope sentinel plans).
 func (p *PreparedApply) TargetPaths() []string {
 	if p == nil || len(p.plans) == 0 {
 		return nil
 	}
 	paths := make([]string, 0, len(p.plans))
 	for _, plan := range p.plans {
+		if plan.verifyOnly && !plan.changed {
+			continue
+		}
 		paths = append(paths, plan.resolvedPath)
 	}
 	return paths
@@ -592,7 +642,11 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 			}
 		}
 
-		plan, err := loadPlan(path, format, defaultModeForScope(operation.Scope), plans)
+		defaultMode, err := m.defaultModeForTarget(operation.Scope, path)
+		if err != nil {
+			return nil, err
+		}
+		plan, err := loadPlan(path, format, defaultMode, plans)
 		if err != nil {
 			return nil, err
 		}
@@ -732,20 +786,17 @@ func (m Manager) planAutoPromotion(operation Operation, server Server, globalCan
 	if projectCanonical == globalCanonical {
 		return nil
 	}
-	if _, loaded := plans[projectCanonical]; !loaded {
-		projectResolved, resolveErr := atomicfile.Resolve(projectPath)
-		if resolveErr != nil {
-			return fmt.Errorf("resolve MCP config %s: %w", projectPath, resolveErr)
-		}
-		if _, statErr := os.Stat(projectResolved); errors.Is(statErr, os.ErrNotExist) {
-			return nil
-		} else if statErr != nil {
-			return fmt.Errorf("read MCP config %s: %w", projectPath, statErr)
-		}
-	}
-	projectPlan, err := loadPlan(projectPath, projectFormat, defaultProjectFileMode, plans)
+	defaultMode, err := m.defaultModeForTarget(ScopeProject, projectPath)
 	if err != nil {
 		return err
+	}
+	projectPlan, err := loadPlan(projectPath, projectFormat, defaultMode, plans)
+	if err != nil {
+		return err
+	}
+	projectPlan.verifyOnly = true
+	if !projectPlan.existed && !projectPlan.changed {
+		return nil
 	}
 	existing, exists, err := projectPlan.document.server(operation.Server)
 	if err != nil {
@@ -776,6 +827,9 @@ func loadPlan(path string, format client.MCPFormat, defaultMode os.FileMode, exi
 		if defaultMode == defaultGlobalFileMode {
 			plan.defaultMode = defaultGlobalFileMode
 		}
+		if !slices.Contains(plan.requestedPaths, path) {
+			plan.requestedPaths = append(plan.requestedPaths, path)
+		}
 		return plan, nil
 	}
 	data, exists, mode, err := atomicfile.Read(resolved)
@@ -791,15 +845,16 @@ func loadPlan(path string, format client.MCPFormat, defaultMode os.FileMode, exi
 		return nil, fmt.Errorf("parse MCP config %s: %w", path, err)
 	}
 	plan := &filePlan{
-		requestedPath: path,
-		resolvedPath:  resolved,
-		canonicalPath: canonical,
-		format:        format,
-		original:      data,
-		originalMode:  mode,
-		defaultMode:   defaultMode,
-		existed:       exists,
-		document:      document,
+		requestedPath:  path,
+		requestedPaths: []string{path},
+		resolvedPath:   resolved,
+		canonicalPath:  canonical,
+		format:         format,
+		original:       data,
+		originalMode:   mode,
+		defaultMode:    defaultMode,
+		existed:        exists,
+		document:       document,
 	}
 	existing[canonical] = plan
 	return plan, nil

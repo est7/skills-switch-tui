@@ -12,6 +12,7 @@ import (
 )
 
 type configDocument interface {
+	validate() error
 	server(name string) (map[string]any, bool, error)
 	add(name string, definition map[string]any) error
 	remove(name string) error
@@ -110,6 +111,42 @@ func (d *jsonDocument) checkUniqueServerInAST(name string) error {
 	}
 	_, _, err = findUniqueMember(mcpObj, name)
 	return err
+}
+
+func (d *jsonDocument) validate() error {
+	if d.serversInvalid != nil {
+		return d.serversInvalid
+	}
+	if !d.hasServersKey {
+		return nil
+	}
+	rootObj := d.doc.root.Value.(*jsonc.Object)
+	mcpIndex, ok, err := findUniqueMember(rootObj, "mcpServers")
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	mcpObj, ok := rootObj.Members[mcpIndex].Value.Value.(*jsonc.Object)
+	if !ok {
+		return fmt.Errorf("mcpServers must be an object")
+	}
+	for _, member := range mcpObj.Members {
+		key, ok := member.Name.Value.(jsonc.Literal)
+		if !ok {
+			continue
+		}
+		if _, _, err := findUniqueMember(mcpObj, key.String()); err != nil {
+			return err
+		}
+	}
+	for _, name := range sortedKeys(d.servers) {
+		if _, ok := d.servers[name].(map[string]any); !ok {
+			return fmt.Errorf("MCP server %q must be an object", name)
+		}
+	}
+	return nil
 }
 
 func (d *jsonDocument) server(name string) (map[string]any, bool, error) {
@@ -275,6 +312,18 @@ func parseTOMLDocument(data []byte) (*tomlDocument, error) {
 	return doc, nil
 }
 
+func (d *tomlDocument) validate() error {
+	if d.serversInvalid != nil {
+		return d.serversInvalid
+	}
+	for _, name := range sortedKeys(d.servers) {
+		if _, ok := d.servers[name].(map[string]any); !ok {
+			return fmt.Errorf("MCP server %q must be a table", name)
+		}
+	}
+	return nil
+}
+
 func (d *tomlDocument) server(name string) (map[string]any, bool, error) {
 	if d.serversInvalid != nil {
 		return nil, false, d.serversInvalid
@@ -348,7 +397,8 @@ func (d *tomlDocument) bytes() ([]byte, error) {
 	var result []byte
 	if inlineRoot != nil {
 		hasTrailingComment := bytes.Contains(d.original[inlineRoot.valEnd:inlineRoot.end], []byte("#"))
-		if len(d.originalServers) == 0 && len(d.added) > 0 && !hasTrailingComment {
+		hasInnerComment := bytes.Contains(d.original[inlineRoot.valStart:inlineRoot.valEnd], []byte("#"))
+		if len(d.originalServers) == 0 && len(d.added) > 0 && !hasTrailingComment && !hasInnerComment {
 			delStart, delEnd := inlineRoot.start, inlineRoot.end
 			if delStart == 0 || trimPrecedingBlankTOMLLine(d.original, delStart) < delStart {
 				if nextEnd, blank := isBlankTOMLLine(d.original, delEnd); blank {
@@ -364,15 +414,35 @@ func (d *tomlDocument) bytes() ([]byte, error) {
 				return nil, err
 			}
 		} else {
-			inlineText, formatErr := formatTOMLValue(d.servers)
-			if formatErr != nil {
-				return nil, fmt.Errorf("format inline mcp_servers table: %w", formatErr)
+			members, parseErr := parseTOMLInlineMembers(d.original, inlineRoot.valStart, inlineRoot.valEnd-1)
+			if parseErr != nil {
+				return nil, fmt.Errorf("parse inline mcp_servers table: %w", parseErr)
 			}
-			result, err = applySplices(d.original, []splice{{
-				start: inlineRoot.valStart,
-				end:   inlineRoot.valEnd,
-				text:  []byte(inlineText),
-			}})
+			toDelete := make(map[string]bool, len(d.removed)+len(d.added))
+			for name := range d.removed {
+				toDelete[name] = true
+			}
+			for name := range d.added {
+				if d.originalServers[name] {
+					toDelete[name] = true
+				}
+			}
+			removedIndices := make(map[int]bool, len(members))
+			for index, member := range members {
+				if toDelete[member.serverName] {
+					removedIndices[index] = true
+				}
+			}
+			items := make([][]byte, 0, len(d.added))
+			for _, name := range sortedKeys(d.added) {
+				formatted, formatErr := formatTOMLValue(d.added[name])
+				if formatErr != nil {
+					return nil, fmt.Errorf("format inline MCP server %q: %w", name, formatErr)
+				}
+				items = append(items, []byte(formatTOMLKey(name)+" = "+formatted))
+			}
+			splices := editTOMLInlineTable(d.original, inlineRoot.valStart, inlineRoot.valEnd-1, members, removedIndices, items, nl)
+			result, err = applySplices(d.original, splices)
 			if err != nil {
 				return nil, err
 			}

@@ -10,14 +10,20 @@ import (
 )
 
 func expectPlanState(plan *filePlan, exists bool, data []byte, mode os.FileMode) error {
-	resolved, err := atomicfile.Resolve(plan.requestedPath)
-	if err != nil {
-		return err
+	paths := plan.requestedPaths
+	if len(paths) == 0 && plan.requestedPath != "" {
+		paths = []string{plan.requestedPath}
 	}
-	if resolved != plan.resolvedPath {
-		return fmt.Errorf("it now leads to %s, not %s", resolved, plan.resolvedPath)
+	for _, reqPath := range paths {
+		resolved, err := atomicfile.Resolve(reqPath)
+		if err != nil {
+			return err
+		}
+		if resolved != plan.resolvedPath {
+			return fmt.Errorf("%s now leads to %s, not %s", reqPath, resolved, plan.resolvedPath)
+		}
 	}
-	current, currentExists, currentMode, err := atomicfile.Read(resolved)
+	current, currentExists, currentMode, err := atomicfile.Read(plan.resolvedPath)
 	switch {
 	case err != nil:
 		return err

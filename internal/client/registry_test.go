@@ -499,4 +499,26 @@ func TestRegistryPreservesLegacyPiPromptTreeOverride(t *testing.T) {
 	if mode, entry, err := entryRegistry.UserPromptAdapter(Pi); err != nil || mode != PromptConcat || entry != "SYSTEM.md" {
 		t.Fatalf("UserPromptAdapter(pi) explicit entry = %q %q, %v; want concat SYSTEM.md", mode, entry, err)
 	}
+
+	// Path-only userPromptDir overrides on codex and agy must still inherit PromptConcat + AGENTS.md.
+	for _, tc := range []struct {
+		id  ID
+		dir string
+	}{
+		{id: Codex, dir: ".codex-custom"},
+		{id: Agy, dir: ".agy-custom"},
+	} {
+		reg, err := NewRegistry(map[ID]Definition{
+			tc.id: {UserPromptDir: tc.dir},
+		})
+		if err != nil {
+			t.Fatalf("NewRegistry(%s path-only userPromptDir): %v", tc.id, err)
+		}
+		if dir, err := reg.UserPromptTargetDir("/tmp/home", tc.id); err != nil || dir != filepath.Join("/tmp/home", tc.dir) {
+			t.Fatalf("UserPromptTargetDir(%s) = %q, %v; want %q", tc.id, dir, err, filepath.Join("/tmp/home", tc.dir))
+		}
+		if mode, entry, err := reg.UserPromptAdapter(tc.id); err != nil || mode != PromptConcat || entry != "AGENTS.md" {
+			t.Fatalf("UserPromptAdapter(%s) path-only userPromptDir = %q %q, %v; want concat AGENTS.md", tc.id, mode, entry, err)
+		}
+	}
 }

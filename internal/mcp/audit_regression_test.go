@@ -871,3 +871,351 @@ command = "uvx"
 		}
 	}
 }
+
+// R2-B3: RemoveWithProjections and AddServer through a symlinked mcp/mcp.json
+// must write through to the symlink target without replacing the symlink with a
+// regular file.
+func TestCatalogMutationsPreserveSymlinkAndUpdateTarget(t *testing.T) {
+	rootA := filepath.Join(t.TempDir(), "root-a")
+	rootB := filepath.Join(t.TempDir(), "root-b")
+	catalogB := filepath.Join(rootB, "mcp", "mcp.json")
+	catalogA := filepath.Join(rootA, "mcp", "mcp.json")
+
+	srvTarget := Server{Name: "alpha", Transport: TransportStdio, Command: "alpha-bin"}
+	srvKeep := Server{Name: "beta", Transport: TransportStdio, Command: "beta-bin"}
+	if err := AddServers(catalogB, []Server{srvTarget, srvKeep}); err != nil {
+		t.Fatalf("seed catalogB: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(catalogA), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(catalogB, catalogA); err != nil {
+		t.Fatal(err)
+	}
+
+	loadedA, err := LoadCatalog(catalogA)
+	if err != nil {
+		t.Fatalf("LoadCatalog(catalogA): %v", err)
+	}
+	project := t.TempDir()
+	home := t.TempDir()
+	manager := NewManagerWithUserHome(project, home, loadedA, client.DefaultRegistry())
+	if err := manager.Apply([]Operation{{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatalf("enable alpha: %v", err)
+	}
+
+	if err := RemoveWithProjections(manager, catalogA, "alpha", []client.ID{client.Codex}); err != nil {
+		t.Fatalf("RemoveWithProjections(catalogA): %v", err)
+	}
+
+	info, err := os.Lstat(catalogA)
+	if err != nil {
+		t.Fatalf("Lstat(catalogA): %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("catalogA was replaced with non-symlink mode %v", info.Mode())
+	}
+
+	loadedB, err := LoadCatalog(catalogB)
+	if err != nil {
+		t.Fatalf("LoadCatalog(catalogB): %v", err)
+	}
+	if _, exists := loadedB.Server("alpha"); exists {
+		t.Fatalf("alpha still present in target catalogB after RemoveWithProjections through symlink A")
+	}
+	if _, exists := loadedB.Server("beta"); !exists {
+		t.Fatalf("unrelated server beta missing from target catalogB")
+	}
+
+	srvGamma := Server{Name: "gamma", Transport: TransportStdio, Command: "gamma-bin"}
+	if err := AddServer(catalogA, srvGamma); err != nil {
+		t.Fatalf("AddServer(catalogA): %v", err)
+	}
+	info, err = os.Lstat(catalogA)
+	if err != nil {
+		t.Fatalf("Lstat(catalogA) after AddServer: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("catalogA replaced after AddServer: %v", info.Mode())
+	}
+	loadedB, err = LoadCatalog(catalogB)
+	if err != nil {
+		t.Fatalf("LoadCatalog(catalogB) after AddServer: %v", err)
+	}
+	if _, exists := loadedB.Server("gamma"); !exists {
+		t.Fatalf("gamma missing from target catalogB after AddServer through symlink A")
+	}
+}
+
+// R2-B4: Verify must catch (1) repointing a secondary alias requestedPath when
+// plans were merged, and (2) a missing project file appearing between Prepare
+// and Verify during global auto-promotion.
+func TestVerifyCatchesSecondaryAliasRepointAndLateProjectFile(t *testing.T) {
+	t.Run("repointing secondary alias pathB caught in Verify", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+
+		globalCodexDir := filepath.Join(home, ".codex")
+		if err := os.MkdirAll(globalCodexDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		globalConfig := filepath.Join(globalCodexDir, "config.toml")
+		writeTestFile(t, globalConfig, "# shared\n")
+
+		projectCodexLink := filepath.Join(project, ".codex")
+		if err := os.Symlink(globalCodexDir, projectCodexLink); err != nil {
+			t.Fatal(err)
+		}
+
+		otherCodexDir := filepath.Join(t.TempDir(), ".codex-other")
+		if err := os.MkdirAll(otherCodexDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		servers := map[string]Server{
+			"alpha": {Name: "alpha", Transport: TransportStdio, Command: "alpha-bin"},
+			"beta":  {Name: "beta", Transport: TransportStdio, Command: "beta-bin"},
+		}
+		manager := testDualScopeManager(project, home, servers)
+		prepared, err := manager.Prepare([]Operation{
+			{Server: "alpha", Client: client.Codex, Scope: ScopeGlobal, Enabled: true},
+			{Server: "beta", Client: client.Codex, Scope: ScopeProject, Enabled: true},
+		})
+		if err != nil {
+			t.Fatalf("Prepare merged alias ops: %v", err)
+		}
+
+		// Repoint secondary alias (<project>/.codex) after Prepare.
+		if err := os.Remove(projectCodexLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(otherCodexDir, projectCodexLink); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "now leads to") {
+			t.Fatalf("Verify() after repointing secondary alias = %v, want target drift error", err)
+		}
+		if err := prepared.Apply(); err == nil {
+			t.Fatal("Apply() succeeded after secondary alias repoint")
+		}
+		if got := readTestFile(t, globalConfig); got != "# shared\n" {
+			t.Fatalf("globalConfig modified despite failed Verify:\n%s", got)
+		}
+	})
+
+	t.Run("project config created after Prepare caught in Verify", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		claudePath := filepath.Join(home, ".claude.json")
+		writeTestFile(t, claudePath, "{\n}\n")
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		prepared, err := manager.Prepare([]Operation{
+			{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: true},
+		})
+		if err != nil {
+			t.Fatalf("Prepare global enable with missing project file: %v", err)
+		}
+
+		// Create <project>/.mcp.json between Prepare and Verify.
+		writeTestFile(t, filepath.Join(project, ".mcp.json"), "{\n  \"mcpServers\": {\n    \"context7\": {\"command\": \"npx\", \"type\": \"stdio\"}\n  }\n}\n")
+
+		if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "created or removed") {
+			t.Fatalf("Verify() after late project file creation = %v, want created/removed error", err)
+		}
+		if err := prepared.Apply(); err == nil {
+			t.Fatal("Apply() succeeded after late project file creation")
+		}
+		if got := readTestFile(t, claudePath); got != "{\n}\n" {
+			t.Fatalf("claude.json modified despite failed Verify:\n%s", got)
+		}
+	})
+}
+
+// R2-B5: ScopeProject creating a new config file whose canonical path equals a
+// registered client's global MCP target (<project>/.codex -> ~/.codex) must
+// create it with 0o600 rather than 0o644.
+func TestProjectEnableOnGlobalSymlinkAliasUsesGlobalMode0600(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file mode bits are not enforced on Windows")
+	}
+	project := t.TempDir()
+	home := t.TempDir()
+
+	globalCodexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(globalCodexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(globalCodexDir, filepath.Join(project, ".codex")); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := testDualScopeManager(project, home, map[string]Server{
+		"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+	})
+	if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeProject, Enabled: true}}); err != nil {
+		t.Fatalf("ScopeProject enable on ~/.codex alias: %v", err)
+	}
+
+	globalFile := filepath.Join(globalCodexDir, "config.toml")
+	info, err := os.Stat(globalFile)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", globalFile, err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("created aliased global config mode = %04o, want 0600", got)
+	}
+
+	// Non-aliased project config still uses 0o644.
+	if err := manager.Apply([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeProject, Enabled: true}}); err != nil {
+		t.Fatalf("ScopeProject enable on regular project .mcp.json: %v", err)
+	}
+	projInfo, err := os.Stat(filepath.Join(project, ".mcp.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := projInfo.Mode().Perm(); got != 0o644 {
+		t.Fatalf("created non-aliased project config mode = %04o, want 0644", got)
+	}
+}
+
+// R2-S1: TOML 1.1 basic string escapes \xNN and \e (\x1b) in unrelated strings
+// and keys must scan cleanly and survive MCP enable/disable roundtrips.
+func TestCodexTOML11EscapesPreservedInUnrelatedKeysAndStrings(t *testing.T) {
+	home := t.TempDir()
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	original := "banner = \"esc \\x1b[32mok\\e[0m\"\n\"key\\x1bname\" = \"v1\"\n\n[\"section\\e\"]\n\"sub\\e\" = \"v2\"\n"
+	writeTestFile(t, codexPath, original)
+
+	manager := testDualScopeManager("", home, map[string]Server{
+		"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+	})
+	if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatalf("enable with TOML 1.1 \\x1b/\\e escapes: %v", err)
+	}
+	enabled := readTestFile(t, codexPath)
+	for _, want := range []string{`banner = "esc \x1b[32mok\e[0m"`, `"key\x1bname" = "v1"`, `["section\e"]`, `"sub\e" = "v2"`} {
+		if !strings.Contains(enabled, want) {
+			t.Fatalf("TOML 1.1 escape line %q lost on enable:\n%s", want, enabled)
+		}
+	}
+
+	if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: false}}); err != nil {
+		t.Fatalf("disable with TOML 1.1 \\x1b/\\e escapes: %v", err)
+	}
+	if got := readTestFile(t, codexPath); got != original {
+		t.Fatalf("roundtrip altered TOML 1.1 escapes:\ngot:\n%q\nwant:\n%q", got, original)
+	}
+}
+
+// R2-S2: Non-empty multiline inline mcp_servers = { ... } must splice individual
+// member spans so untouched sibling entries preserve exact bytes, float
+// literals (timeout = 10.0), and comments across both add and remove.
+func TestCodexTOMLMultilineInlineTablePreservesFloatsAndComments(t *testing.T) {
+	home := t.TempDir()
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	original := "model = \"gpt-5\"\nmcp_servers = {\n  old = { command = \"old\", timeout = 10.0 }, # keep comment\n}\n"
+	writeTestFile(t, codexPath, original)
+
+	manager := testDualScopeManager("", home, map[string]Server{
+		"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		"old":      {Name: "old", Transport: TransportStdio, Command: "old"},
+	})
+	if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+		t.Fatalf("add to multiline inline mcp_servers: %v", err)
+	}
+	enabled := readTestFile(t, codexPath)
+	if !strings.Contains(enabled, `old = { command = "old", timeout = 10.0 }, # keep comment`) {
+		t.Fatalf("add altered sibling entry or comment:\n%s", enabled)
+	}
+	var decoded map[string]any
+	if _, err := burnttoml.Decode(enabled, &decoded); err != nil {
+		t.Fatalf("enabled multiline inline TOML invalid: %v\n%s", err, enabled)
+	}
+	servers := decoded["mcp_servers"].(map[string]any)
+	if _, ok := servers["context7"]; !ok {
+		t.Fatalf("context7 missing after add: %#v", servers)
+	}
+	if servers["old"].(map[string]any)["timeout"] != float64(10.0) {
+		t.Fatalf("old timeout decoded as %#v, want 10.0", servers["old"])
+	}
+
+	if err := manager.Apply([]Operation{{Server: "context7", Client: client.Codex, Scope: ScopeGlobal, Enabled: false}}); err != nil {
+		t.Fatalf("remove from multiline inline mcp_servers: %v", err)
+	}
+	disabled := readTestFile(t, codexPath)
+	if !strings.Contains(disabled, `old = { command = "old", timeout = 10.0 }`) {
+		t.Fatalf("remove altered untouched sibling float literal:\n%s", disabled)
+	}
+	if !strings.Contains(disabled, "# keep comment") {
+		t.Fatalf("remove dropped inline comment:\n%s", disabled)
+	}
+	decoded = nil
+	if _, err := burnttoml.Decode(disabled, &decoded); err != nil {
+		t.Fatalf("disabled multiline inline TOML invalid: %v\n%s", err, disabled)
+	}
+	servers = decoded["mcp_servers"].(map[string]any)
+	if _, hasContext7 := servers["context7"]; hasContext7 {
+		t.Fatalf("context7 still present after remove: %#v", servers)
+	}
+	if _, hasOld := servers["old"]; !hasOld {
+		t.Fatalf("old missing after remove: %#v", servers)
+	}
+}
+
+// R2-S8: ValidateConfig must return (path, nil) for absent or valid configs and
+// (path, err) for corrupt/unparseable configs including {"mcpServers": null}.
+func TestValidateConfig(t *testing.T) {
+	project := t.TempDir()
+	home := t.TempDir()
+	manager := testDualScopeManager(project, home, nil)
+
+	// Absent file returns (path, nil).
+	claudeProject := filepath.Join(project, ".mcp.json")
+	if gotPath, err := manager.ValidateConfig(client.Claude, ScopeProject); err != nil || gotPath != claudeProject {
+		t.Fatalf("ValidateConfig(absent) = (%q, %v), want (%q, nil)", gotPath, err, claudeProject)
+	}
+
+	// Valid JSONC returns (path, nil).
+	writeTestFile(t, claudeProject, "{\n  // comment\n  \"mcpServers\": {}\n}\n")
+	if gotPath, err := manager.ValidateConfig(client.Claude, ScopeProject); err != nil || gotPath != claudeProject {
+		t.Fatalf("ValidateConfig(valid JSONC) = (%q, %v), want (%q, nil)", gotPath, err, claudeProject)
+	}
+
+	// {"mcpServers": null} returns (path, err).
+	writeTestFile(t, claudeProject, "{\"mcpServers\": null}\n")
+	if gotPath, err := manager.ValidateConfig(client.Claude, ScopeProject); err == nil || gotPath != claudeProject {
+		t.Fatalf("ValidateConfig(null mcpServers) = (%q, %v), want (%q, error)", gotPath, err, claudeProject)
+	}
+
+	// Non-object server entry returns (path, err).
+	writeTestFile(t, claudeProject, "{\"mcpServers\": {\"broken\": 42}}\n")
+	if gotPath, err := manager.ValidateConfig(client.Claude, ScopeProject); err == nil || gotPath != claudeProject {
+		t.Fatalf("ValidateConfig(non-object server) = (%q, %v), want (%q, error)", gotPath, err, claudeProject)
+	}
+
+	// Corrupt TOML and wrong-type mcp_servers return (path, err).
+	codexGlobal := filepath.Join(home, ".codex", "config.toml")
+	writeTestFile(t, codexGlobal, "mcp_servers = \"bad\"\n")
+	if gotPath, err := manager.ValidateConfig(client.Codex, ScopeGlobal); err == nil || gotPath != codexGlobal {
+		t.Fatalf("ValidateConfig(string mcp_servers) = (%q, %v), want (%q, error)", gotPath, err, codexGlobal)
+	}
+
+	writeTestFile(t, codexGlobal, "mcp_servers = [unterminated\n")
+	if gotPath, err := manager.ValidateConfig(client.Codex, ScopeGlobal); err == nil || gotPath != codexGlobal {
+		t.Fatalf("ValidateConfig(corrupt TOML) = (%q, %v), want (%q, error)", gotPath, err, codexGlobal)
+	}
+
+	writeTestFile(t, codexGlobal, "[mcp_servers.ok]\ncommand = \"npx\"\n")
+	if gotPath, err := manager.ValidateConfig(client.Codex, ScopeGlobal); err != nil || gotPath != codexGlobal {
+		t.Fatalf("ValidateConfig(valid TOML) = (%q, %v), want (%q, nil)", gotPath, err, codexGlobal)
+	}
+
+	// Unsupported scope/client returns ("", err).
+	if gotPath, err := manager.ValidateConfig(client.ID("unknown"), ScopeProject); err == nil || gotPath != "" {
+		t.Fatalf("ValidateConfig(unknown client) = (%q, %v), want (\"\", error)", gotPath, err)
+	}
+}
