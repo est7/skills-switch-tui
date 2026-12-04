@@ -4366,10 +4366,12 @@ resources:
 
 func TestAliasedMCPConfigThroughAutoPromotedSkillSlotRejectedR11B1(t *testing.T) {
 	f := newTestFixture(t)
-	projMCP := filepath.Join(f.project, ".mcp.json")
+	projMCP := filepath.Join(f.project, ".agents", "mcp_config.json")
 	initialProjMCP := "{\n  \"mcpServers\": {}\n}\n"
 	f.writeFile(projMCP, initialProjMCP, 0o644)
 
+	// Agy uses copy mode for project skills, so .agents/skills/rtk is an ordinary
+	// directory outside SSOT resources/ — isolating slot-overlap rejection from SSOT checks.
 	projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
 	rtkSkill, ok := f.skills.Skill("local-shared/rtk/rtk")
 	if !ok {
@@ -4377,28 +4379,29 @@ func TestAliasedMCPConfigThroughAutoPromotedSkillSlotRejectedR11B1(t *testing.T)
 	}
 	if err := projMgr.Apply([]projection.Operation{{
 		Skills:  []catalog.Skill{rtkSkill},
-		Client:  client.Claude,
+		Client:  client.Agy,
 		Enabled: true,
 		Scope:   projection.ScopeProject,
 	}}); err != nil {
 		t.Fatalf("seed project skill: %v", err)
 	}
-	projectSkillSlot := filepath.Join(f.project, ".claude", "skills", "rtk")
-	if info, err := os.Lstat(projectSkillSlot); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("expected seeded project skill symlink at %s, err=%v", projectSkillSlot, err)
+	projectSkillSlot := filepath.Join(f.project, ".agents", "skills", "rtk")
+	if info, err := os.Lstat(projectSkillSlot); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected copy-mode project skill directory at %s, info=%v err=%v", projectSkillSlot, info, err)
 	}
 
-	// ~/.claude.json routes through projectSkillSlot -> resources/skills/local/shared/rtk (depth 5)
-	// back to project/.mcp.json, making project and global MCP configs share one canonical file.
-	claudeGlobalCfg := filepath.Join(f.home, ".claude.json")
-	if err := os.Symlink(projectSkillSlot+filepath.FromSlash("/../../../../../project/.mcp.json"), claudeGlobalCfg); err != nil {
+	agyGlobalCfg := filepath.Join(f.home, ".gemini", "config", "mcp_config.json")
+	if err := os.MkdirAll(filepath.Dir(agyGlobalCfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(projectSkillSlot+filepath.FromSlash("/../../../.agents/mcp_config.json"), agyGlobalCfg); err != nil {
 		t.Fatal(err)
 	}
 	wantResolved, err := atomicfile.Resolve(projMCP)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotResolved, err := atomicfile.Resolve(claudeGlobalCfg)
+	gotResolved, err := atomicfile.Resolve(agyGlobalCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4421,18 +4424,103 @@ resources:
 	for _, dryRun := range []bool{true, false} {
 		_, applyErr := mgr.Apply(ApplyRequest{
 			PluginID: "aliased-proj-mcp-global-skill",
-			Clients:  []client.ID{client.Claude},
+			Clients:  []client.ID{client.Agy},
 			Enabled:  true,
 			DryRun:   dryRun,
 		})
-		if applyErr == nil || !strings.Contains(applyErr.Error(), "cross-resource target slot conflict") {
-			t.Fatalf("dryRun=%v expected preflight cross-resource target slot conflict, got %v", dryRun, applyErr)
+		if applyErr == nil || !strings.Contains(applyErr.Error(), "is targeted by both") || strings.Contains(applyErr.Error(), "SSOT") {
+			t.Fatalf("dryRun=%v expected preflight slot-overlap conflict (non-SSOT), got %v", dryRun, applyErr)
 		}
-		info, lstatErr := os.Lstat(projectSkillSlot)
-		if lstatErr != nil || info.Mode()&os.ModeSymlink == 0 {
-			t.Fatalf("dryRun=%v expected project skill symlink %s to remain intact, err=%v", dryRun, projectSkillSlot, lstatErr)
+		assertExists(t, filepath.Join(projectSkillSlot, "SKILL.md"))
+		assertNotExists(t, filepath.Join(f.home, ".gemini", "config", "skills", "rtk"))
+		gotMCP, readErr := os.ReadFile(projMCP)
+		if readErr != nil {
+			t.Fatal(readErr)
 		}
-		assertNotExists(t, filepath.Join(f.home, ".claude", "skills", "rtk"))
+		if string(gotMCP) != initialProjMCP {
+			t.Fatalf("dryRun=%v mutated %s:\ngot:\n%s\nwant:\n%s", dryRun, projMCP, string(gotMCP), initialProjMCP)
+		}
+	}
+}
+
+func TestPluginDisableRejectsAliasedMCPConfigThroughProjectSkillR12B2(t *testing.T) {
+	f := newTestFixture(t)
+	projMCP := filepath.Join(f.project, ".agents", "mcp_config.json")
+	initialProjMCP := `{
+  "mcpServers": {
+    "keep-unrelated": {
+      "command": "echo",
+      "args": ["keep"]
+    },
+    "rtk-mcp": {
+      "command": "npx",
+      "args": ["-y", "@example/rtk-mcp"]
+    }
+  }
+}
+`
+	f.writeFile(projMCP, initialProjMCP, 0o644)
+
+	projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+	rtkSkill, ok := f.skills.Skill("local-shared/rtk/rtk")
+	if !ok {
+		t.Fatal("missing rtk skill")
+	}
+	if err := projMgr.Apply([]projection.Operation{{
+		Skills:  []catalog.Skill{rtkSkill},
+		Client:  client.Agy,
+		Enabled: true,
+		Scope:   projection.ScopeProject,
+	}}); err != nil {
+		t.Fatalf("seed project skill: %v", err)
+	}
+	projectSkillSlot := filepath.Join(f.project, ".agents", "skills", "rtk")
+	if info, err := os.Lstat(projectSkillSlot); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected copy-mode project skill directory at %s, info=%v err=%v", projectSkillSlot, info, err)
+	}
+
+	agyGlobalCfg := filepath.Join(f.home, ".gemini", "config", "mcp_config.json")
+	if err := os.MkdirAll(filepath.Dir(agyGlobalCfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(projectSkillSlot+filepath.FromSlash("/../../../.agents/mcp_config.json"), agyGlobalCfg); err != nil {
+		t.Fatal(err)
+	}
+	wantResolved, err := atomicfile.Resolve(projMCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotResolved, err := atomicfile.Resolve(agyGlobalCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotResolved != wantResolved {
+		t.Fatalf("aliased global config resolved to %q, want %q", gotResolved, wantResolved)
+	}
+
+	f.writePlugin("aliased-disable-proj-mcp-skill", `version: 1
+id: aliased-disable-proj-mcp-skill
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: project
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: project
+`)
+
+	mgr := f.manager()
+	for _, dryRun := range []bool{true, false} {
+		_, applyErr := mgr.Apply(ApplyRequest{
+			PluginID: "aliased-disable-proj-mcp-skill",
+			Clients:  []client.ID{client.Agy},
+			Enabled:  false,
+			DryRun:   dryRun,
+		})
+		if applyErr == nil || !strings.Contains(applyErr.Error(), "is targeted by both") || strings.Contains(applyErr.Error(), "SSOT") {
+			t.Fatalf("dryRun=%v expected preflight slot-overlap conflict (non-SSOT) on disable, got %v", dryRun, applyErr)
+		}
+		assertExists(t, filepath.Join(projectSkillSlot, "SKILL.md"))
 		gotMCP, readErr := os.ReadFile(projMCP)
 		if readErr != nil {
 			t.Fatal(readErr)
