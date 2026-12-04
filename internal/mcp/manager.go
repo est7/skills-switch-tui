@@ -446,12 +446,13 @@ func (p *PreparedApply) TargetPaths() []string {
 
 // ReadOnlyTargetPaths returns the deduplicated requested and resolved paths of
 // participating read-only plans (such as verifyOnly opposite-scope sentinel
-// plans) that are not included in TargetPaths.
+// plans) and aliased project/global endpoints that are not included in
+// TargetPaths.
 func (p *PreparedApply) ReadOnlyTargetPaths() []string {
-	if p == nil || len(p.plans) == 0 {
+	if p == nil || (len(p.plans) == 0 && len(p.aliases) == 0) {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(p.plans)*2)
+	seen := make(map[string]struct{}, len(p.plans)*2+len(p.aliases)*2)
 	for _, plan := range p.plans {
 		if plan.targeted || plan.changed {
 			seen[plan.resolvedPath] = struct{}{}
@@ -476,6 +477,10 @@ func (p *PreparedApply) ReadOnlyTargetPaths() []string {
 			addPath(reqPath)
 		}
 		addPath(plan.resolvedPath)
+	}
+	for _, alias := range p.aliases {
+		addPath(alias.projectPath)
+		addPath(alias.globalPath)
 	}
 	return paths
 }

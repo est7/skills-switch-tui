@@ -203,11 +203,24 @@ type slotSpec struct {
 	hash      string
 }
 
+type slotParentHop struct {
+	path   string
+	target string
+}
+
+type slotParentBaseline struct {
+	canonicalParent string
+	hops            []slotParentHop
+	ancestorPath    string
+	ancestorInfo    os.FileInfo
+}
+
 type slotChange struct {
-	path        string
-	expected    slotSpec
-	desired     slotSpec
-	retargetTag bool
+	path           string
+	expected       slotSpec
+	desired        slotSpec
+	retargetTag    bool
+	parentBaseline *slotParentBaseline
 }
 
 type executedSlotChange struct {
@@ -328,7 +341,108 @@ func executeSlotChangesWithHook(changes []slotChange, keepStashes bool, beforeAp
 	return applied, nil
 }
 
+func captureSlotParentBaseline(slotPath string) (*slotParentBaseline, error) {
+	parentDir := filepath.Dir(filepath.Clean(slotPath))
+	_, hops, err := atomicfile.EvalChain(parentDir)
+	if err != nil {
+		return nil, err
+	}
+	canonParent, err := atomicfile.CanonicalPath(parentDir)
+	if err != nil {
+		return nil, err
+	}
+	hopList := make([]slotParentHop, 0, len(hops))
+	for _, hop := range hops {
+		target, readErr := os.Readlink(hop)
+		if readErr != nil {
+			return nil, fmt.Errorf("read parent symlink %s: %w", hop, readErr)
+		}
+		hopList = append(hopList, slotParentHop{path: hop, target: target})
+	}
+	ancestorPath, ancestorInfo, err := deepestExistingParentDir(parentDir)
+	if err != nil {
+		return nil, err
+	}
+	return &slotParentBaseline{
+		canonicalParent: canonParent,
+		hops:            hopList,
+		ancestorPath:    ancestorPath,
+		ancestorInfo:    ancestorInfo,
+	}, nil
+}
+
+func deepestExistingParentDir(dir string) (string, os.FileInfo, error) {
+	for cur := filepath.Clean(dir); ; cur = filepath.Dir(cur) {
+		info, err := os.Stat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return "", nil, fmt.Errorf("%s exists and is not a directory", cur)
+			}
+			return cur, info, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", nil, err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", nil, err
+		}
+	}
+}
+
+func verifySlotParentBaseline(slotPath string, baseline *slotParentBaseline) error {
+	parentDir := filepath.Dir(filepath.Clean(slotPath))
+	_, currentHops, err := atomicfile.EvalChain(parentDir)
+	if err != nil {
+		return fmt.Errorf("parent directory changed after preflight: %w", err)
+	}
+	currentCanon, err := atomicfile.CanonicalPath(parentDir)
+	if err != nil {
+		return fmt.Errorf("parent directory changed after preflight: %w", err)
+	}
+	if currentCanon != baseline.canonicalParent {
+		return fmt.Errorf("parent directory changed after preflight: resolved %s, expected %s", currentCanon, baseline.canonicalParent)
+	}
+	if len(currentHops) != len(baseline.hops) {
+		expectedPaths := make([]string, len(baseline.hops))
+		for i, hop := range baseline.hops {
+			expectedPaths[i] = hop.path
+		}
+		return fmt.Errorf("parent symlink chain changed after preflight: hops %v, expected %v", currentHops, expectedPaths)
+	}
+	for i, expectedHop := range baseline.hops {
+		if currentHops[i] != expectedHop.path {
+			return fmt.Errorf("parent symlink chain changed after preflight: hop %s, expected %s", currentHops[i], expectedHop.path)
+		}
+		target, readErr := os.Readlink(expectedHop.path)
+		if readErr != nil {
+			return fmt.Errorf("parent symlink changed after preflight at %s: %w", expectedHop.path, readErr)
+		}
+		if target != expectedHop.target {
+			return fmt.Errorf("parent symlink target changed after preflight at %s: was %q, now %q", expectedHop.path, expectedHop.target, target)
+		}
+	}
+	if baseline.ancestorPath != "" && baseline.ancestorInfo != nil {
+		currentInfo, statErr := os.Stat(baseline.ancestorPath)
+		if statErr != nil {
+			return fmt.Errorf("parent ancestor changed after preflight at %s: %w", baseline.ancestorPath, statErr)
+		}
+		if !currentInfo.IsDir() {
+			return fmt.Errorf("parent ancestor changed after preflight at %s: not a directory", baseline.ancestorPath)
+		}
+		if !os.SameFile(currentInfo, baseline.ancestorInfo) {
+			return fmt.Errorf("parent ancestor identity changed after preflight at %s", baseline.ancestorPath)
+		}
+	}
+	return nil
+}
+
 func validateSlotChange(next slotChange) error {
+	if next.parentBaseline != nil {
+		if err := verifySlotParentBaseline(next.path, next.parentBaseline); err != nil {
+			return &ConflictError{Conflicts: []Conflict{{Path: next.path, Reason: err.Error()}}}
+		}
+	}
 	if next.desired.kind == slotSymlink || next.desired.kind == slotCopy {
 		if err := validateSkillSource(next.desired.target); err != nil {
 			return &ConflictError{Conflicts: []Conflict{{Path: next.desired.target, Reason: "source SKILL.md changed after preflight: " + err.Error()}}}

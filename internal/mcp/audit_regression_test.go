@@ -3092,3 +3092,119 @@ func TestReadOnlyTargetPathsExposesOppositeScopeSentinelR10B1(t *testing.T) {
 		}
 	})
 }
+
+// R11-B1: ReadOnlyTargetPaths must include both project and global endpoints of
+// every aliasInvariant (deduplicated against TargetPaths and each other) so
+// cross-subsystem baseline and overlap checks inspect both sides when project
+// and global MCP configs alias to the same canonical file.
+func TestReadOnlyTargetPathsIncludesAliasedScopeEndpointsR11B1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("ScopeProject enable exposes aliased globalPath", func(t *testing.T) {
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		for _, dir := range []string{project, home} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		projectCfg := filepath.Join(project, ".mcp.json")
+		writeTestFile(t, projectCfg, "{}\n")
+		globalCfg := filepath.Join(home, ".claude.json")
+		if err := os.Symlink(projectCfg, globalCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		})
+		prepared, err := manager.Prepare([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeProject,
+			Enabled: true,
+		}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeProject enable on aliased config): %v", err)
+		}
+
+		wantResolved, err := atomicfile.Resolve(projectCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := prepared.TargetPaths(); len(got) != 1 || got[0] != wantResolved {
+			t.Fatalf("TargetPaths() = %v, want [%q]", got, wantResolved)
+		}
+
+		gotReadOnly := prepared.ReadOnlyTargetPaths()
+		if !slices.Contains(gotReadOnly, globalCfg) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, missing aliased globalPath %q", gotReadOnly, globalCfg)
+		}
+		if slices.Contains(gotReadOnly, wantResolved) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, must not overlap TargetPaths() %q", gotReadOnly, wantResolved)
+		}
+		seen := make(map[string]struct{}, len(gotReadOnly))
+		for _, p := range gotReadOnly {
+			if _, dup := seen[p]; dup {
+				t.Fatalf("ReadOnlyTargetPaths() = %v contains duplicate %q", gotReadOnly, p)
+			}
+			seen[p] = struct{}{}
+		}
+	})
+
+	t.Run("ScopeGlobal enable exposes aliased projectPath", func(t *testing.T) {
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		for _, dir := range []string{project, home} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		globalCfg := filepath.Join(home, ".claude.json")
+		writeTestFile(t, globalCfg, "{}\n")
+		projectCfg := filepath.Join(project, ".mcp.json")
+		if err := os.Symlink(globalCfg, projectCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		})
+		prepared, err := manager.Prepare([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeGlobal,
+			Enabled: true,
+		}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeGlobal enable on aliased config): %v", err)
+		}
+
+		wantResolved, err := atomicfile.Resolve(globalCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := prepared.TargetPaths(); len(got) != 1 || got[0] != wantResolved {
+			t.Fatalf("TargetPaths() = %v, want [%q]", got, wantResolved)
+		}
+
+		gotReadOnly := prepared.ReadOnlyTargetPaths()
+		if !slices.Contains(gotReadOnly, projectCfg) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, missing aliased projectPath %q", gotReadOnly, projectCfg)
+		}
+		if slices.Contains(gotReadOnly, wantResolved) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, must not overlap TargetPaths() %q", gotReadOnly, wantResolved)
+		}
+		seen := make(map[string]struct{}, len(gotReadOnly))
+		for _, p := range gotReadOnly {
+			if _, dup := seen[p]; dup {
+				t.Fatalf("ReadOnlyTargetPaths() = %v contains duplicate %q", gotReadOnly, p)
+			}
+			seen[p] = struct{}{}
+		}
+	})
+}

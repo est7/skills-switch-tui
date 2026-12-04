@@ -482,10 +482,15 @@ func (m Manager) RefreshCopies(sources []catalog.Source, scopes ...Scope) ([]Ref
 				if sourceHash == entry.contentHash {
 					continue
 				}
+				parentBaseline, err := captureSlotParentBaseline(entryPath)
+				if err != nil {
+					return nil, fmt.Errorf("capture parent baseline for %s: %w", entryPath, err)
+				}
 				changes = append(changes, slotChange{
-					path:     entryPath,
-					expected: slotSpec{kind: slotCopy, target: entry.resolvedTarget, hash: entry.contentHash},
-					desired:  slotSpec{kind: slotCopy, target: skill.Path},
+					path:           entryPath,
+					expected:       slotSpec{kind: slotCopy, target: entry.resolvedTarget, hash: entry.contentHash},
+					desired:        slotSpec{kind: slotCopy, target: skill.Path},
+					parentBaseline: parentBaseline,
 				})
 				refreshed = append(refreshed, RefreshedCopy{
 					Client: reportClient,
@@ -525,20 +530,30 @@ func planRetargetSource(source catalog.Source, targetDir, newRoot string) ([]slo
 			if entry.resolvedTarget != skillPath {
 				continue
 			}
+			parentBaseline, err := captureSlotParentBaseline(entryPath)
+			if err != nil {
+				return nil, fmt.Errorf("capture parent baseline for %s: %w", entryPath, err)
+			}
 			changes = append(changes, slotChange{
-				path:     entryPath,
-				expected: slotSpec{kind: slotSymlink, target: entry.resolvedTarget, rawTarget: entry.rawLinkTarget},
-				desired:  slotSpec{kind: slotSymlink, target: filepath.Join(newRoot, relative)},
+				path:           entryPath,
+				expected:       slotSpec{kind: slotSymlink, target: entry.resolvedTarget, rawTarget: entry.rawLinkTarget},
+				desired:        slotSpec{kind: slotSymlink, target: filepath.Join(newRoot, relative)},
+				parentBaseline: parentBaseline,
 			})
 		case entryManagedCopy:
 			if entry.resolvedTarget != skillPath {
 				continue
 			}
+			parentBaseline, err := captureSlotParentBaseline(entryPath)
+			if err != nil {
+				return nil, fmt.Errorf("capture parent baseline for %s: %w", entryPath, err)
+			}
 			changes = append(changes, slotChange{
-				path:        entryPath,
-				expected:    slotSpec{kind: slotCopy, target: entry.resolvedTarget, hash: entry.contentHash},
-				desired:     slotSpec{kind: slotCopy, target: filepath.Join(newRoot, relative)},
-				retargetTag: true,
+				path:           entryPath,
+				expected:       slotSpec{kind: slotCopy, target: entry.resolvedTarget, hash: entry.contentHash},
+				desired:        slotSpec{kind: slotCopy, target: filepath.Join(newRoot, relative)},
+				retargetTag:    true,
+				parentBaseline: parentBaseline,
 			})
 		}
 	}
@@ -1055,10 +1070,24 @@ func (m Manager) planSlotIntent(intent *slotIntent) (*slotChange, []Conflict) {
 		return nil, []Conflict{{Path: intent.path, Reason: err.Error()}}
 	}
 
+	var (
+		change    *slotChange
+		conflicts []Conflict
+	)
 	if intent.hasEnable {
-		return m.planEnableSlot(intent, entry)
+		change, conflicts = m.planEnableSlot(intent, entry)
+	} else {
+		change, conflicts = m.planDisableSlot(intent, entry)
 	}
-	return m.planDisableSlot(intent, entry)
+	if len(conflicts) > 0 || change == nil {
+		return change, conflicts
+	}
+	parentBaseline, err := captureSlotParentBaseline(change.path)
+	if err != nil {
+		return nil, []Conflict{{Path: intent.path, Reason: err.Error()}}
+	}
+	change.parentBaseline = parentBaseline
+	return change, nil
 }
 
 func (m Manager) planEnableSlot(intent *slotIntent, entry inspectedEntry) (*slotChange, []Conflict) {
@@ -1248,19 +1277,31 @@ func planRetireSource(skills []catalog.Skill, targetDir string) ([]slotChange, [
 			if entry.resolvedTarget != cleanSkillPath {
 				continue
 			}
+			parentBaseline, err := captureSlotParentBaseline(entryPath)
+			if err != nil {
+				conflicts = append(conflicts, Conflict{Path: entryPath, Reason: err.Error()})
+				continue
+			}
 			changes = append(changes, slotChange{
-				path:     entryPath,
-				expected: slotSpec{kind: slotSymlink, target: entry.resolvedTarget, rawTarget: entry.rawLinkTarget},
-				desired:  slotSpec{kind: slotAbsent},
+				path:           entryPath,
+				expected:       slotSpec{kind: slotSymlink, target: entry.resolvedTarget, rawTarget: entry.rawLinkTarget},
+				desired:        slotSpec{kind: slotAbsent},
+				parentBaseline: parentBaseline,
 			})
 		case entryManagedCopy:
 			if entry.resolvedTarget != cleanSkillPath {
 				continue
 			}
+			parentBaseline, err := captureSlotParentBaseline(entryPath)
+			if err != nil {
+				conflicts = append(conflicts, Conflict{Path: entryPath, Reason: err.Error()})
+				continue
+			}
 			changes = append(changes, slotChange{
-				path:     entryPath,
-				expected: slotSpec{kind: slotCopy, target: entry.resolvedTarget, hash: entry.contentHash},
-				desired:  slotSpec{kind: slotAbsent},
+				path:           entryPath,
+				expected:       slotSpec{kind: slotCopy, target: entry.resolvedTarget, hash: entry.contentHash},
+				desired:        slotSpec{kind: slotAbsent},
+				parentBaseline: parentBaseline,
 			})
 		}
 	}

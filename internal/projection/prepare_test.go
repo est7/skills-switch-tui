@@ -1011,3 +1011,195 @@ func containsString(items []string, want string) bool {
 	}
 	return false
 }
+
+// R11-S2: Plan must capture the slot parent's resolved chain and deepest
+// existing ancestor identity, and Verify/Apply must reject parent directory
+// symlink swaps or ancestor inode replacement with *ConflictError.
+func TestPlanDetectsParentSymlinkSwapBeforeVerifyAndApplyR11S2(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("unswapped parent symlink with absent skills dir creates slot cleanly", func(t *testing.T) {
+		_, _, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		dirA := filepath.Join(t.TempDir(), "dirA")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		claudeRoot := filepath.Join(userHome, ".claude")
+		if err := os.Symlink(dirA, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		prepared, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+		if err := prepared.Verify(); err != nil {
+			t.Fatalf("Verify(): %v", err)
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatalf("Apply(): %v", err)
+		}
+		_ = prepared.Finalize()
+
+		assertLinkTarget(t, filepath.Join(dirA, "skills", "rtk"), skill.Path)
+	})
+
+	t.Run("swapped parent symlink from dirA to dirB fails Verify and Apply with zero writes in dirB", func(t *testing.T) {
+		_, _, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		base := t.TempDir()
+		dirA := filepath.Join(base, "dirA")
+		dirB := filepath.Join(base, "dirB")
+		for _, dir := range []string{dirA, dirB} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		claudeRoot := filepath.Join(userHome, ".claude")
+		if err := os.Symlink(dirA, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		prepared, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+
+		if err := os.Remove(claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirB, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		verifyErr := prepared.Verify()
+		var verifyConflict *ConflictError
+		if !errors.As(verifyErr, &verifyConflict) {
+			t.Fatalf("Verify() after parent symlink swap = %v, want *ConflictError", verifyErr)
+		}
+
+		applyErr := prepared.Apply()
+		var applyConflict *ConflictError
+		if !errors.As(applyErr, &applyConflict) {
+			t.Fatalf("Apply() after parent symlink swap = %v, want *ConflictError", applyErr)
+		}
+
+		entries, err := os.ReadDir(dirB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("dirB was mutated despite parent symlink swap: entries=%v", entries)
+		}
+	})
+
+	t.Run("swapped parent symlink between Verify and Apply fails Apply with zero writes in dirB", func(t *testing.T) {
+		_, _, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		base := t.TempDir()
+		dirA := filepath.Join(base, "dirA")
+		dirB := filepath.Join(base, "dirB")
+		for _, dir := range []string{filepath.Join(dirA, "skills"), filepath.Join(dirB, "skills")} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		claudeRoot := filepath.Join(userHome, ".claude")
+		if err := os.Symlink(dirA, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		prepared, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+		if err := prepared.Verify(); err != nil {
+			t.Fatalf("Verify() before swap: %v", err)
+		}
+
+		prepared.beforeApply = func(slotChange) error {
+			if err := os.Remove(claudeRoot); err != nil {
+				return err
+			}
+			return os.Symlink(dirB, claudeRoot)
+		}
+
+		applyErr := prepared.Apply()
+		var applyConflict *ConflictError
+		if !errors.As(applyErr, &applyConflict) {
+			t.Fatalf("Apply() after late parent symlink swap = %v, want *ConflictError", applyErr)
+		}
+		assertMissing(t, filepath.Join(dirB, "skills", "rtk"))
+		assertMissing(t, filepath.Join(dirA, "skills", "rtk"))
+	})
+
+	t.Run("replaced parent directory inode at same path fails Verify and Apply with ConflictError", func(t *testing.T) {
+		_, _, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		if err := manager.Apply([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}}); err != nil {
+			t.Fatalf("setup Apply(): %v", err)
+		}
+
+		prepared, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: false,
+			Scope:   ScopeGlobal,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(disable): %v", err)
+		}
+
+		claudeRoot := filepath.Join(userHome, ".claude")
+		oldRoot := filepath.Join(userHome, ".claude-old")
+		if err := os.Rename(claudeRoot, oldRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(claudeRoot, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		replacementSlot := filepath.Join(claudeRoot, "skills", "rtk")
+		if err := os.Symlink(skill.Path, replacementSlot); err != nil {
+			t.Fatal(err)
+		}
+
+		verifyErr := prepared.Verify()
+		var verifyConflict *ConflictError
+		if !errors.As(verifyErr, &verifyConflict) {
+			t.Fatalf("Verify() after parent inode replacement = %v, want *ConflictError", verifyErr)
+		}
+		applyErr := prepared.Apply()
+		var applyConflict *ConflictError
+		if !errors.As(applyErr, &applyConflict) {
+			t.Fatalf("Apply() after parent inode replacement = %v, want *ConflictError", applyErr)
+		}
+		assertLinkTarget(t, replacementSlot, skill.Path)
+	})
+}
