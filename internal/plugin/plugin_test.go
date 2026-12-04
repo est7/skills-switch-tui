@@ -4239,9 +4239,21 @@ resources:
       scope: global
 `)
 
-	retargeted := projectSkillSlot + filepath.FromSlash("/../../../../outside/claude.json")
+	retargeted := projectSkillSlot + filepath.FromSlash("/../../../../../outside/claude.json")
+	wantResolved, err := atomicfile.Resolve(outsideClaude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotResolved, err := atomicfile.Resolve(retargeted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotResolved != wantResolved {
+		t.Fatalf("retargeted path resolved to %q, want %q", gotResolved, wantResolved)
+	}
+
 	mgr := f.manager()
-	_, err := mgr.Apply(ApplyRequest{
+	_, err = mgr.Apply(ApplyRequest{
 		PluginID: "proj-mcp-global-skill",
 		Clients:  []client.ID{client.Claude},
 		Enabled:  true,
@@ -4252,8 +4264,8 @@ resources:
 			return os.Symlink(retargeted, claudeGlobalCfg)
 		},
 	})
-	if err == nil {
-		t.Fatal("expected Apply to abort when BeforeCommit retargets read-only opposite-scope sentinel through auto-promoted skill slot")
+	if err == nil || !strings.Contains(err.Error(), "config symlink hops drifted after preflight") {
+		t.Fatalf("expected config symlink hop drift error when BeforeCommit retargets read-only opposite-scope sentinel through auto-promoted skill slot, got %v", err)
 	}
 
 	info, lstatErr := os.Lstat(projectSkillSlot)
@@ -4348,6 +4360,85 @@ resources:
 		}
 		if string(gotOutside) != outsideInitial {
 			t.Fatalf("dryRun=%v mutated external config:\ngot:\n%s\nwant:\n%s", dryRun, string(gotOutside), outsideInitial)
+		}
+	}
+}
+
+func TestAliasedMCPConfigThroughAutoPromotedSkillSlotRejectedR11B1(t *testing.T) {
+	f := newTestFixture(t)
+	projMCP := filepath.Join(f.project, ".mcp.json")
+	initialProjMCP := "{\n  \"mcpServers\": {}\n}\n"
+	f.writeFile(projMCP, initialProjMCP, 0o644)
+
+	projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+	rtkSkill, ok := f.skills.Skill("local-shared/rtk/rtk")
+	if !ok {
+		t.Fatal("missing rtk skill")
+	}
+	if err := projMgr.Apply([]projection.Operation{{
+		Skills:  []catalog.Skill{rtkSkill},
+		Client:  client.Claude,
+		Enabled: true,
+		Scope:   projection.ScopeProject,
+	}}); err != nil {
+		t.Fatalf("seed project skill: %v", err)
+	}
+	projectSkillSlot := filepath.Join(f.project, ".claude", "skills", "rtk")
+	if info, err := os.Lstat(projectSkillSlot); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected seeded project skill symlink at %s, err=%v", projectSkillSlot, err)
+	}
+
+	// ~/.claude.json routes through projectSkillSlot -> resources/skills/local/shared/rtk (depth 5)
+	// back to project/.mcp.json, making project and global MCP configs share one canonical file.
+	claudeGlobalCfg := filepath.Join(f.home, ".claude.json")
+	if err := os.Symlink(projectSkillSlot+filepath.FromSlash("/../../../../../project/.mcp.json"), claudeGlobalCfg); err != nil {
+		t.Fatal(err)
+	}
+	wantResolved, err := atomicfile.Resolve(projMCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotResolved, err := atomicfile.Resolve(claudeGlobalCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotResolved != wantResolved {
+		t.Fatalf("aliased global config resolved to %q, want %q", gotResolved, wantResolved)
+	}
+
+	f.writePlugin("aliased-proj-mcp-global-skill", `version: 1
+id: aliased-proj-mcp-global-skill
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: project
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+`)
+
+	mgr := f.manager()
+	for _, dryRun := range []bool{true, false} {
+		_, applyErr := mgr.Apply(ApplyRequest{
+			PluginID: "aliased-proj-mcp-global-skill",
+			Clients:  []client.ID{client.Claude},
+			Enabled:  true,
+			DryRun:   dryRun,
+		})
+		if applyErr == nil || !strings.Contains(applyErr.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("dryRun=%v expected preflight cross-resource target slot conflict, got %v", dryRun, applyErr)
+		}
+		info, lstatErr := os.Lstat(projectSkillSlot)
+		if lstatErr != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("dryRun=%v expected project skill symlink %s to remain intact, err=%v", dryRun, projectSkillSlot, lstatErr)
+		}
+		assertNotExists(t, filepath.Join(f.home, ".claude", "skills", "rtk"))
+		gotMCP, readErr := os.ReadFile(projMCP)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(gotMCP) != initialProjMCP {
+			t.Fatalf("dryRun=%v mutated %s:\ngot:\n%s\nwant:\n%s", dryRun, projMCP, string(gotMCP), initialProjMCP)
 		}
 	}
 }
