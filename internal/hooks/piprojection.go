@@ -70,6 +70,7 @@ func openPiExtensionTarget(path string, adapter client.UserHooksAdapter) (projec
 
 func (t *piExtensionTarget) key() string                      { return t.resolvedRoot }
 func (t *piExtensionTarget) adapter() client.UserHooksAdapter { return t.kind }
+func (t *piExtensionTarget) isConfigFile() bool               { return false }
 func (t *piExtensionTarget) shifts() []IndexShift             { return nil }
 
 func (t *piExtensionTarget) slot(bundleID string) *piSlot {

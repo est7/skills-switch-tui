@@ -281,6 +281,9 @@ func (m Manager) targetDirAt(clientID catalog.Client, scope Scope) (string, erro
 		}
 		targetDir, err = m.clients.UserSkillsTargetDir(m.userHome, clientID)
 	} else {
+		if m.projectRoot == "" {
+			return "", errors.New("project skill scope requires a project root")
+		}
 		targetDir, err = m.clients.TargetDir(m.projectRoot, clientID)
 	}
 	if err != nil {
@@ -556,7 +559,7 @@ func (m Manager) SupportsScope(clientID catalog.Client, scope Scope) bool {
 	if scope == ScopeGlobal {
 		return m.userHome != "" && definition.UserSkillsDir != ""
 	}
-	return definition.ProjectSkillsDir != ""
+	return m.projectRoot != "" && definition.ProjectSkillsDir != ""
 }
 
 // DisableEverywhere returns the operations that retire skills from every scope
@@ -635,8 +638,31 @@ func formatClientFlags(clients []catalog.Client) string {
 }
 
 func (m Manager) Apply(operations []Operation) error {
+	prepared, err := m.Plan(operations)
+	if err != nil {
+		return err
+	}
+	if err := prepared.Apply(); err != nil {
+		return err
+	}
+	_ = prepared.Finalize()
+	return nil
+}
+
+// Plan preflights operations without mutating disk and returns a lock-free
+// two-phase PreparedApply handle. Callers own any inter-process locking over
+// TargetPaths.
+func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 	intents := make(map[string]*slotIntent)
 	conflicts := make([]Conflict, 0)
+	targetDirSet := make(map[string]struct{})
+	globalLockChecks := make([]globalLockCheck, 0)
+	addTargetDir := func(dir string) {
+		if dir == "" {
+			return
+		}
+		targetDirSet[canonicalPath(dir)] = struct{}{}
+	}
 
 	getIntent := func(path string, scope Scope, targetDir string) *slotIntent {
 		key := canonicalSlotPath(path)
@@ -660,25 +686,30 @@ func (m Manager) Apply(operations []Operation) error {
 		}
 		targetDir, err := m.targetDirAt(operation.Client, scope)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		addTargetDir(targetDir)
 		mode := m.skillModeAt(operation.Client, scope)
 		definition, _ := m.clients.Definition(operation.Client)
 
 		if scope == ScopeProject && operation.Enabled && m.userHome != "" && definition.UserSkillsDir != "" {
 			globalDir, globalErr := m.clients.UserSkillsTargetDir(m.userHome, operation.Client)
 			if globalErr != nil {
-				return globalErr
+				return nil, globalErr
 			}
+			addTargetDir(globalDir)
 			for _, skill := range operation.Skills {
 				globalPath := filepath.Join(globalDir, skill.Name)
 				if _, globalErr := os.Lstat(globalPath); globalErr == nil {
 					if m.yieldsSlot(globalPath, skill) {
+						globalLockChecks = append(globalLockChecks, globalLockCheck{path: globalPath, skill: skill})
 						continue
 					}
 					conflicts = append(conflicts, Conflict{Path: globalPath, Reason: "skill is globally configured; disable global scope first"})
 				} else if !errors.Is(globalErr, os.ErrNotExist) {
 					conflicts = append(conflicts, Conflict{Path: globalPath, Reason: globalErr.Error()})
+				} else {
+					globalLockChecks = append(globalLockChecks, globalLockCheck{path: globalPath, skill: skill})
 				}
 			}
 		}
@@ -686,8 +717,9 @@ func (m Manager) Apply(operations []Operation) error {
 		if scope == ScopeGlobal && operation.Enabled && m.SupportsScope(operation.Client, ScopeProject) {
 			projectDir, projectErr := m.clients.TargetDir(m.projectRoot, operation.Client)
 			if projectErr != nil {
-				return projectErr
+				return nil, projectErr
 			}
+			addTargetDir(projectDir)
 			projectMode := m.skillModeAt(operation.Client, ScopeProject)
 			for _, skill := range operation.Skills {
 				projectPath := filepath.Join(projectDir, skill.Name)
@@ -734,8 +766,9 @@ func (m Manager) Apply(operations []Operation) error {
 					if m.SupportsScope(peer, ScopeGlobal) {
 						peerGlobalDir, peerErr := m.clients.UserSkillsTargetDir(m.userHome, peer)
 						if peerErr != nil {
-							return peerErr
+							return nil, peerErr
 						}
+						addTargetDir(peerGlobalDir)
 						peerGlobalPath := filepath.Join(peerGlobalDir, skill.Name)
 						if _, peerErr := os.Lstat(peerGlobalPath); peerErr == nil {
 							if !m.yieldsSlot(peerGlobalPath, skill) {
@@ -744,9 +777,13 @@ func (m Manager) Apply(operations []Operation) error {
 									reason += fmt.Sprintf(" or enable with --scope global --client %s", operation.Client)
 								}
 								conflicts = append(conflicts, Conflict{Path: peerGlobalPath, Reason: reason})
+							} else {
+								globalLockChecks = append(globalLockChecks, globalLockCheck{path: peerGlobalPath, skill: skill})
 							}
 						} else if !errors.Is(peerErr, os.ErrNotExist) {
 							conflicts = append(conflicts, Conflict{Path: peerGlobalPath, Reason: peerErr.Error()})
+						} else {
+							globalLockChecks = append(globalLockChecks, globalLockCheck{path: peerGlobalPath, skill: skill})
 						}
 					}
 				}
@@ -802,10 +839,21 @@ func (m Manager) Apply(operations []Operation) error {
 	}
 
 	if len(conflicts) > 0 {
-		return &ConflictError{Conflicts: conflicts}
+		return nil, &ConflictError{Conflicts: conflicts}
 	}
-	_, err := executeSlotChanges(changes, false)
-	return err
+
+	targetPaths := make([]string, 0, len(targetDirSet))
+	for dir := range targetDirSet {
+		targetPaths = append(targetPaths, dir)
+	}
+	sort.Strings(targetPaths)
+
+	return &PreparedApply{
+		manager:          m,
+		changes:          changes,
+		targetPaths:      targetPaths,
+		globalLockChecks: globalLockChecks,
+	}, nil
 }
 
 func (m Manager) planSlotIntent(intent *slotIntent) (*slotChange, []Conflict) {

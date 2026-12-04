@@ -117,6 +117,9 @@ type projectionTarget interface {
 	// share one plan.
 	key() string
 	adapter() client.UserHooksAdapter
+	// isConfigFile reports whether this target edits a single native config
+	// file (Claude/Codex JSON) rather than a directory (Agy plugins, Pi links).
+	isConfigFile() bool
 	// inspect reports the bundle's state in the target as planned so far,
 	// with the conflicts when it is BundleConflict.
 	inspect(request projectionRequest) (BundleState, []Conflict, error)
@@ -228,6 +231,130 @@ func (m BundleManager) Apply(operations []BundleOperation) (ApplyResult, error) 
 	return m.ApplyWithNotice(operations, nil)
 }
 
+// PreparedApply is a validated, lock-free two-phase hook bundle transaction.
+// Callers own any inter-process locking over TargetLockPaths; Apply writes all
+// changed native targets while retaining rollback backups (such as quarantined
+// Antigravity plugin directories) until Finalize is called.
+type PreparedApply struct {
+	plan       *applyPlan
+	committed  []projectionTarget
+	applied    bool
+	rolledBack bool
+	finalized  bool
+}
+
+// Prepare plans every operation against every target, renders planned content,
+// and verifies every changed target without writing anything to disk.
+func (m BundleManager) Prepare(operations []BundleOperation) (*PreparedApply, ApplyResult, error) {
+	plan, result, err := m.plan(operations)
+	if err != nil {
+		return nil, ApplyResult{}, err
+	}
+	if err := plan.verifyAll(); err != nil {
+		return nil, ApplyResult{}, err
+	}
+	return &PreparedApply{plan: plan}, result, nil
+}
+
+// TargetFiles returns the sorted, deduplicated canonical paths of native hook
+// config files (such as ~/.claude/settings.json and ~/.codex/hooks.json)
+// planned by this transaction, excluding directory-backed adapters.
+func (p *PreparedApply) TargetFiles() []string {
+	if p == nil || p.plan == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(p.plan.order))
+	files := make([]string, 0, len(p.plan.order))
+	for _, key := range p.plan.order {
+		target := p.plan.targets[key]
+		if !target.isConfigFile() {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		files = append(files, key)
+	}
+	sort.Strings(files)
+	return files
+}
+
+// TargetLockPaths returns the sorted, deduplicated canonical paths of all
+// targets (both config files and target directories) planned by this
+// transaction, suitable for filelock.WithExclusiveSet.
+func (p *PreparedApply) TargetLockPaths() []string {
+	if p == nil || p.plan == nil || len(p.plan.order) == 0 {
+		return nil
+	}
+	paths := append([]string(nil), p.plan.order...)
+	sort.Strings(paths)
+	return paths
+}
+
+// Verify re-checks every changed target against its opened snapshot without
+// writing to disk.
+func (p *PreparedApply) Verify() error {
+	if p == nil || p.plan == nil {
+		return nil
+	}
+	if p.applied || p.rolledBack || p.finalized {
+		return errors.New("prepared hook bundle transaction can only be verified before Apply")
+	}
+	return p.plan.verifyAll()
+}
+
+// Apply re-verifies and writes every changed native target without cleaning up
+// retained rollback backups (such as quarantined Antigravity plugin
+// directories). If any target fails mid-apply, earlier targets in this plan
+// are rolled back before returning.
+func (p *PreparedApply) Apply() error {
+	if p == nil || p.plan == nil {
+		return nil
+	}
+	if p.applied {
+		return errors.New("prepared hook bundle transaction was already applied")
+	}
+	if p.rolledBack {
+		return errors.New("prepared hook bundle transaction was already rolled back")
+	}
+	if p.finalized {
+		return errors.New("prepared hook bundle transaction was already finalized")
+	}
+	committed, err := p.plan.applyTargets()
+	if err != nil {
+		return err
+	}
+	p.committed = committed
+	p.applied = true
+	return nil
+}
+
+// Rollback restores every target written by Apply in reverse order without
+// overwriting concurrent external modifications. Rollback is idempotent and a
+// no-op if Apply has not succeeded.
+func (p *PreparedApply) Rollback() error {
+	if p == nil || !p.applied || p.rolledBack {
+		return nil
+	}
+	if p.finalized {
+		return errors.New("cannot roll back finalized hook bundle transaction")
+	}
+	p.rolledBack = true
+	return rollbackTargets(p.committed)
+}
+
+// Finalize deletes any retained rollback backups after the outer transaction
+// commits, returning non-fatal cleanup warnings. Finalize is idempotent and a
+// no-op if Apply has not succeeded or Rollback has already run.
+func (p *PreparedApply) Finalize() []string {
+	if p == nil || !p.applied || p.rolledBack || p.finalized {
+		return nil
+	}
+	p.finalized = true
+	return cleanupTargets(p.committed, p.plan.manager.removeBackup)
+}
+
 // ApplyWithNotice plans operations once, verifies every changed target,
 // invokes beforeCommit with the exact planned result (including Codex index
 // shifts), and then commits that same plan. Returning an error from
@@ -235,11 +362,8 @@ func (m BundleManager) Apply(operations []BundleOperation) (ApplyResult, error) 
 // every target so a concurrent edit during beforeCommit is refused rather
 // than silently committing unannounced shifts.
 func (m BundleManager) ApplyWithNotice(operations []BundleOperation, beforeCommit func(ApplyResult) error) (ApplyResult, error) {
-	plan, result, err := m.plan(operations)
+	prepared, result, err := m.Prepare(operations)
 	if err != nil {
-		return ApplyResult{}, err
-	}
-	if err := plan.verifyAll(); err != nil {
 		return ApplyResult{}, err
 	}
 	if beforeCommit != nil {
@@ -247,11 +371,10 @@ func (m BundleManager) ApplyWithNotice(operations []BundleOperation, beforeCommi
 			return ApplyResult{}, err
 		}
 	}
-	warnings, err := plan.commit()
-	if err != nil {
+	if err := prepared.Apply(); err != nil {
 		return ApplyResult{}, err
 	}
-	result.Warnings = warnings
+	result.Warnings = prepared.Finalize()
 	return result, nil
 }
 
@@ -456,12 +579,11 @@ func (p *applyPlan) verifyAll() error {
 	return nil
 }
 
-// commit rechecks every changed target, then writes them in order,
-// rechecking each again right before its write, and rolls back the
-// written ones on the first failure. Once every target has committed, it
-// cleans up any retained backup state and returns non-fatal cleanup warnings
-// rather than turning a committed transaction into a failure.
-func (p *applyPlan) commit() ([]string, error) {
+// applyTargets rechecks every changed target, then writes them in order,
+// rechecking each again right before its write, and rolls back the written
+// ones on the first failure. Retained backup state is left intact until
+// cleanupTargets runs in Finalize.
+func (p *applyPlan) applyTargets() ([]projectionTarget, error) {
 	if err := p.verifyAll(); err != nil {
 		return nil, err
 	}
@@ -486,7 +608,7 @@ func (p *applyPlan) commit() ([]string, error) {
 		}
 		committed = append(committed, target)
 	}
-	return cleanupTargets(committed, p.manager.removeBackup), nil
+	return committed, nil
 }
 
 // rollbackTargets restores written targets, the last written first.

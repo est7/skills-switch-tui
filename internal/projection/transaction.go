@@ -6,7 +6,124 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/est7/skills-switch-tui/internal/catalog"
 )
+
+type globalLockCheck struct {
+	path  string
+	skill catalog.Skill
+}
+
+// PreparedApply is a validated, lock-free two-phase skill projection plan.
+// Callers own any inter-process locking (such as filelock.WithExclusiveSet
+// over TargetPaths); Verify, Apply, Rollback, and Finalize guard against
+// external concurrent modifications.
+type PreparedApply struct {
+	manager          Manager
+	changes          []slotChange
+	targetPaths      []string
+	globalLockChecks []globalLockCheck
+	beforeApply      func(slotChange) error
+	applied          *appliedTransaction
+	appliedDone      bool
+	rolledBack       bool
+	finalized        bool
+}
+
+// TargetPaths returns the sorted, deduplicated canonical target directories
+// touched or checked by this plan, including both global and project skill
+// directories when a global enable auto-promotes/retires a project projection.
+func (p *PreparedApply) TargetPaths() []string {
+	if p == nil || len(p.targetPaths) == 0 {
+		return nil
+	}
+	return append([]string(nil), p.targetPaths...)
+}
+
+// Changed reports whether applying this plan will mutate at least one slot.
+func (p *PreparedApply) Changed() bool {
+	return p != nil && len(p.changes) > 0
+}
+
+// Verify re-checks every planned slot precondition and global-lock check
+// without mutating disk.
+func (p *PreparedApply) Verify() error {
+	if p == nil {
+		return nil
+	}
+	if p.appliedDone || p.rolledBack || p.finalized {
+		return errors.New("prepared skill projection can only be verified before Apply")
+	}
+	for _, check := range p.globalLockChecks {
+		if _, err := os.Lstat(check.path); err == nil {
+			if !p.manager.yieldsSlot(check.path, check.skill) {
+				return &ConflictError{Conflicts: []Conflict{{Path: check.path, Reason: "skill is globally configured; disable global scope first"}}}
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return &ConflictError{Conflicts: []Conflict{{Path: check.path, Reason: err.Error()}}}
+		}
+	}
+	for _, next := range p.changes {
+		if err := validateSlotChange(next); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Apply executes all planned slot changes while retaining copy stashes so
+// Rollback can restore them if a later cross-resource step fails. If any slot
+// fails mid-apply, earlier slots in this plan are rolled back before returning.
+func (p *PreparedApply) Apply() error {
+	if p == nil {
+		return nil
+	}
+	if p.appliedDone {
+		return errors.New("prepared skill projection was already applied")
+	}
+	if p.rolledBack {
+		return errors.New("prepared skill projection was already rolled back")
+	}
+	if p.finalized {
+		return errors.New("prepared skill projection was already finalized")
+	}
+	if err := p.Verify(); err != nil {
+		return err
+	}
+	applied, err := executeSlotChangesWithHook(p.changes, true, p.beforeApply)
+	if err != nil {
+		return err
+	}
+	p.applied = applied
+	p.appliedDone = true
+	return nil
+}
+
+// Rollback reverses every applied slot change in reverse order, restoring
+// symlinks and stashed managed copies without overwriting concurrent external
+// modifications. Rollback is idempotent and a no-op if Apply has not succeeded.
+func (p *PreparedApply) Rollback() error {
+	if p == nil || !p.appliedDone || p.rolledBack {
+		return nil
+	}
+	if p.finalized {
+		return errors.New("cannot roll back finalized skill projection")
+	}
+	p.rolledBack = true
+	return p.applied.Restore()
+}
+
+// Finalize deletes retained copy stashes after the outer transaction commits.
+// Finalize is idempotent and a no-op if Apply has not succeeded or Rollback
+// has already run.
+func (p *PreparedApply) Finalize() error {
+	if p == nil || !p.appliedDone || p.rolledBack || p.finalized {
+		return nil
+	}
+	p.finalized = true
+	return p.applied.Commit()
+}
 
 type slotKind int
 

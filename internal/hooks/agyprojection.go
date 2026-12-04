@@ -117,6 +117,7 @@ func openAgyPluginTarget(path string, adapter client.UserHooksAdapter) (projecti
 
 func (t *agyPluginTarget) key() string                      { return t.resolvedRoot }
 func (t *agyPluginTarget) adapter() client.UserHooksAdapter { return t.kind }
+func (t *agyPluginTarget) isConfigFile() bool               { return false }
 func (t *agyPluginTarget) shifts() []IndexShift             { return nil }
 
 func (t *agyPluginTarget) slot(bundleID string) *agySlot {

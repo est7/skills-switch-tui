@@ -101,6 +101,7 @@ func decodeJSONObject(data []byte) (map[string]any, error) {
 
 func (t *jsonHooksTarget) key() string                      { return t.resolvedPath }
 func (t *jsonHooksTarget) adapter() client.UserHooksAdapter { return t.kind }
+func (t *jsonHooksTarget) isConfigFile() bool               { return true }
 
 // view is the planned "hooks" object.
 func (t *jsonHooksTarget) view() nativeHooks {

@@ -1,0 +1,391 @@
+package projection
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/est7/skills-switch-tui/internal/catalog"
+	"github.com/est7/skills-switch-tui/internal/client"
+)
+
+func readDirTreeBytes(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	files := make(map[string][]byte)
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		files[filepath.ToSlash(rel)] = data
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read dir tree %s: %v", root, err)
+	}
+	return files
+}
+
+func assertHasStashEntry(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".skills-switch-stash-") {
+			return
+		}
+	}
+	t.Fatalf("expected retained .skills-switch-stash-* entry in %s before Finalize", dir)
+}
+
+func TestPreparedApplySymlinksAndManagedCopiesRollbackAndFinalize(t *testing.T) {
+	_, projectRoot, userHome, loaded, manager := setupCopyTestCatalog(t, "alpha")
+	skill := loaded.Sources[0].Skills[0]
+
+	// 1. Enable across Claude (symlink), Codex (symlink), and Agy (managed copy
+	// sharing .agents/skills with Codex), then roll back cleanly.
+	enableOps := []Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientCodex, Enabled: true, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientAgy, Enabled: true, Scope: ScopeProject},
+	}
+	prepared, err := manager.Plan(enableOps)
+	if err != nil {
+		t.Fatalf("Plan(enable): %v", err)
+	}
+	if !prepared.Changed() {
+		t.Fatal("Plan(enable).Changed() = false, want true")
+	}
+	wantDirs := []string{
+		canonicalPath(filepath.Join(projectRoot, ".agents", "skills")),
+		canonicalPath(filepath.Join(projectRoot, ".claude", "skills")),
+		canonicalPath(filepath.Join(userHome, ".agents", "skills")),
+		canonicalPath(filepath.Join(userHome, ".claude", "skills")),
+		canonicalPath(filepath.Join(userHome, ".gemini", "config", "skills")),
+	}
+	sort.Strings(wantDirs)
+	if got := prepared.TargetPaths(); !reflect.DeepEqual(got, wantDirs) {
+		t.Fatalf("TargetPaths() = %v, want %v", got, wantDirs)
+	}
+	if err := prepared.Verify(); err != nil {
+		t.Fatalf("Verify(): %v", err)
+	}
+
+	claudeSlot := filepath.Join(projectRoot, ".claude", "skills", "alpha")
+	agentsSlot := filepath.Join(projectRoot, ".agents", "skills", "alpha")
+	assertMissing(t, claudeSlot)
+	assertMissing(t, agentsSlot)
+
+	if err := prepared.Apply(); err != nil {
+		t.Fatalf("Apply(): %v", err)
+	}
+	assertLinkTarget(t, claudeSlot, skill.Path)
+	if state, err := manager.State(skill, catalog.ClientAgy); err != nil || state != StateEnabled {
+		t.Fatalf("agy state after Apply = %q, %v; want enabled", state, err)
+	}
+
+	if err := prepared.Rollback(); err != nil {
+		t.Fatalf("Rollback(): %v", err)
+	}
+	assertMissing(t, claudeSlot)
+	assertMissing(t, agentsSlot)
+	assertNoStagingEntries(t, filepath.Join(projectRoot, ".agents", "skills"))
+	assertNoStagingEntries(t, filepath.Join(projectRoot, ".claude", "skills"))
+
+	// 2. Materialize and finalize an enable, then disable via 2PC and verify
+	// copy stashes are retained until Rollback restores them byte-for-byte.
+	if err := manager.Apply(enableOps); err != nil {
+		t.Fatalf("Apply(enableOps): %v", err)
+	}
+	originalCopy := readDirTreeBytes(t, agentsSlot)
+
+	disableOps := []Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: false, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientCodex, Enabled: false, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientAgy, Enabled: false, Scope: ScopeProject},
+	}
+	preparedDisable, err := manager.Plan(disableOps)
+	if err != nil {
+		t.Fatalf("Plan(disable): %v", err)
+	}
+	if err := preparedDisable.Apply(); err != nil {
+		t.Fatalf("Apply(disable): %v", err)
+	}
+	assertMissing(t, claudeSlot)
+	assertMissing(t, agentsSlot)
+	assertHasStashEntry(t, filepath.Join(projectRoot, ".agents", "skills"))
+
+	if err := preparedDisable.Rollback(); err != nil {
+		t.Fatalf("Rollback(disable): %v", err)
+	}
+	assertLinkTarget(t, claudeSlot, skill.Path)
+	restoredCopy := readDirTreeBytes(t, agentsSlot)
+	if !reflect.DeepEqual(restoredCopy, originalCopy) {
+		t.Fatalf("restored managed copy differs from original:\ngot:  %v\nwant: %v", restoredCopy, originalCopy)
+	}
+	assertNoStagingEntries(t, filepath.Join(projectRoot, ".agents", "skills"))
+
+	// 3. Re-run disable with Finalize and confirm stashes are removed and
+	// post-Finalize Rollback is rejected.
+	preparedFinalize, err := manager.Plan(disableOps)
+	if err != nil {
+		t.Fatalf("Plan(disable finalize): %v", err)
+	}
+	if err := preparedFinalize.Apply(); err != nil {
+		t.Fatalf("Apply(disable finalize): %v", err)
+	}
+	assertHasStashEntry(t, filepath.Join(projectRoot, ".agents", "skills"))
+	if err := preparedFinalize.Finalize(); err != nil {
+		t.Fatalf("Finalize(): %v", err)
+	}
+	assertNoStagingEntries(t, filepath.Join(projectRoot, ".agents", "skills"))
+	if err := preparedFinalize.Rollback(); err == nil {
+		t.Fatal("Rollback() after Finalize() = nil, want error")
+	}
+}
+
+func TestPreparedApplyGlobalAutoPromotionRollback(t *testing.T) {
+	_, projectRoot, userHome, loaded, manager := setupCopyTestCatalog(t, "promo")
+	skill := loaded.Sources[0].Skills[0]
+
+	// Start with project projections on Claude (symlink) and Codex+Agy (managed copy).
+	if err := manager.Apply([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientCodex, Enabled: true, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientAgy, Enabled: true, Scope: ScopeProject},
+	}); err != nil {
+		t.Fatalf("setup project projections: %v", err)
+	}
+
+	claudeProject := filepath.Join(projectRoot, ".claude", "skills", "promo")
+	agentsProject := filepath.Join(projectRoot, ".agents", "skills", "promo")
+	claudeGlobal := filepath.Join(userHome, ".claude", "skills", "promo")
+	codexGlobal := filepath.Join(userHome, ".agents", "skills", "promo")
+	agyGlobal := filepath.Join(userHome, ".gemini", "config", "skills", "promo")
+	originalCopy := readDirTreeBytes(t, agentsProject)
+
+	prepared, err := manager.Plan([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeGlobal},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientCodex, Enabled: true, Scope: ScopeGlobal},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientAgy, Enabled: true, Scope: ScopeGlobal},
+	})
+	if err != nil {
+		t.Fatalf("Plan(global promote): %v", err)
+	}
+
+	// TargetPaths must include BOTH project and global directories so outer
+	// locking protects auto-promotion's project-side removal too.
+	wantDirs := []string{
+		canonicalPath(filepath.Join(projectRoot, ".agents", "skills")),
+		canonicalPath(filepath.Join(projectRoot, ".claude", "skills")),
+		canonicalPath(filepath.Join(userHome, ".agents", "skills")),
+		canonicalPath(filepath.Join(userHome, ".claude", "skills")),
+		canonicalPath(filepath.Join(userHome, ".gemini", "config", "skills")),
+	}
+	sort.Strings(wantDirs)
+	if got := prepared.TargetPaths(); !reflect.DeepEqual(got, wantDirs) {
+		t.Fatalf("TargetPaths() = %v, want %v", got, wantDirs)
+	}
+
+	if err := prepared.Verify(); err != nil {
+		t.Fatalf("Verify(): %v", err)
+	}
+	if err := prepared.Apply(); err != nil {
+		t.Fatalf("Apply(): %v", err)
+	}
+	assertMissing(t, claudeProject)
+	assertMissing(t, agentsProject)
+	assertLinkTarget(t, claudeGlobal, skill.Path)
+	assertLinkTarget(t, codexGlobal, skill.Path)
+	assertLinkTarget(t, agyGlobal, skill.Path)
+	assertHasStashEntry(t, filepath.Join(projectRoot, ".agents", "skills"))
+
+	if err := prepared.Rollback(); err != nil {
+		t.Fatalf("Rollback(): %v", err)
+	}
+	assertMissing(t, claudeGlobal)
+	assertMissing(t, codexGlobal)
+	assertMissing(t, agyGlobal)
+	assertLinkTarget(t, claudeProject, skill.Path)
+	restoredCopy := readDirTreeBytes(t, agentsProject)
+	if !reflect.DeepEqual(restoredCopy, originalCopy) {
+		t.Fatalf("restored promoted copy differs from original:\ngot:  %v\nwant: %v", restoredCopy, originalCopy)
+	}
+	assertNoStagingEntries(t, filepath.Join(projectRoot, ".agents", "skills"))
+	assertNoStagingEntries(t, filepath.Join(projectRoot, ".claude", "skills"))
+}
+
+func TestPreparedApplyVerifyDetectsPostPlanConflicts(t *testing.T) {
+	t.Run("external unmanaged entry created at planned slot", func(t *testing.T) {
+		_, projectRoot, _, loaded, manager := setupCopyTestCatalog(t, "alpha")
+		skill := loaded.Sources[0].Skills[0]
+
+		prepared, err := manager.Plan([]Operation{
+			{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+			{Skills: []catalog.Skill{skill}, Client: catalog.ClientCodex, Enabled: true, Scope: ScopeProject},
+		})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+
+		conflictSlot := filepath.Join(projectRoot, ".claude", "skills", "alpha")
+		if err := os.MkdirAll(conflictSlot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		err = prepared.Verify()
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) {
+			t.Fatalf("Verify() error = %v, want *ConflictError", err)
+		}
+		if err := prepared.Apply(); !errors.As(err, &conflict) {
+			t.Fatalf("Apply() error = %v, want *ConflictError", err)
+		}
+		assertMissing(t, filepath.Join(projectRoot, ".agents", "skills", "alpha"))
+	})
+
+	t.Run("global projection created between Plan and Verify", func(t *testing.T) {
+		_, projectRoot, userHome, loaded, manager := setupCopyTestCatalog(t, "alpha")
+		skill := loaded.Sources[0].Skills[0]
+
+		prepared, err := manager.Plan([]Operation{
+			{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+		})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+
+		globalDir := filepath.Join(userHome, ".claude", "skills")
+		if err := os.MkdirAll(globalDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(skill.Path, filepath.Join(globalDir, "alpha")); err != nil {
+			t.Fatal(err)
+		}
+
+		err = prepared.Verify()
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) || !strings.Contains(err.Error(), "globally configured") {
+			t.Fatalf("Verify() error = %v, want ConflictError mentioning globally configured", err)
+		}
+		if err := prepared.Apply(); !errors.As(err, &conflict) {
+			t.Fatalf("Apply() error = %v, want *ConflictError", err)
+		}
+		assertMissing(t, filepath.Join(projectRoot, ".claude", "skills", "alpha"))
+	})
+}
+
+func TestPreparedApplyRollbackPreservesConcurrentExternalEdit(t *testing.T) {
+	_, projectRoot, _, loaded, manager := setupCopyTestCatalog(t, "alpha")
+	skill := loaded.Sources[0].Skills[0]
+
+	prepared, err := manager.Plan([]Operation{
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject},
+		{Skills: []catalog.Skill{skill}, Client: catalog.ClientCodex, Enabled: true, Scope: ScopeProject},
+	})
+	if err != nil {
+		t.Fatalf("Plan(): %v", err)
+	}
+	if err := prepared.Apply(); err != nil {
+		t.Fatalf("Apply(): %v", err)
+	}
+
+	// External actor replaces Claude's symlink with a user-owned directory.
+	claudeSlot := filepath.Join(projectRoot, ".claude", "skills", "alpha")
+	if err := os.Remove(claudeSlot); err != nil {
+		t.Fatal(err)
+	}
+	customFile := filepath.Join(claudeSlot, "custom.txt")
+	if err := os.MkdirAll(claudeSlot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantCustom := []byte("user content")
+	if err := os.WriteFile(customFile, wantCustom, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err = prepared.Rollback()
+	if err == nil || !strings.Contains(err.Error(), "preserve concurrently changed target") {
+		t.Fatalf("Rollback() error = %v, want concurrent-change refusal", err)
+	}
+	// External directory is untouched while Codex's symlink is rolled back.
+	gotCustom, readErr := os.ReadFile(customFile)
+	if readErr != nil || !bytes.Equal(gotCustom, wantCustom) {
+		t.Fatalf("external file = %q, %v; want %q", gotCustom, readErr, wantCustom)
+	}
+	assertMissing(t, filepath.Join(projectRoot, ".agents", "skills", "alpha"))
+}
+
+func TestPreparedApplyStateMachineGuardsAndEmptyPlan(t *testing.T) {
+	_, _, userHome, loaded, manager := setupCopyTestCatalog(t, "alpha")
+	skill := loaded.Sources[0].Skills[0]
+
+	empty, err := manager.Plan(nil)
+	if err != nil {
+		t.Fatalf("Plan(nil): %v", err)
+	}
+	if empty.Changed() {
+		t.Fatal("Plan(nil).Changed() = true, want false")
+	}
+	if got := empty.TargetPaths(); len(got) != 0 {
+		t.Fatalf("Plan(nil).TargetPaths() = %v, want empty", got)
+	}
+	if err := empty.Verify(); err != nil {
+		t.Fatalf("empty.Verify(): %v", err)
+	}
+	if err := empty.Apply(); err != nil {
+		t.Fatalf("empty.Apply(): %v", err)
+	}
+	if err := empty.Apply(); err == nil {
+		t.Fatal("second Apply() = nil, want error")
+	}
+	if err := empty.Verify(); err == nil {
+		t.Fatal("Verify() after Apply() = nil, want error")
+	}
+	if err := empty.Finalize(); err != nil {
+		t.Fatalf("empty.Finalize(): %v", err)
+	}
+	if err := empty.Finalize(); err != nil {
+		t.Fatalf("idempotent empty.Finalize(): %v", err)
+	}
+
+	// Global-only manager without projectRoot must succeed for ScopeGlobal without
+	// touching any relative project path, and refuse ScopeProject explicitly.
+	globalOnly := NewWithUserHome("", userHome, loaded)
+	if _, err := globalOnly.Plan([]Operation{{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeProject}}); err == nil {
+		t.Fatal("ScopeProject with empty projectRoot = nil, want error")
+	}
+	globalPlan, err := globalOnly.Plan([]Operation{{Skills: []catalog.Skill{skill}, Client: catalog.ClientClaude, Enabled: true, Scope: ScopeGlobal}})
+	if err != nil {
+		t.Fatalf("ScopeGlobal with empty projectRoot: %v", err)
+	}
+	if err := globalPlan.Apply(); err != nil {
+		t.Fatalf("globalPlan.Apply(): %v", err)
+	}
+	if err := globalPlan.Rollback(); err != nil {
+		t.Fatalf("globalPlan.Rollback(): %v", err)
+	}
+	if err := globalPlan.Rollback(); err != nil {
+		t.Fatalf("idempotent globalPlan.Rollback(): %v", err)
+	}
+	if globalOnly.SupportsScope(client.Claude, ScopeProject) {
+		t.Fatal("SupportsScope(Claude, ScopeProject) = true with empty projectRoot, want false")
+	}
+}
