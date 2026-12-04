@@ -96,7 +96,9 @@ func rollbackPlans(plans []*filePlan) error {
 			rollbackErrors = append(rollbackErrors, err)
 			continue
 		}
-		atomicfile.RemoveDirectories(plan.createdDirs)
+		if dirErr := atomicfile.RemoveDirectoriesStrict(plan.createdDirs); dirErr != nil {
+			rollbackErrors = append(rollbackErrors, dirErr)
+		}
 		plan.rolledBack = true
 	}
 	return errors.Join(rollbackErrors...)

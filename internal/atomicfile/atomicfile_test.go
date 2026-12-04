@@ -748,3 +748,49 @@ func TestResolveChainAndEvalChain(t *testing.T) {
 		t.Fatalf("EvalChain(dir-symlink) = (%q, %v), want (%q, [%q])", gotDirEval, gotDirHops, outsideDir, dirSymlink)
 	}
 }
+
+func TestRemoveDirectoriesStrict(t *testing.T) {
+	root := t.TempDir()
+
+	// Missing and non-empty directories are ignored cleanly.
+	nonEmpty := filepath.Join(root, "non-empty")
+	if err := os.MkdirAll(nonEmpty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepFile := filepath.Join(nonEmpty, "keep.txt")
+	if err := os.WriteFile(keepFile, []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyDir := filepath.Join(root, "empty", "nested")
+	created, err := EnsureParentDirectory(emptyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := append([]string{filepath.Join(root, "does-not-exist"), nonEmpty}, created...)
+	if err := RemoveDirectoriesStrict(paths); err != nil {
+		t.Fatalf("RemoveDirectoriesStrict(missing, non-empty, empty) = %v, want nil", err)
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("non-empty dir file removed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "empty")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty dir still exists: %v", err)
+	}
+
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		return
+	}
+	lockedParent := filepath.Join(root, "locked-parent")
+	childDir := filepath.Join(lockedParent, "child")
+	if err := os.MkdirAll(childDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockedParent, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedParent, 0o755) })
+
+	if err := RemoveDirectoriesStrict([]string{childDir}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("RemoveDirectoriesStrict(0555 parent) = %v, want permission error", err)
+	}
+}

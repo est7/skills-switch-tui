@@ -374,8 +374,11 @@ func (t *jsonHooksTarget) commit(write writeFunc) error {
 		mode = newHooksFileMode
 	}
 	if err := write(t.resolvedPath, t.result, mode); err != nil {
-		atomicfile.RemoveDirectories(created)
-		return fmt.Errorf("write hook config %s: %w", t.requestedPath, err)
+		writeErr := fmt.Errorf("write hook config %s: %w", t.requestedPath, err)
+		if dirErr := atomicfile.RemoveDirectoriesStrict(created); dirErr != nil {
+			writeErr = errors.Join(writeErr, dirErr)
+		}
+		return writeErr
 	}
 	t.createdDirs = created
 	t.writtenMode = atomicfile.NormalizePerm(mode)
@@ -395,7 +398,9 @@ func (t *jsonHooksTarget) rollback() error {
 	} else if err = os.Remove(t.resolvedPath); errors.Is(err, os.ErrNotExist) {
 		err = nil
 	}
-	atomicfile.RemoveDirectories(t.createdDirs)
+	if dirErr := atomicfile.RemoveDirectoriesStrict(t.createdDirs); dirErr != nil {
+		err = errors.Join(err, dirErr)
+	}
 	return err
 }
 

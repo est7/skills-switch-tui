@@ -2554,3 +2554,380 @@ func TestAliasedNonBatchClientR8B1(t *testing.T) {
 		}
 	})
 }
+
+// R9-B1: Reject any participating MCP config target whose requestedPath,
+// resolvedPath, or traversed symlink hops alias the MCP catalog file itself.
+func TestRejectsCatalogSelfAliasR9B1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+
+	server := Server{Name: "srv", Transport: TransportStdio, Command: "srv-bin"}
+	sharedCatalogJSON := "{\n  \"version\": 1,\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"srv-bin\"\n    }\n  }\n}\n"
+
+	t.Run("mcp.json and ~/.claude.json both symlink to same external file", func(t *testing.T) {
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		resourcesMCP := filepath.Join(root, "resources", "mcp")
+		for _, dir := range []string{project, home, resourcesMCP} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		externalFile := filepath.Join(root, "external-shared.json")
+		writeTestFile(t, externalFile, sharedCatalogJSON)
+
+		catalogPath := filepath.Join(resourcesMCP, "mcp.json")
+		if err := os.Symlink(externalFile, catalogPath); err != nil {
+			t.Fatal(err)
+		}
+		claudeGlobal := filepath.Join(home, ".claude.json")
+		if err := os.Symlink(externalFile, claudeGlobal); err != nil {
+			t.Fatal(err)
+		}
+
+		catalog, err := LoadCatalog(catalogPath)
+		if err != nil {
+			t.Fatalf("LoadCatalog: %v", err)
+		}
+		manager := NewManagerWithUserHome(project, home, catalog, client.DefaultRegistry())
+		if got := manager.CatalogPath(); got != catalogPath {
+			t.Fatalf("CatalogPath() = %q, want %q", got, catalogPath)
+		}
+
+		for _, enabled := range []bool{false, true} {
+			ops := []Operation{{Server: server.Name, Client: client.Claude, Scope: ScopeGlobal, Enabled: enabled}}
+			if _, err := manager.Prepare(ops); err == nil || !strings.Contains(err.Error(), "MCP catalog") {
+				t.Fatalf("Prepare(enabled=%v) error = %v, want MCP catalog self-alias error", enabled, err)
+			}
+			if err := manager.Apply(ops); err == nil || !strings.Contains(err.Error(), "MCP catalog") {
+				t.Fatalf("Apply(enabled=%v) error = %v, want MCP catalog self-alias error", enabled, err)
+			}
+			if got := readTestFile(t, externalFile); got != sharedCatalogJSON {
+				t.Fatalf("externalFile mutated (enabled=%v):\n%s", enabled, got)
+			}
+		}
+	})
+
+	t.Run("hardlink to catalog file rejected", func(t *testing.T) {
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		resourcesMCP := filepath.Join(root, "resources", "mcp")
+		for _, dir := range []string{project, home, resourcesMCP} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		catalogPath := filepath.Join(resourcesMCP, "mcp.json")
+		writeTestFile(t, catalogPath, sharedCatalogJSON)
+		claudeGlobal := filepath.Join(home, ".claude.json")
+		if err := os.Link(catalogPath, claudeGlobal); err != nil {
+			t.Fatal(err)
+		}
+		catalog, err := LoadCatalog(catalogPath)
+		if err != nil {
+			t.Fatalf("LoadCatalog: %v", err)
+		}
+		manager := NewManagerWithUserHome(project, home, catalog, client.DefaultRegistry())
+
+		if err := manager.Apply([]Operation{{Server: server.Name, Client: client.Claude, Scope: ScopeGlobal, Enabled: false}}); err == nil || !strings.Contains(err.Error(), "MCP catalog") {
+			t.Fatalf("Apply(hardlink disable) error = %v, want MCP catalog self-alias error", err)
+		}
+		if got := readTestFile(t, catalogPath); got != sharedCatalogJSON {
+			t.Fatalf("catalogPath mutated:\n%s", got)
+		}
+	})
+
+	t.Run("catalog and client config sharing symlinked parent dir is allowed", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		linkDir := filepath.Join(root, "link")
+		project := filepath.Join(root, "project")
+		for _, dir := range []string{realDir, project} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		catalogPath := filepath.Join(linkDir, "mcp.json")
+		writeTestFile(t, catalogPath, sharedCatalogJSON)
+		catalog, err := LoadCatalog(catalogPath)
+		if err != nil {
+			t.Fatalf("LoadCatalog: %v", err)
+		}
+		manager := NewManagerWithUserHome(project, linkDir, catalog, client.DefaultRegistry())
+		if err := manager.Apply([]Operation{{Server: server.Name, Client: client.Claude, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+			t.Fatalf("Apply(shared symlink parent dir) error = %v, want nil", err)
+		}
+	})
+
+	t.Run("repointing mcp.json to ~/.claude.json before Verify/Apply fails cleanly", func(t *testing.T) {
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		resourcesMCP := filepath.Join(root, "resources", "mcp")
+		for _, dir := range []string{project, home, resourcesMCP} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		catalogPath := filepath.Join(resourcesMCP, "mcp.json")
+		writeTestFile(t, catalogPath, sharedCatalogJSON)
+		claudeGlobal := filepath.Join(home, ".claude.json")
+		writeTestFile(t, claudeGlobal, sharedCatalogJSON)
+
+		catalog, err := LoadCatalog(catalogPath)
+		if err != nil {
+			t.Fatalf("LoadCatalog: %v", err)
+		}
+		manager := NewManagerWithUserHome(project, home, catalog, client.DefaultRegistry())
+		prepared, err := manager.Prepare([]Operation{{Server: server.Name, Client: client.Claude, Scope: ScopeGlobal, Enabled: false}})
+		if err != nil {
+			t.Fatalf("Prepare: %v", err)
+		}
+		if err := os.Remove(catalogPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(claudeGlobal, catalogPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "MCP catalog") {
+			t.Fatalf("Verify after catalog repoint = %v, want MCP catalog error", err)
+		}
+		if err := prepared.Apply(); err == nil || !strings.Contains(err.Error(), "MCP catalog") {
+			t.Fatalf("Apply after catalog repoint = %v, want MCP catalog error", err)
+		}
+		if got := readTestFile(t, claudeGlobal); got != sharedCatalogJSON {
+			t.Fatalf("claudeGlobal mutated after failed Apply:\n%s", got)
+		}
+	})
+}
+
+// R9-S1: TargetPathsForOps must expand reverse aliases on ScopeProject's
+// opposite-scope globalPath so beta.project=P, beta.global=G, alpha.project->G,
+// alpha.global=H includes H in the lock set.
+func TestTargetPathsForOpsReverseAliasClosureR9S1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+
+	alphaClient := client.ID("alpha")
+	betaClient := client.ID("beta")
+	registry, err := client.NewRegistry(map[client.ID]client.Definition{
+		alphaClient: {
+			ProjectMCPFile:   ".alpha.json",
+			ProjectMCPFormat: client.MCPClaudeJSON,
+			UserMCPFile:      ".alpha-global.json",
+			UserMCPFormat:    client.MCPClaudeJSON,
+		},
+		betaClient: {
+			ProjectMCPFile:   ".beta.json",
+			ProjectMCPFormat: client.MCPClaudeJSON,
+			UserMCPFile:      ".beta-global.json",
+			UserMCPFormat:    client.MCPClaudeJSON,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+
+	project := t.TempDir()
+	home := t.TempDir()
+	pathP := filepath.Join(project, ".beta.json")
+	pathG := filepath.Join(home, ".beta-global.json")
+	pathH := filepath.Join(home, ".alpha-global.json")
+	alphaProject := filepath.Join(project, ".alpha.json")
+
+	srvJSON := "{\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"srv-bin\"\n    }\n  }\n}\n"
+	writeTestFile(t, pathH, srvJSON)
+	if err := os.Symlink(pathG, alphaProject); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := NewManagerWithUserHome(project, home, Catalog{Servers: map[string]Server{
+		"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+	}}, registry)
+	ops := []Operation{{Server: "srv", Client: betaClient, Scope: ScopeProject, Enabled: true}}
+
+	lockPaths, err := manager.TargetPathsForOps(ops)
+	if err != nil {
+		t.Fatalf("TargetPathsForOps: %v", err)
+	}
+	wantSet := map[string]bool{
+		filepath.Clean(pathP): false,
+		filepath.Clean(pathG): false,
+		filepath.Clean(pathH): false,
+	}
+	for _, p := range lockPaths {
+		if _, ok := wantSet[p]; ok {
+			wantSet[p] = true
+		}
+	}
+	for want, found := range wantSet {
+		if !found {
+			t.Fatalf("TargetPathsForOps = %v, missing %s", lockPaths, want)
+		}
+	}
+
+	// Ensure Prepare records verifyOnly sentinel on reverse-aliased H and detects
+	// external creation/modification of H before Verify/Apply.
+	if err := os.Remove(pathH); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := manager.Prepare(ops)
+	if err != nil {
+		t.Fatalf("Prepare(beta project): %v", err)
+	}
+	writeTestFile(t, pathH, srvJSON)
+	if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "created or removed") {
+		t.Fatalf("Verify() after late H creation = %v, want created or removed", err)
+	}
+	if err := prepared.Apply(); err == nil || !strings.Contains(err.Error(), "created or removed") {
+		t.Fatalf("Apply() after late H creation = %v, want created or removed", err)
+	}
+	if _, statErr := os.Lstat(pathP); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("pathP created despite failed Verify: %v", statErr)
+	}
+}
+
+// R9-S3: verifyCatalog must catch server definition drift in mcp.json between
+// Prepare and Verify/Apply (e.g. during BeforeCommit) for both enable and disable.
+func TestVerifyCatalogDetectsDefinitionDriftR9S3(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		initial string
+		drifted string
+	}{
+		{
+			name:    "enable stdio command drift",
+			enabled: true,
+			initial: "{\n  \"version\": 1,\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"old-cmd\",\n      \"args\": [\"--one\"]\n    }\n  }\n}\n",
+			drifted: "{\n  \"version\": 1,\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"new-cmd\",\n      \"args\": [\"--one\"]\n    }\n  }\n}\n",
+		},
+		{
+			name:    "enable http url drift",
+			enabled: true,
+			initial: "{\n  \"version\": 1,\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"http\",\n      \"url\": \"https://old.example/mcp\"\n    }\n  }\n}\n",
+			drifted: "{\n  \"version\": 1,\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"http\",\n      \"url\": \"https://new.example/mcp\"\n    }\n  }\n}\n",
+		},
+		{
+			name:    "disable server definition drift",
+			enabled: false,
+			initial: "{\n  \"version\": 1,\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"old-cmd\"\n    }\n  }\n}\n",
+			drifted: "{\n  \"version\": 1,\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"new-cmd\"\n    }\n  }\n}\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			project := filepath.Join(root, "project")
+			home := filepath.Join(root, "home")
+			for _, dir := range []string{project, home} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			catalogPath := filepath.Join(root, "mcp.json")
+			writeTestFile(t, catalogPath, tc.initial)
+			catalog, err := LoadCatalog(catalogPath)
+			if err != nil {
+				t.Fatalf("LoadCatalog: %v", err)
+			}
+			manager := NewManagerWithUserHome(project, home, catalog, client.DefaultRegistry())
+
+			claudeGlobal := filepath.Join(home, ".claude.json")
+			if !tc.enabled {
+				if err := manager.Apply([]Operation{{Server: "srv", Client: client.Claude, Scope: ScopeGlobal, Enabled: true}}); err != nil {
+					t.Fatalf("setup enable: %v", err)
+				}
+			}
+			beforeClient, clientExisted := "", false
+			if data, err := os.ReadFile(claudeGlobal); err == nil {
+				beforeClient = string(data)
+				clientExisted = true
+			}
+
+			prepared, err := manager.Prepare([]Operation{{Server: "srv", Client: client.Claude, Scope: ScopeGlobal, Enabled: tc.enabled}})
+			if err != nil {
+				t.Fatalf("Prepare: %v", err)
+			}
+
+			// Mutate catalog definition before Verify/Apply (simulating BeforeCommit drift).
+			writeTestFile(t, catalogPath, tc.drifted)
+
+			if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "definition changed in catalog") {
+				t.Fatalf("Verify() error = %v, want catalog definition drift error", err)
+			}
+			if err := prepared.Apply(); err == nil || !strings.Contains(err.Error(), "definition changed in catalog") {
+				t.Fatalf("Apply() error = %v, want catalog definition drift error", err)
+			}
+
+			if clientExisted {
+				if got := readTestFile(t, claudeGlobal); got != beforeClient {
+					t.Fatalf("claudeGlobal mutated despite catalog drift:\ngot:\n%s\nwant:\n%s", got, beforeClient)
+				}
+			} else if _, statErr := os.Lstat(claudeGlobal); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("claudeGlobal created despite catalog drift: %v", statErr)
+			}
+		})
+	}
+}
+
+// R9-S5: MCP rollback and failed-write cleanup must surface directory removal
+// errors (such as EACCES when parent directory is 0o555).
+func TestMCPRollbackSurfacesDirectoryRemovalErrorR9S5(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("read-only directory permission test requires non-root Unix")
+	}
+
+	t.Run("rollback after Apply", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		})
+
+		prepared, err := manager.Prepare([]Operation{{Server: "srv", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}})
+		if err != nil {
+			t.Fatalf("Prepare: %v", err)
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+
+		if err := os.Chmod(home, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(home, 0o755) })
+
+		rbErr := prepared.Rollback()
+		if !errors.Is(rbErr, os.ErrPermission) {
+			t.Fatalf("Rollback() error = %v, want permission error from RemoveDirectoriesStrict", rbErr)
+		}
+	})
+
+	t.Run("failed write cleanup", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		})
+		writeSentinel := errors.New("injected codex write failure")
+		manager.writeFile = func(path string, data []byte, mode os.FileMode) error {
+			if err := os.Chmod(home, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			return writeSentinel
+		}
+		t.Cleanup(func() { _ = os.Chmod(home, 0o755) })
+
+		err := manager.Apply([]Operation{{Server: "srv", Client: client.Codex, Scope: ScopeGlobal, Enabled: true}})
+		if !errors.Is(err, writeSentinel) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Apply() error = %v, want both writeSentinel and permission error", err)
+		}
+	})
+}

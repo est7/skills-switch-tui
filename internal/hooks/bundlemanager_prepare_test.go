@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -496,4 +497,65 @@ fragments:
 	if _, err := InspectStates(f.home, f.resources, client.DefaultRegistry(), testProgram, []Bundle{claudeOnly}, allClients); err == nil {
 		t.Fatal("InspectStates on corrupt applicable Claude config = nil, want parse error")
 	}
+}
+
+// R9-S5: JSON hooks rollback and failed-write cleanup must surface non-NotExist,
+// non-NotEmpty directory removal errors (such as EACCES when parent is 0o555).
+func TestJSONHooksRollbackSurfacesDirectoryRemovalErrorR9S5(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("read-only directory permission test requires non-root Unix")
+	}
+
+	t.Run("rollback after Apply", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		codexDir := filepath.Dir(f.codex)
+		if err := os.RemoveAll(codexDir); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := f.manager()
+		prepared, _, err := manager.Prepare([]BundleOperation{{Bundle: "guard", Client: client.Codex, Enabled: true}})
+		if err != nil {
+			t.Fatalf("Prepare(): %v", err)
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatalf("Apply(): %v", err)
+		}
+
+		if err := os.Chmod(f.home, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(f.home, 0o755) })
+
+		rbErr := prepared.Rollback()
+		if !errors.Is(rbErr, os.ErrPermission) {
+			t.Fatalf("Rollback() error = %v, want permission error from RemoveDirectoriesStrict", rbErr)
+		}
+	})
+
+	t.Run("failed write cleanup", func(t *testing.T) {
+		f := newFourClientFixture(t)
+		codexDir := filepath.Dir(f.codex)
+		if err := os.RemoveAll(codexDir); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := f.manager()
+		writeSentinel := errors.New("injected codex write failure")
+		manager.writeFile = func(path string, data []byte, mode os.FileMode) error {
+			if path == f.codex {
+				if err := os.Chmod(f.home, 0o555); err != nil {
+					t.Fatal(err)
+				}
+				return writeSentinel
+			}
+			return os.WriteFile(path, data, mode)
+		}
+		t.Cleanup(func() { _ = os.Chmod(f.home, 0o755) })
+
+		_, err := manager.Apply([]BundleOperation{{Bundle: "guard", Client: client.Codex, Enabled: true}})
+		if !errors.Is(err, writeSentinel) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Apply() error = %v, want both writeSentinel and permission error", err)
+		}
+	})
 }

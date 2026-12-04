@@ -134,7 +134,17 @@ func EnsureParentDirectory(path string) ([]string, error) {
 // RemoveDirectories removes the directories EnsureParentDirectory created,
 // leaving any that are no longer empty.
 func RemoveDirectories(paths []string) {
+	_ = RemoveDirectoriesStrict(paths)
+}
+
+// RemoveDirectoriesStrict removes the directories EnsureParentDirectory created,
+// ignoring missing or non-empty directories, and returns any other removal error.
+func RemoveDirectoriesStrict(paths []string) error {
+	var errs []error
 	for _, path := range paths {
-		_ = os.Remove(path)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }

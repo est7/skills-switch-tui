@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -88,6 +89,11 @@ func NewManagerWithUserHome(projectRoot, userHome string, catalog Catalog, clien
 	}
 }
 
+// CatalogPath returns the MCP catalog file path configured on this Manager.
+func (m Manager) CatalogPath() string {
+	return m.catalog.Path
+}
+
 func oppositeScope(scope Scope) Scope {
 	if scope == ScopeGlobal {
 		return ScopeProject
@@ -142,6 +148,36 @@ func (m Manager) buildCanonicalScopeIndex() canonicalScopeIndex {
 		}
 	}
 	return index
+}
+
+// relatedDualScopeClients returns all clients whose dual-scope configurations
+// interact with an operation on (clientID, scope) at directCanonical. When
+// includeOpposite is true, the client's opposite-scope target canonical path is
+// expanded as well so reverse aliases on either scope are covered identically
+// by TargetPathsForOps (locking) and verifyPostMergeState (conflict checks).
+func (idx canonicalScopeIndex) relatedDualScopeClients(clientID client.ID, scope Scope, directCanonical string, includeOpposite bool) []client.ID {
+	seen := make(map[client.ID]struct{}, 4)
+	clients := make([]client.ID, 0, 4)
+	addClient := func(id client.ID) {
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		clients = append(clients, id)
+	}
+	addClient(clientID)
+	canons := []string{directCanonical}
+	if includeOpposite {
+		if opp, ok := idx.byClient[clientID][oppositeScope(scope)]; ok {
+			canons = append(canons, opp.canonical)
+		}
+	}
+	for _, canon := range canons {
+		for _, binding := range idx.byCanonical[canon] {
+			addClient(binding.clientID)
+		}
+	}
+	return clients
 }
 
 func normalizeScope(scope Scope) (Scope, error) {
@@ -382,14 +418,14 @@ type aliasInvariant struct {
 // filelock.WithExclusiveSet over the union of TargetPathsForOps before calling
 // Prepare -> Verify -> Apply, and call Rollback if a later subsystem fails.
 type PreparedApply struct {
-	plans          []*filePlan
-	committed      []*filePlan
-	aliases        []aliasInvariant
-	applied        bool
-	catalogPath    string
-	enabledServers []string
-	beforeWrite    func(string)
-	writeFile      func(string, []byte, os.FileMode) error
+	plans           []*filePlan
+	committed       []*filePlan
+	aliases         []aliasInvariant
+	applied         bool
+	catalogPath     string
+	expectedServers map[string]Server
+	beforeWrite     func(string)
+	writeFile       func(string, []byte, os.FileMode) error
 }
 
 // TargetPaths returns the deduplicated resolved paths targeted or modified by
@@ -421,17 +457,154 @@ func (p *PreparedApply) Changed() bool {
 	return false
 }
 
+func cloneServer(server Server) Server {
+	server.Args = append([]string(nil), server.Args...)
+	server.Env = cloneStrings(server.Env)
+	server.Headers = cloneStrings(server.Headers)
+	return server
+}
+
+func serversEqual(a, b Server) bool {
+	return a.Name == b.Name &&
+		a.Transport == b.Transport &&
+		a.Command == b.Command &&
+		a.CWD == b.CWD &&
+		a.URL == b.URL &&
+		slices.Equal(a.Args, b.Args) &&
+		maps.Equal(a.Env, b.Env) &&
+		maps.Equal(a.Headers, b.Headers)
+}
+
+type catalogAliasGuard struct {
+	catalogPath     string
+	resolved        string
+	canonical       string
+	parentCanonical string
+	baseName        string
+	stat            os.FileInfo
+	hasStat         bool
+	linkStat        os.FileInfo
+	hasLinkStat     bool
+}
+
+func newCatalogAliasGuard(catalogPath string) (*catalogAliasGuard, error) {
+	if catalogPath == "" {
+		return nil, nil
+	}
+	resolved, _, err := atomicfile.ResolveChain(catalogPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve MCP catalog %s: %w", catalogPath, err)
+	}
+	canonical, err := atomicfile.CanonicalPath(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize MCP catalog %s: %w", catalogPath, err)
+	}
+	var parentCanonical string
+	if parent, err := atomicfile.CanonicalPath(filepath.Dir(catalogPath)); err == nil {
+		parentCanonical = parent
+	}
+	stat, statErr := os.Stat(resolved)
+	linkStat, linkErr := os.Lstat(catalogPath)
+	return &catalogAliasGuard{
+		catalogPath:     catalogPath,
+		resolved:        resolved,
+		canonical:       canonical,
+		parentCanonical: parentCanonical,
+		baseName:        filepath.Base(catalogPath),
+		stat:            stat,
+		hasStat:         statErr == nil,
+		linkStat:        linkStat,
+		hasLinkStat:     linkErr == nil,
+	}, nil
+}
+
+func (g *catalogAliasGuard) matchesPath(candidate string) bool {
+	if g == nil {
+		return false
+	}
+	if canon, err := atomicfile.CanonicalPath(candidate); err == nil && canon == g.canonical {
+		return true
+	}
+	if g.parentCanonical != "" && filepath.Base(candidate) == g.baseName {
+		if parent, err := atomicfile.CanonicalPath(filepath.Dir(candidate)); err == nil && parent == g.parentCanonical {
+			return true
+		}
+	}
+	if g.hasStat {
+		if st, err := os.Stat(candidate); err == nil && os.SameFile(st, g.stat) {
+			return true
+		}
+	}
+	if g.hasLinkStat {
+		if lst, err := os.Lstat(candidate); err == nil && os.SameFile(lst, g.linkStat) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *catalogAliasGuard) checkTarget(targetPath string) error {
+	if g == nil || targetPath == "" {
+		return nil
+	}
+	resolved, hops, err := atomicfile.ResolveChain(targetPath)
+	if err != nil {
+		return fmt.Errorf("resolve MCP config %s: %w", targetPath, err)
+	}
+	if g.matchesPath(targetPath) {
+		return fmt.Errorf("MCP config %s aliases MCP catalog %s", targetPath, g.catalogPath)
+	}
+	if g.matchesPath(resolved) {
+		return fmt.Errorf("MCP config %s resolves to MCP catalog %s", targetPath, g.catalogPath)
+	}
+	for _, hop := range hops {
+		if g.matchesPath(hop) {
+			return fmt.Errorf("MCP config %s traverses MCP catalog %s via %s", targetPath, g.catalogPath, hop)
+		}
+	}
+	return nil
+}
+
 func (p *PreparedApply) verifyCatalog() error {
-	if p == nil || p.catalogPath == "" || len(p.enabledServers) == 0 {
+	if p == nil || p.catalogPath == "" {
+		return nil
+	}
+	if len(p.expectedServers) == 0 && len(p.plans) == 0 {
+		return nil
+	}
+	guard, err := newCatalogAliasGuard(p.catalogPath)
+	if err != nil {
+		return err
+	}
+	for _, plan := range p.plans {
+		for _, reqPath := range plan.requestedPaths {
+			if err := guard.checkTarget(reqPath); err != nil {
+				return err
+			}
+		}
+		if err := guard.checkTarget(plan.resolvedPath); err != nil {
+			return err
+		}
+	}
+	if len(p.expectedServers) == 0 {
 		return nil
 	}
 	liveCatalog, err := LoadCatalog(p.catalogPath)
 	if err != nil {
 		return err
 	}
-	for _, name := range p.enabledServers {
-		if _, ok := liveCatalog.Server(name); !ok {
+	names := make([]string, 0, len(p.expectedServers))
+	for name := range p.expectedServers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		liveServer, ok := liveCatalog.Server(name)
+		if !ok {
 			return fmt.Errorf("unknown MCP server %q", name)
+		}
+		if !serversEqual(liveServer, p.expectedServers[name]) {
+			return fmt.Errorf("MCP server %q definition changed in catalog %s during operation", name, p.catalogPath)
 		}
 	}
 	return nil
@@ -552,8 +725,11 @@ func (p *PreparedApply) Apply() error {
 			}
 		}
 		if err := writeFile(plan.resolvedPath, plan.result, mode); err != nil {
-			atomicfile.RemoveDirectories(created)
-			return p.failWithRollback(fmt.Errorf("write MCP config %s: %w", plan.requestedPath, err))
+			writeErr := fmt.Errorf("write MCP config %s: %w", plan.requestedPath, err)
+			if dirErr := atomicfile.RemoveDirectoriesStrict(created); dirErr != nil {
+				writeErr = errors.Join(writeErr, dirErr)
+			}
+			return p.failWithRollback(writeErr)
 		}
 		plan.writtenMode = atomicfile.NormalizePerm(mode)
 		p.committed = append(p.committed, plan)
@@ -598,20 +774,6 @@ func (m Manager) TargetPathsForOps(operations []Operation) ([]string, error) {
 		seen[clean] = struct{}{}
 		paths = append(paths, clean)
 	}
-	touchedCanonicals := make(map[string]struct{}, len(operations)*2)
-	touchedOrder := make([]string, 0, len(operations)*2)
-	addTouchedCanonical := func(path string) {
-		canon, err := atomicfile.CanonicalPath(path)
-		if err != nil {
-			return
-		}
-		if _, ok := touchedCanonicals[canon]; ok {
-			return
-		}
-		touchedCanonicals[canon] = struct{}{}
-		touchedOrder = append(touchedOrder, canon)
-	}
-
 	if m.catalog.Path != "" {
 		addPath(m.catalog.Path)
 	}
@@ -626,24 +788,20 @@ func (m Manager) TargetPathsForOps(operations []Operation) ([]string, error) {
 			return nil, err
 		}
 		addPath(path)
-		addTouchedCanonical(path)
-
-		if operation.Enabled && scope == ScopeGlobal && m.SupportsScope(operation.Client, ScopeProject) {
-			if projectPath, _, projErr := m.TargetFile(operation.Client, ScopeProject); projErr == nil {
-				addPath(projectPath)
-				addTouchedCanonical(projectPath)
+		if operation.Enabled && m.SupportsScope(operation.Client, oppositeScope(scope)) {
+			if oppPath, _, oppErr := m.TargetFile(operation.Client, oppositeScope(scope)); oppErr == nil {
+				addPath(oppPath)
 			}
 		}
-		if operation.Enabled && scope == ScopeProject && m.SupportsScope(operation.Client, ScopeGlobal) {
-			if globalPath, _, globalErr := m.TargetFile(operation.Client, ScopeGlobal); globalErr == nil {
-				addPath(globalPath)
-			}
+		canon, err := atomicfile.CanonicalPath(path)
+		if err != nil {
+			continue
 		}
-	}
-	for _, canon := range touchedOrder {
-		for _, binding := range index.byCanonical[canon] {
-			if opp, ok := index.byClient[binding.clientID][oppositeScope(binding.scope)]; ok {
-				addPath(opp.path)
+		for _, relatedClient := range index.relatedDualScopeClients(operation.Client, scope, canon, operation.Enabled) {
+			for _, s := range []Scope{ScopeProject, ScopeGlobal} {
+				if binding, ok := index.byClient[relatedClient][s]; ok {
+					addPath(binding.path)
+				}
 			}
 		}
 	}
@@ -729,15 +887,20 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 	})
 
 	liveCatalog := m.catalog
+	var catalogGuard *catalogAliasGuard
 	if m.catalog.Path != "" {
 		reloaded, err := LoadCatalog(m.catalog.Path)
 		if err != nil {
 			return nil, err
 		}
 		liveCatalog = reloaded
+		catalogGuard, err = newCatalogAliasGuard(m.catalog.Path)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	enabledSet := make(map[string]struct{})
+	expectedServers := make(map[string]Server)
 	plans := make(map[string]*filePlan)
 	explicitIntents := make(map[intentKey]*fileServerIntent, len(ordered))
 	appliedOps := make([]appliedOperation, 0, len(ordered))
@@ -759,8 +922,8 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		if !ok {
 			return nil, fmt.Errorf("unknown MCP server %q", operation.Server)
 		}
-		if operation.Enabled {
-			enabledSet[operation.Server] = struct{}{}
+		if _, recorded := expectedServers[operation.Server]; !recorded {
+			expectedServers[operation.Server] = cloneServer(server)
 		}
 		path, format, err := m.TargetFile(operation.Client, operation.Scope)
 		if err != nil {
@@ -775,7 +938,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		// enabling in project scope; actual mutual-exclusion conflict rejection
 		// is deferred to checkPostMergeMutualExclusion over the final plans.
 		if operation.Scope == ScopeProject && operation.Enabled && m.SupportsScope(operation.Client, ScopeGlobal) {
-			if err := m.checkGlobalMutualExclusion(operation, server, plans, addAlias); err != nil {
+			if err := m.checkGlobalMutualExclusion(operation, server, plans, addAlias, catalogGuard); err != nil {
 				return nil, err
 			}
 		}
@@ -784,7 +947,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		if err != nil {
 			return nil, err
 		}
-		plan, err := loadPlan(path, format, defaultMode, plans)
+		plan, err := loadPlan(path, format, defaultMode, plans, catalogGuard)
 		if err != nil {
 			return nil, err
 		}
@@ -839,7 +1002,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		for _, item := range appliedOps {
 			if item.operation.Scope == ScopeGlobal && item.operation.Enabled && m.SupportsScope(item.operation.Client, ScopeProject) {
 				item.plan.verifyOnly = true
-				conflict, err := m.planAutoPromotion(item.operation, item.server, plans, explicitIntents, index, addAlias)
+				conflict, err := m.planAutoPromotion(item.operation, item.server, plans, explicitIntents, index, addAlias, catalogGuard)
 				if err != nil {
 					return nil, err
 				}
@@ -850,7 +1013,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		}
 	}
 	if len(conflicts) == 0 {
-		postConflicts, err := m.verifyPostMergeState(appliedOps, explicitIntents, plans, index, addAlias)
+		postConflicts, err := m.verifyPostMergeState(appliedOps, explicitIntents, plans, index, addAlias, catalogGuard)
 		if err != nil {
 			return nil, err
 		}
@@ -879,19 +1042,13 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 		orderedPlans = append(orderedPlans, plan)
 	}
 
-	enabledServers := make([]string, 0, len(enabledSet))
-	for name := range enabledSet {
-		enabledServers = append(enabledServers, name)
-	}
-	sort.Strings(enabledServers)
-
 	prepared := &PreparedApply{
-		plans:          orderedPlans,
-		aliases:        aliases,
-		catalogPath:    m.catalog.Path,
-		enabledServers: enabledServers,
-		beforeWrite:    m.beforeWrite,
-		writeFile:      m.writeFile,
+		plans:           orderedPlans,
+		aliases:         aliases,
+		catalogPath:     m.catalog.Path,
+		expectedServers: expectedServers,
+		beforeWrite:     m.beforeWrite,
+		writeFile:       m.writeFile,
 	}
 	if err := prepared.Verify(); err != nil {
 		return nil, err
@@ -906,7 +1063,7 @@ type scopeTarget struct {
 	expected  map[string]any
 }
 
-func (m Manager) resolveDualScopeTargets(clientID client.ID, server Server, addAlias func(string, string, string)) (projectTarget, globalTarget scopeTarget, sameTarget, ok bool, err error) {
+func (m Manager) resolveDualScopeTargets(clientID client.ID, server Server, addAlias func(string, string, string), catalogGuard *catalogAliasGuard) (projectTarget, globalTarget scopeTarget, sameTarget, ok bool, err error) {
 	projectPath, projectFormat, err := m.TargetFile(clientID, ScopeProject)
 	if err != nil {
 		return scopeTarget{}, scopeTarget{}, false, false, nil
@@ -914,6 +1071,12 @@ func (m Manager) resolveDualScopeTargets(clientID client.ID, server Server, addA
 	globalPath, globalFormat, err := m.TargetFile(clientID, ScopeGlobal)
 	if err != nil {
 		return scopeTarget{}, scopeTarget{}, false, false, nil
+	}
+	if err := catalogGuard.checkTarget(projectPath); err != nil {
+		return scopeTarget{}, scopeTarget{}, false, false, err
+	}
+	if err := catalogGuard.checkTarget(globalPath); err != nil {
+		return scopeTarget{}, scopeTarget{}, false, false, err
 	}
 	projectExpected, err := projectDefinition(projectFormat, server)
 	if err != nil {
@@ -978,12 +1141,12 @@ type appliedOperation struct {
 	plan          *filePlan
 }
 
-func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) error {
-	_, glob, sameTarget, ok, err := m.resolveDualScopeTargets(operation.Client, server, addAlias)
+func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, plans map[string]*filePlan, addAlias func(string, string, string), catalogGuard *catalogAliasGuard) error {
+	_, glob, sameTarget, ok, err := m.resolveDualScopeTargets(operation.Client, server, addAlias, catalogGuard)
 	if err != nil || !ok || sameTarget {
 		return err
 	}
-	globalPlan, err := loadPlan(glob.path, glob.format, defaultGlobalFileMode, plans)
+	globalPlan, err := loadPlan(glob.path, glob.format, defaultGlobalFileMode, plans, catalogGuard)
 	if err != nil {
 		return err
 	}
@@ -997,6 +1160,7 @@ func (m Manager) verifyPostMergeState(
 	plans map[string]*filePlan,
 	index canonicalScopeIndex,
 	addAlias func(string, string, string),
+	catalogGuard *catalogAliasGuard,
 ) ([]Conflict, error) {
 	var conflicts []Conflict
 	checked := make(map[string]struct{}, len(appliedOps))
@@ -1009,7 +1173,7 @@ func (m Manager) verifyPostMergeState(
 			return nil
 		}
 		checked[pairKey] = struct{}{}
-		conflict, err := m.checkPostMergeMutualExclusion(clientID, server, plans, addAlias)
+		conflict, err := m.checkPostMergeMutualExclusion(clientID, server, plans, addAlias, catalogGuard)
 		if err != nil {
 			return err
 		}
@@ -1022,18 +1186,9 @@ func (m Manager) verifyPostMergeState(
 		if !item.operation.Enabled {
 			continue
 		}
-		if err := checkClientServer(item.operation.Client, item.server); err != nil {
-			return nil, err
-		}
-		canons := []string{item.plan.canonicalPath}
-		if b, ok := index.byClient[item.operation.Client][oppositeScope(item.operation.Scope)]; ok {
-			canons = append(canons, b.canonical)
-		}
-		for _, canon := range canons {
-			for _, binding := range index.byCanonical[canon] {
-				if err := checkClientServer(binding.clientID, item.server); err != nil {
-					return nil, err
-				}
+		for _, relatedClient := range index.relatedDualScopeClients(item.operation.Client, item.operation.Scope, item.plan.canonicalPath, true) {
+			if err := checkClientServer(relatedClient, item.server); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -1077,12 +1232,12 @@ func (m Manager) verifyPostMergeState(
 	return conflicts, nil
 }
 
-func (m Manager) checkPostMergeMutualExclusion(clientID client.ID, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) (*Conflict, error) {
-	proj, glob, sameTarget, ok, err := m.resolveDualScopeTargets(clientID, server, addAlias)
+func (m Manager) checkPostMergeMutualExclusion(clientID client.ID, server Server, plans map[string]*filePlan, addAlias func(string, string, string), catalogGuard *catalogAliasGuard) (*Conflict, error) {
+	proj, glob, sameTarget, ok, err := m.resolveDualScopeTargets(clientID, server, addAlias, catalogGuard)
 	if err != nil || !ok || sameTarget {
 		return nil, err
 	}
-	globalPlan, err := loadPlan(glob.path, glob.format, defaultGlobalFileMode, plans)
+	globalPlan, err := loadPlan(glob.path, glob.format, defaultGlobalFileMode, plans, catalogGuard)
 	if err != nil {
 		return nil, err
 	}
@@ -1095,7 +1250,7 @@ func (m Manager) checkPostMergeMutualExclusion(clientID client.ID, server Server
 	if err != nil {
 		return nil, err
 	}
-	projectPlan, err := loadPlan(proj.path, proj.format, projectDefaultMode, plans)
+	projectPlan, err := loadPlan(proj.path, proj.format, projectDefaultMode, plans, catalogGuard)
 	if err != nil {
 		return nil, err
 	}
@@ -1117,8 +1272,9 @@ func (m Manager) planAutoPromotion(
 	explicitIntents map[intentKey]*fileServerIntent,
 	index canonicalScopeIndex,
 	addAlias func(string, string, string),
+	catalogGuard *catalogAliasGuard,
 ) (*Conflict, error) {
-	proj, _, sameTarget, ok, err := m.resolveDualScopeTargets(operation.Client, server, addAlias)
+	proj, _, sameTarget, ok, err := m.resolveDualScopeTargets(operation.Client, server, addAlias, catalogGuard)
 	if err != nil || !ok || sameTarget {
 		return nil, err
 	}
@@ -1126,7 +1282,7 @@ func (m Manager) planAutoPromotion(
 	if err != nil {
 		return nil, err
 	}
-	projectPlan, err := loadPlan(proj.path, proj.format, defaultMode, plans)
+	projectPlan, err := loadPlan(proj.path, proj.format, defaultMode, plans, catalogGuard)
 	if err != nil {
 		return nil, err
 	}
@@ -1156,7 +1312,10 @@ func (m Manager) planAutoPromotion(
 	return nil, nil
 }
 
-func loadPlan(path string, format client.MCPFormat, defaultMode os.FileMode, existing map[string]*filePlan) (*filePlan, error) {
+func loadPlan(path string, format client.MCPFormat, defaultMode os.FileMode, existing map[string]*filePlan, catalogGuard *catalogAliasGuard) (*filePlan, error) {
+	if err := catalogGuard.checkTarget(path); err != nil {
+		return nil, err
+	}
 	resolved, err := atomicfile.Resolve(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve MCP config %s: %w", path, err)
