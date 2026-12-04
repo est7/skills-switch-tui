@@ -1065,6 +1065,7 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 	if len(conflicts) > 0 {
 		return nil, &ConflictError{Conflicts: conflicts}
 	}
+	m.recordCanonicalPlanAliases(plans, index, addAlias)
 
 	planOrder := make([]string, 0, len(plans))
 	for key := range plans {
@@ -1195,6 +1196,44 @@ func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, 
 	}
 	globalPlan.verifyOnly = true
 	return nil
+}
+
+func (m Manager) recordCanonicalPlanAliases(plans map[string]*filePlan, index canonicalScopeIndex, addAlias func(string, string, string)) {
+	keys := make([]string, 0, len(plans))
+	for key, plan := range plans {
+		if plan.targeted || plan.changed {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		plan := plans[key]
+		bindings := index.byCanonical[plan.canonicalPath]
+		if len(bindings) < 2 {
+			continue
+		}
+		byClient := make(map[client.ID]map[Scope]clientScopeBinding, len(bindings))
+		for _, binding := range bindings {
+			if byClient[binding.clientID] == nil {
+				byClient[binding.clientID] = make(map[Scope]clientScopeBinding, 2)
+			}
+			byClient[binding.clientID][binding.scope] = binding
+		}
+		for _, binding := range bindings {
+			if scopes := byClient[binding.clientID]; len(scopes) == 2 && binding.scope == ScopeProject {
+				addAlias(scopes[ScopeProject].path, scopes[ScopeGlobal].path, plan.canonicalPath)
+			}
+		}
+		for _, binding := range bindings {
+			if slices.Contains(plan.requestedPaths, binding.path) {
+				continue
+			}
+			if scopes := byClient[binding.clientID]; len(scopes) == 2 {
+				continue
+			}
+			addAlias(plan.requestedPath, binding.path, plan.canonicalPath)
+		}
+	}
 }
 
 func (m Manager) verifyPostMergeState(

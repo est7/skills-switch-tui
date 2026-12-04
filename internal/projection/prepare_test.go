@@ -1203,3 +1203,318 @@ func TestPlanDetectsParentSymlinkSwapBeforeVerifyAndApplyR11S2(t *testing.T) {
 		assertLinkTarget(t, replacementSlot, skill.Path)
 	})
 }
+
+// R12-B1: Rollback must verify each slot's parentBaseline (and each created
+// directory's parent identity) before inspecting or mutating slots or created
+// directories, refusing with *ConflictError if the parent symlink swapped.
+func TestPreparedApplyRollbackRejectsParentSymlinkSwapR12B1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("swapped ~/.claude from A to B preserves pre-existing B/skills/rtk and refuses rollback", func(t *testing.T) {
+		_, _, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		base := t.TempDir()
+		dirA := filepath.Join(base, "A")
+		dirB := filepath.Join(base, "B")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dirB, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		preExistingB := filepath.Join(dirB, "skills", "rtk")
+		if err := os.Symlink(skill.Path, preExistingB); err != nil {
+			t.Fatal(err)
+		}
+
+		claudeRoot := filepath.Join(userHome, ".claude")
+		if err := os.Symlink(dirA, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		prepared, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatalf("Apply(): %v", err)
+		}
+		slotA := filepath.Join(dirA, "skills", "rtk")
+		assertLinkTarget(t, slotA, skill.Path)
+
+		// Swap ~/.claude -> B before Rollback().
+		if err := os.Remove(claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirB, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		rbErr := prepared.Rollback()
+		var conflict *ConflictError
+		if !errors.As(rbErr, &conflict) {
+			t.Fatalf("Rollback() after parent symlink swap = %v, want *ConflictError", rbErr)
+		}
+		assertLinkTarget(t, preExistingB, skill.Path)
+		assertLinkTarget(t, slotA, skill.Path)
+	})
+
+	t.Run("swapped ~/.claude from A to empty B/skills does not delete B/skills during cleanupCreatedDirs", func(t *testing.T) {
+		_, _, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		base := t.TempDir()
+		dirA := filepath.Join(base, "A")
+		dirB := filepath.Join(base, "B")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirBSkills := filepath.Join(dirB, "skills")
+		if err := os.MkdirAll(dirBSkills, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		claudeRoot := filepath.Join(userHome, ".claude")
+		if err := os.Symlink(dirA, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		prepared, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatalf("Apply(): %v", err)
+		}
+
+		if err := os.Remove(claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirB, claudeRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		rbErr := prepared.Rollback()
+		var conflict *ConflictError
+		if !errors.As(rbErr, &conflict) {
+			t.Fatalf("Rollback() after parent symlink swap = %v, want *ConflictError", rbErr)
+		}
+		info, statErr := os.Lstat(dirBSkills)
+		if statErr != nil || !info.IsDir() {
+			t.Fatalf("empty B/skills was unexpectedly removed or altered: info=%v, err=%v", info, statErr)
+		}
+	})
+
+	t.Run("swapped project parent during copy-disable rollback preserves stash and refuses", func(t *testing.T) {
+		_, projectRoot, _, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		base := t.TempDir()
+		dirA := filepath.Join(base, "A")
+		dirB := filepath.Join(base, "B")
+		for _, dir := range []string{filepath.Join(dirA, "skills"), filepath.Join(dirB, "skills")} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		agentsRoot := filepath.Join(projectRoot, ".agents")
+		if err := os.Symlink(dirA, agentsRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := manager.Apply([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientAgy,
+			Enabled: true,
+			Scope:   ScopeProject,
+		}}); err != nil {
+			t.Fatalf("setup Apply(): %v", err)
+		}
+
+		preparedDisable, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientAgy,
+			Enabled: false,
+			Scope:   ScopeProject,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(disable): %v", err)
+		}
+		if err := preparedDisable.Apply(); err != nil {
+			t.Fatalf("Apply(disable): %v", err)
+		}
+		assertHasStashEntry(t, filepath.Join(dirA, "skills"))
+
+		if err := os.Remove(agentsRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirB, agentsRoot); err != nil {
+			t.Fatal(err)
+		}
+
+		rbErr := preparedDisable.Rollback()
+		var conflict *ConflictError
+		if !errors.As(rbErr, &conflict) {
+			t.Fatalf("Rollback(disable) after parent symlink swap = %v, want *ConflictError", rbErr)
+		}
+		assertHasStashEntry(t, filepath.Join(dirA, "skills"))
+		assertMissing(t, filepath.Join(dirB, "skills", "rtk"))
+	})
+}
+
+// R12-S1: Global Skill enable relies on absent project slots remaining absent
+// under their preflight parentBaseline through Verify and Apply.
+func TestGlobalAutoPromotionVerifiesAbsentProjectSlotParentR12S1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("swapped <proj>/.claude from dirA to dirB with existing link fails Verify and Apply", func(t *testing.T) {
+		_, projectRoot, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		base := t.TempDir()
+		dirA := filepath.Join(base, "dirA")
+		dirB := filepath.Join(base, "dirB")
+		if err := os.MkdirAll(dirA, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dirB, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(skill.Path, filepath.Join(dirB, "skills", "rtk")); err != nil {
+			t.Fatal(err)
+		}
+		projClaude := filepath.Join(projectRoot, ".claude")
+		if err := os.Symlink(dirA, projClaude); err != nil {
+			t.Fatal(err)
+		}
+
+		prepared, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+
+		if err := os.Remove(projClaude); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dirB, projClaude); err != nil {
+			t.Fatal(err)
+		}
+
+		verifyErr := prepared.Verify()
+		var verifyConflict *ConflictError
+		if !errors.As(verifyErr, &verifyConflict) {
+			t.Fatalf("Verify() after project parent swap = %v, want *ConflictError", verifyErr)
+		}
+
+		applyErr := prepared.Apply()
+		var applyConflict *ConflictError
+		if !errors.As(applyErr, &applyConflict) {
+			t.Fatalf("Apply() after project parent swap = %v, want *ConflictError", applyErr)
+		}
+		assertMissing(t, filepath.Join(userHome, ".claude", "skills", "rtk"))
+	})
+
+	t.Run("swapped <proj>/.claude between Verify and Apply fails Apply with zero global writes", func(t *testing.T) {
+		_, projectRoot, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		base := t.TempDir()
+		dirA := filepath.Join(base, "dirA")
+		dirB := filepath.Join(base, "dirB")
+		if err := os.MkdirAll(filepath.Join(dirA, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dirB, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(skill.Path, filepath.Join(dirB, "skills", "rtk")); err != nil {
+			t.Fatal(err)
+		}
+		projClaude := filepath.Join(projectRoot, ".claude")
+		if err := os.Symlink(dirA, projClaude); err != nil {
+			t.Fatal(err)
+		}
+
+		prepared, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+		if err := prepared.Verify(); err != nil {
+			t.Fatalf("Verify() before swap: %v", err)
+		}
+
+		prepared.beforeApply = func(slotChange) error {
+			if err := os.Remove(projClaude); err != nil {
+				return err
+			}
+			return os.Symlink(dirB, projClaude)
+		}
+
+		applyErr := prepared.Apply()
+		var applyConflict *ConflictError
+		if !errors.As(applyErr, &applyConflict) {
+			t.Fatalf("Apply() after late project parent swap = %v, want *ConflictError", applyErr)
+		}
+		assertMissing(t, filepath.Join(userHome, ".claude", "skills", "rtk"))
+	})
+
+	t.Run("project slot populated between Plan and Verify fails with ConflictError", func(t *testing.T) {
+		_, projectRoot, userHome, loaded, manager := setupCopyTestCatalog(t, "rtk")
+		skill := loaded.Sources[0].Skills[0]
+
+		prepared, err := manager.Plan([]Operation{{
+			Skills:  []catalog.Skill{skill},
+			Client:  catalog.ClientClaude,
+			Enabled: true,
+			Scope:   ScopeGlobal,
+		}})
+		if err != nil {
+			t.Fatalf("Plan(): %v", err)
+		}
+
+		projSkills := filepath.Join(projectRoot, ".claude", "skills")
+		if err := os.MkdirAll(projSkills, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(skill.Path, filepath.Join(projSkills, "rtk")); err != nil {
+			t.Fatal(err)
+		}
+
+		verifyErr := prepared.Verify()
+		var verifyConflict *ConflictError
+		if !errors.As(verifyErr, &verifyConflict) {
+			t.Fatalf("Verify() after project slot materialized = %v, want *ConflictError", verifyErr)
+		}
+		applyErr := prepared.Apply()
+		var applyConflict *ConflictError
+		if !errors.As(applyErr, &applyConflict) {
+			t.Fatalf("Apply() after project slot materialized = %v, want *ConflictError", applyErr)
+		}
+		assertMissing(t, filepath.Join(userHome, ".claude", "skills", "rtk"))
+	})
+}

@@ -1022,11 +1022,15 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 	sort.Strings(paths)
 
 	changes := make([]slotChange, 0, len(paths))
+	absentSlotChecks := make([]absentSlotCheck, 0)
 	for _, path := range paths {
 		intent := intents[path]
-		planned, intentConflicts := m.planSlotIntent(intent)
+		planned, absentCheck, intentConflicts := m.planSlotIntent(intent)
 		if planned != nil {
 			changes = append(changes, *planned)
+		}
+		if absentCheck != nil {
+			absentSlotChecks = append(absentSlotChecks, *absentCheck)
 		}
 		conflicts = append(conflicts, intentConflicts...)
 	}
@@ -1046,11 +1050,12 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 		changes:          changes,
 		targetPaths:      targetPaths,
 		globalLockChecks: globalLockChecks,
+		absentSlotChecks: absentSlotChecks,
 		enableSources:    enableSources,
 	}, nil
 }
 
-func (m Manager) planSlotIntent(intent *slotIntent) (*slotChange, []Conflict) {
+func (m Manager) planSlotIntent(intent *slotIntent) (*slotChange, *absentSlotCheck, []Conflict) {
 	if intent.hasEnable && intent.hasDisable {
 		cleanEnable := canonicalPath(intent.enableSkill.Path)
 		if _, sameSkill := intent.disableSkills[cleanEnable]; sameSkill {
@@ -1060,14 +1065,14 @@ func (m Manager) planSlotIntent(intent *slotIntent) (*slotChange, []Conflict) {
 			if intent.enableMode == client.SkillModeSymlink && !intent.removeSymlink {
 				intent.downgradeToSymlink = true
 			} else {
-				return nil, []Conflict{{Path: intent.path, Reason: "operation requests both enabled and disabled on shared path"}}
+				return nil, nil, []Conflict{{Path: intent.path, Reason: "operation requests both enabled and disabled on shared path"}}
 			}
 		}
 	}
 
 	entry, err := inspectEntry(intent.path)
 	if err != nil {
-		return nil, []Conflict{{Path: intent.path, Reason: err.Error()}}
+		return nil, nil, []Conflict{{Path: intent.path, Reason: err.Error()}}
 	}
 
 	var (
@@ -1079,15 +1084,25 @@ func (m Manager) planSlotIntent(intent *slotIntent) (*slotChange, []Conflict) {
 	} else {
 		change, conflicts = m.planDisableSlot(intent, entry)
 	}
-	if len(conflicts) > 0 || change == nil {
-		return change, conflicts
+	if len(conflicts) > 0 {
+		return change, nil, conflicts
+	}
+	if change == nil {
+		if !intent.hasEnable && intent.retireForPromo && entry.kind == entryAbsent {
+			parentBaseline, err := captureSlotParentBaseline(intent.path)
+			if err != nil {
+				return nil, nil, []Conflict{{Path: intent.path, Reason: err.Error()}}
+			}
+			return nil, &absentSlotCheck{path: intent.path, parentBaseline: parentBaseline}, nil
+		}
+		return nil, nil, nil
 	}
 	parentBaseline, err := captureSlotParentBaseline(change.path)
 	if err != nil {
-		return nil, []Conflict{{Path: intent.path, Reason: err.Error()}}
+		return nil, nil, []Conflict{{Path: intent.path, Reason: err.Error()}}
 	}
 	change.parentBaseline = parentBaseline
-	return change, nil
+	return change, nil, nil
 }
 
 func (m Manager) planEnableSlot(intent *slotIntent, entry inspectedEntry) (*slotChange, []Conflict) {

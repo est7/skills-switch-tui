@@ -3208,3 +3208,189 @@ func TestReadOnlyTargetPathsIncludesAliasedScopeEndpointsR11B1(t *testing.T) {
 		}
 	})
 }
+
+// R12-B2: Prepare on !operation.Enabled (disable) must also discover canonical
+// aliases so ReadOnlyTargetPaths exposes aliased opposite-scope / shared
+// endpoints and Verify rejects alias drift on disable as well as enable.
+func TestReadOnlyTargetPathsExposesAliasesOnDisableR12B2(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+
+	t.Run("ScopeProject disable exposes aliased globalPath ~/.claude.json", func(t *testing.T) {
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		for _, dir := range []string{project, home} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		projectCfg := filepath.Join(project, ".mcp.json")
+		writeTestFile(t, projectCfg, "{\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"srv-bin\"\n    },\n    \"other\": {\n      \"type\": \"stdio\",\n      \"command\": \"other-bin\"\n    }\n  }\n}\n")
+		globalCfg := filepath.Join(home, ".claude.json")
+		if err := os.Symlink(projectCfg, globalCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		})
+		prepared, err := manager.Prepare([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeProject,
+			Enabled: false,
+		}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeProject disable on aliased config): %v", err)
+		}
+
+		wantResolved, err := atomicfile.Resolve(projectCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := prepared.TargetPaths(); len(got) != 1 || got[0] != wantResolved {
+			t.Fatalf("TargetPaths() = %v, want [%q]", got, wantResolved)
+		}
+
+		gotReadOnly := prepared.ReadOnlyTargetPaths()
+		if !slices.Contains(gotReadOnly, globalCfg) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, missing aliased globalPath %q", gotReadOnly, globalCfg)
+		}
+		if slices.Contains(gotReadOnly, wantResolved) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, must not overlap TargetPaths() %q", gotReadOnly, wantResolved)
+		}
+		seen := make(map[string]struct{}, len(gotReadOnly))
+		for _, p := range gotReadOnly {
+			if _, dup := seen[p]; dup {
+				t.Fatalf("ReadOnlyTargetPaths() = %v contains duplicate %q", gotReadOnly, p)
+			}
+			seen[p] = struct{}{}
+		}
+
+		// Verify detects alias drift on disable too.
+		otherCfg := filepath.Join(home, "other.json")
+		writeTestFile(t, otherCfg, "{}\n")
+		if err := os.Remove(globalCfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(otherCfg, globalCfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepared.Verify(); err == nil || !strings.Contains(err.Error(), "alias changed") {
+			t.Fatalf("Verify() after alias drift on disable = %v, want alias changed error", err)
+		}
+	})
+
+	t.Run("ScopeProject no-op disable still exposes aliased globalPath", func(t *testing.T) {
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		for _, dir := range []string{project, home} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		projectCfg := filepath.Join(project, ".mcp.json")
+		writeTestFile(t, projectCfg, "{}\n")
+		globalCfg := filepath.Join(home, ".claude.json")
+		if err := os.Symlink(projectCfg, globalCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		})
+		prepared, err := manager.Prepare([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeProject,
+			Enabled: false,
+		}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeProject no-op disable): %v", err)
+		}
+		if got := prepared.ReadOnlyTargetPaths(); !slices.Contains(got, globalCfg) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, missing aliased globalPath %q", got, globalCfg)
+		}
+	})
+
+	t.Run("ScopeGlobal disable exposes aliased projectPath", func(t *testing.T) {
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		for _, dir := range []string{project, home} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		globalCfg := filepath.Join(home, ".claude.json")
+		writeTestFile(t, globalCfg, "{\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"srv-bin\"\n    }\n  }\n}\n")
+		projectCfg := filepath.Join(project, ".mcp.json")
+		if err := os.Symlink(globalCfg, projectCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		})
+		prepared, err := manager.Prepare([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeGlobal,
+			Enabled: false,
+		}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeGlobal disable): %v", err)
+		}
+		if got := prepared.ReadOnlyTargetPaths(); !slices.Contains(got, projectCfg) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, missing aliased projectPath %q", got, projectCfg)
+		}
+	})
+
+	t.Run("ScopeProject disable exposes cross-client global-only aliased endpoint", func(t *testing.T) {
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		for _, dir := range []string{project, home} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		projectCfg := filepath.Join(project, ".mcp.json")
+		writeTestFile(t, projectCfg, "{\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"srv-bin\"\n    }\n  }\n}\n")
+
+		peerGlobalCfg := filepath.Join(home, ".peer.json")
+		if err := os.Symlink(projectCfg, peerGlobalCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"peer": {
+				UserMCPFile:   ".peer.json",
+				UserMCPFormat: client.MCPClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		catalog := Catalog{Servers: map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		}}
+		manager := NewManagerWithUserHome(project, home, catalog, registry)
+
+		prepared, err := manager.Prepare([]Operation{{
+			Server:  "srv",
+			Client:  client.Claude,
+			Scope:   ScopeProject,
+			Enabled: false,
+		}})
+		if err != nil {
+			t.Fatalf("Prepare(ScopeProject disable with cross-client alias): %v", err)
+		}
+		if got := prepared.ReadOnlyTargetPaths(); !slices.Contains(got, peerGlobalCfg) {
+			t.Fatalf("ReadOnlyTargetPaths() = %v, missing cross-client aliased %q", got, peerGlobalCfg)
+		}
+	})
+}

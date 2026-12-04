@@ -17,6 +17,11 @@ type globalLockCheck struct {
 	skill catalog.Skill
 }
 
+type absentSlotCheck struct {
+	path           string
+	parentBaseline *slotParentBaseline
+}
+
 // PreparedApply is a validated, lock-free two-phase skill projection plan.
 // Callers own any inter-process locking (such as filelock.WithExclusiveSet
 // over TargetPaths); Verify, Apply, Rollback, and Finalize guard against
@@ -26,6 +31,7 @@ type PreparedApply struct {
 	changes          []slotChange
 	targetPaths      []string
 	globalLockChecks []globalLockCheck
+	absentSlotChecks []absentSlotCheck
 	enableSources    []string
 	beforeApply      func(slotChange) error
 	applied          *appliedTransaction
@@ -127,10 +133,38 @@ func (p *PreparedApply) Verify() error {
 			return &ConflictError{Conflicts: []Conflict{{Path: check.path, Reason: err.Error()}}}
 		}
 	}
+	if err := p.verifyAbsentSlotChecks(); err != nil {
+		return err
+	}
 	for _, next := range p.changes {
 		if err := validateSlotChange(next); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (p *PreparedApply) verifyAbsentSlotChecks() error {
+	for _, check := range p.absentSlotChecks {
+		if err := verifyAbsentSlotCheck(check); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyAbsentSlotCheck(check absentSlotCheck) error {
+	if check.parentBaseline != nil {
+		if err := verifySlotParentBaseline(check.path, check.parentBaseline); err != nil {
+			return &ConflictError{Conflicts: []Conflict{{Path: check.path, Reason: err.Error()}}}
+		}
+	}
+	actual, err := inspectEntry(check.path)
+	if err != nil {
+		return &ConflictError{Conflicts: []Conflict{{Path: check.path, Reason: "inspect after preflight: " + err.Error()}}}
+	}
+	if actual.kind != entryAbsent {
+		return &ConflictError{Conflicts: []Conflict{{Path: check.path, Reason: "project slot changed after preflight"}}}
 	}
 	return nil
 }
@@ -154,7 +188,7 @@ func (p *PreparedApply) Apply() error {
 	if err := p.Verify(); err != nil {
 		return err
 	}
-	applied, err := executeSlotChangesWithHook(p.changes, true, p.beforeApply)
+	applied, err := executeSlotChangesWithChecks(p.changes, true, p.beforeApply, p.verifyAbsentSlotChecks)
 	if err != nil {
 		return err
 	}
@@ -229,9 +263,15 @@ type executedSlotChange struct {
 	stashPath   string
 }
 
+type createdDir struct {
+	path           string
+	dirInfo        os.FileInfo
+	parentBaseline *slotParentBaseline
+}
+
 type appliedTransaction struct {
 	changes            []executedSlotChange
-	createdDirectories []string
+	createdDirectories []createdDir
 	committed          bool
 	restored           bool
 }
@@ -252,7 +292,9 @@ func (a *appliedTransaction) Restore() error {
 			a.changes[index].stashPath = ""
 		}
 	}
-	cleanupCreatedDirs(a.createdDirectories)
+	if err := cleanupCreatedDirs(a.createdDirectories); err != nil {
+		rollbackErrors = append(rollbackErrors, err)
+	}
 	return errors.Join(rollbackErrors...)
 }
 
@@ -275,15 +317,19 @@ func (a *appliedTransaction) Commit() error {
 }
 
 func executeSlotChanges(changes []slotChange, keepStashes bool) (*appliedTransaction, error) {
-	return executeSlotChangesWithHook(changes, keepStashes, nil)
+	return executeSlotChangesWithChecks(changes, keepStashes, nil, nil)
 }
 
 func executeSlotChangesWithHook(changes []slotChange, keepStashes bool, beforeApply func(slotChange) error) (*appliedTransaction, error) {
+	return executeSlotChangesWithChecks(changes, keepStashes, beforeApply, nil)
+}
+
+func executeSlotChangesWithChecks(changes []slotChange, keepStashes bool, beforeApply func(slotChange) error, verifyBeforeMutate func() error) (*appliedTransaction, error) {
 	if len(changes) == 0 {
 		return &appliedTransaction{}, nil
 	}
 	executed := make([]executedSlotChange, 0, len(changes))
-	createdDirs := make([]string, 0)
+	createdDirs := make([]createdDir, 0)
 	fail := func(applyErr error) (*appliedTransaction, error) {
 		var rollbackErrors []error
 		for index := len(executed) - 1; index >= 0; index-- {
@@ -296,7 +342,9 @@ func executeSlotChangesWithHook(changes []slotChange, keepStashes bool, beforeAp
 				executed[index].stashPath = ""
 			}
 		}
-		cleanupCreatedDirs(createdDirs)
+		if err := cleanupCreatedDirs(createdDirs); err != nil {
+			rollbackErrors = append(rollbackErrors, err)
+		}
 		if len(rollbackErrors) == 0 {
 			return nil, applyErr
 		}
@@ -306,6 +354,11 @@ func executeSlotChangesWithHook(changes []slotChange, keepStashes bool, beforeAp
 	for _, next := range changes {
 		if beforeApply != nil {
 			if err := beforeApply(next); err != nil {
+				return fail(err)
+			}
+		}
+		if verifyBeforeMutate != nil {
+			if err := verifyBeforeMutate(); err != nil {
 				return fail(err)
 			}
 		}
@@ -321,6 +374,13 @@ func executeSlotChangesWithHook(changes []slotChange, keepStashes bool, beforeAp
 			if err := validateSlotChange(next); err != nil {
 				return fail(err)
 			}
+			// Now that filepath.Dir(next.path) exists, refresh the parent
+			// baseline so rollback also pins the newly created directory inode.
+			appliedBaseline, err := captureSlotParentBaseline(next.path)
+			if err != nil {
+				return fail(&ConflictError{Conflicts: []Conflict{{Path: next.path, Reason: err.Error()}}})
+			}
+			next.parentBaseline = appliedBaseline
 		}
 		record, err := applySlotChange(next)
 		if err != nil {
@@ -528,7 +588,12 @@ func applySlotChange(next slotChange) (executedSlotChange, error) {
 			return executedSlotChange{}, fmt.Errorf("apply skill projection change %s: %w", next.path, err)
 		}
 	case slotCopy:
-		stash, err := reserveStashPath(filepath.Dir(next.path))
+		resolvedParent, err := atomicfile.EvalPath(filepath.Dir(next.path))
+		if err != nil {
+			cleanupStaged()
+			return executedSlotChange{}, fmt.Errorf("apply skill projection change %s: %w", next.path, err)
+		}
+		stash, err := reserveStashPath(resolvedParent)
 		if err != nil {
 			cleanupStaged()
 			return executedSlotChange{}, fmt.Errorf("apply skill projection change %s: %w", next.path, err)
@@ -559,6 +624,14 @@ func applySlotChange(next slotChange) (executedSlotChange, error) {
 
 	// Local recovery when installing the replacement failed after removing/stashing expected.
 	cleanupStaged()
+	if next.parentBaseline != nil {
+		if err := verifySlotParentBaseline(next.path, next.parentBaseline); err != nil {
+			return executedSlotChange{}, errors.Join(
+				fmt.Errorf("apply skill projection change %s: %w", next.path, installErr),
+				&ConflictError{Conflicts: []Conflict{{Path: next.path, Reason: err.Error()}}},
+			)
+		}
+	}
 	restoreErr := restoreOriginalSlot(next.path, next.expected, record.stashPath)
 	if restoreErr != nil {
 		return executedSlotChange{}, errors.Join(
@@ -571,6 +644,11 @@ func applySlotChange(next slotChange) (executedSlotChange, error) {
 
 func rollbackExecutedChange(record *executedSlotChange, useStash bool) error {
 	next := record.change
+	if next.parentBaseline != nil {
+		if err := verifySlotParentBaseline(next.path, next.parentBaseline); err != nil {
+			return &ConflictError{Conflicts: []Conflict{{Path: next.path, Reason: err.Error()}}}
+		}
+	}
 	if next.retargetTag && next.expected.kind == slotCopy && next.desired.kind == slotCopy {
 		actual, err := inspectEntry(next.path)
 		if err != nil {
@@ -680,7 +758,7 @@ func reserveStashPath(dir string) (string, error) {
 	return name, nil
 }
 
-func ensureProjectionDirectory(path string) ([]string, error) {
+func ensureProjectionDirectory(path string) ([]createdDir, error) {
 	missing := make([]string, 0)
 	for current := path; ; current = filepath.Dir(current) {
 		info, err := os.Stat(current)
@@ -702,13 +780,54 @@ func ensureProjectionDirectory(path string) ([]string, error) {
 	if err := os.MkdirAll(path, 0o755); err != nil {
 		return nil, err
 	}
-	return missing, nil
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	created := make([]createdDir, 0, len(missing))
+	for _, dirPath := range missing {
+		info, err := os.Lstat(dirPath)
+		if err != nil {
+			return nil, err
+		}
+		parentBaseline, err := captureSlotParentBaseline(dirPath)
+		if err != nil {
+			return nil, err
+		}
+		created = append(created, createdDir{
+			path:           dirPath,
+			dirInfo:        info,
+			parentBaseline: parentBaseline,
+		})
+	}
+	return created, nil
 }
 
-func cleanupCreatedDirs(paths []string) {
-	for _, path := range paths {
-		_ = os.Remove(path)
+func cleanupCreatedDirs(dirs []createdDir) error {
+	var errs []error
+	for _, dir := range dirs {
+		if dir.parentBaseline != nil {
+			if err := verifySlotParentBaseline(dir.path, dir.parentBaseline); err != nil {
+				errs = append(errs, &ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: err.Error()}}})
+				continue
+			}
+		}
+		info, err := os.Lstat(dir.path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, &ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: err.Error()}}})
+			continue
+		}
+		if !info.IsDir() || (dir.dirInfo != nil && !os.SameFile(info, dir.dirInfo)) {
+			errs = append(errs, &ConflictError{Conflicts: []Conflict{{Path: dir.path, Reason: "created directory identity changed after preflight"}}})
+			continue
+		}
+		if err := os.Remove(dir.path); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
 func isStagingEntryName(name string) bool {
