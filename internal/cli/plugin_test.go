@@ -1041,5 +1041,86 @@ resources:
 	}
 }
 
+func TestDoctorJSONSkipsMCPPluginValidationErrorsWhenMCPCatalogCorrupt(t *testing.T) {
+	userHome := t.TempDir()
+	projectRoot := t.TempDir()
+	resourceRoot := t.TempDir()
+	t.Setenv("HOME", userHome)
+	t.Setenv("PATH", "")
+
+	if err := os.MkdirAll(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCLISkill(t, filepath.Join(resourceRoot, "skills", "local", "shared", "rtk"), "rtk")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "commands", "shared", "check.md"), "# Check\n")
+
+	mcpCatalogPath := filepath.Join(resourceRoot, "mcp", "mcp.json")
+	writePluginTestFile(t, mcpCatalogPath, `{not valid json`)
+
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "mcp-only.yaml"), `version: 1
+id: mcp-only
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "mcp-mixed.yaml"), `version: 1
+id: mcp-mixed
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+  commands:
+    - id: shared/check.md
+      scope: global
+`)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "broken-skill.yaml"), `version: 1
+id: broken-skill
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  skills:
+    - id: local-shared/missing/nope
+      scope: global
+`)
+
+	out, err := execute(t, "--resources", resourceRoot, "--project", projectRoot, "doctor", "--json")
+	if err == nil {
+		t.Fatal("expected doctor --json to fail when MCP catalog is corrupt")
+	}
+	if code := ExitCode(err); code != 1 {
+		t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
+	}
+
+	doc := decodeJSON[doctorOutput](t, out)
+	if doc.Healthy {
+		t.Fatalf("expected healthy=false, got %+v", doc)
+	}
+
+	var foundCatalogInvalid, foundBrokenSkill bool
+	for _, issue := range doc.Issues {
+		if strings.Contains(issue.Detail, "unknown MCP server") || strings.Contains(issue.Detail, "no compatible clients") {
+			t.Fatalf("unexpected false-positive MCP/compatibility plugin issue: %+v", issue)
+		}
+		if issue.Kind == "plugin" && (issue.Resource == "mcp-only" || issue.Resource == "mcp-mixed") {
+			t.Fatalf("unexpected false-positive plugin issue for %s: %+v", issue.Resource, issue)
+		}
+		if issue.Kind == "mcp" && issue.Resource == "catalog" && issue.State == "invalid" && issue.Path == mcpCatalogPath {
+			foundCatalogInvalid = true
+		}
+		if issue.Kind == "plugin" && issue.Resource == "broken-skill" && issue.State == "invalid" && strings.Contains(issue.Detail, "unknown skill") {
+			foundBrokenSkill = true
+		}
+	}
+	if !foundCatalogInvalid || !foundBrokenSkill {
+		t.Fatalf("doctor --json missing expected issues (mcpCatalog=%v brokenSkill=%v): %+v",
+			foundCatalogInvalid, foundBrokenSkill, doc.Issues)
+	}
+}
+
 // Keep unused import check satisfied if hooks.IndexShift is referenced in assertions.
 var _ hooks.IndexShift

@@ -89,6 +89,7 @@ func pluginManagerFromRuntime(rt runtime) plugin.Manager {
 		Clients:        rt.catalog.Clients,
 		Skills:         rt.catalog,
 		MCP:            rt.mcpCatalog,
+		MCPCatalogErr:  rt.mcpCatalogErr,
 		HookBundles:    hookBundles,
 		HookBundlesErr: hookBundlesErr,
 		UserResources:  userResCatalogs,

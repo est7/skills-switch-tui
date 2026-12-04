@@ -106,6 +106,7 @@ type Config struct {
 	Clients        client.Registry
 	Skills         catalog.Catalog
 	MCP            mcp.Catalog
+	MCPCatalogErr  error
 	HookBundles    []hooks.Bundle
 	HookBundlesErr error
 	// Policy overrides hooks.LoadPolicy(ResourcesRoot) when non-nil.
@@ -126,6 +127,7 @@ type Manager struct {
 	clients         client.Registry
 	skills          catalog.Catalog
 	mcp             mcp.Catalog
+	mcpCatalogErr   error
 	hookBundles     map[string]hooks.Bundle
 	hookBundlesList []hooks.Bundle
 	hookBundlesErr  error
@@ -173,6 +175,7 @@ func NewManager(cfg Config) Manager {
 		clients:         cfg.Clients,
 		skills:          skillsCat,
 		mcp:             cfg.MCP,
+		mcpCatalogErr:   cfg.MCPCatalogErr,
 		hookBundles:     bundleMap,
 		hookBundlesList: bundleList,
 		hookBundlesErr:  cfg.HookBundlesErr,
@@ -346,6 +349,7 @@ func (m Manager) validatePlugin(p Plugin) []ValidationIssue {
 	issues := make([]ValidationIssue, 0)
 	clientIDs := m.clients.IDs()
 	clientHasApplicable := make(map[client.ID]bool, len(clientIDs))
+	skippedMCP := false
 
 	var loadedPolicy *hooks.Policy
 	var policyErr error
@@ -403,6 +407,10 @@ func (m Manager) validatePlugin(p Plugin) []ValidationIssue {
 			}
 
 		case KindMCP:
+			if m.mcpCatalogErr != nil {
+				skippedMCP = true
+				continue
+			}
 			if _, ok := m.mcp.Server(member.ID); !ok {
 				issues = append(issues, ValidationIssue{
 					Plugin:   p.ID,
@@ -518,7 +526,7 @@ func (m Manager) validatePlugin(p Plugin) []ValidationIssue {
 		}
 	}
 
-	if len(clientHasApplicable) == 0 {
+	if len(clientHasApplicable) == 0 && !skippedMCP {
 		issues = append(issues, ValidationIssue{
 			Plugin:  p.ID,
 			Message: "plugin has no compatible clients in the current registry",
@@ -660,10 +668,14 @@ func (m Manager) inspectMember(member Member, clientIDs []client.ID, hookStates 
 		}
 		for _, cid := range clientIDs {
 			if !ok {
+				reason := fmt.Sprintf("unknown MCP server %q", member.ID)
+				if m.mcpCatalogErr != nil {
+					reason = fmt.Sprintf("MCP catalog failed to load: %v", m.mcpCatalogErr)
+				}
 				result.Clients[cid] = MemberClientView{
 					Applicable: m.clients.Supports(cid, capNeeded),
 					State:      StateBroken,
-					Reason:     fmt.Sprintf("unknown MCP server %q", member.ID),
+					Reason:     reason,
 				}
 				continue
 			}

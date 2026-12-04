@@ -183,6 +183,9 @@ func (m Manager) Apply(req ApplyRequest) (ApplyResult, error) {
 
 func (m Manager) verifySSOTReferences(p Plugin) error {
 	var missing []error
+	if len(p.MCP) > 0 && m.mcpCatalogErr != nil {
+		missing = append(missing, fmt.Errorf("load MCP catalog: %w", m.mcpCatalogErr))
+	}
 	if p.HasHookBundles() && m.hookBundlesErr != nil {
 		missing = append(missing, fmt.Errorf("load hook bundles catalog: %w", m.hookBundlesErr))
 	}
@@ -193,6 +196,9 @@ func (m Manager) verifySSOTReferences(p Plugin) error {
 				missing = append(missing, fmt.Errorf("unknown skill %q", member.ID))
 			}
 		case KindMCP:
+			if m.mcpCatalogErr != nil {
+				continue
+			}
 			if _, ok := m.mcp.Server(member.ID); !ok {
 				missing = append(missing, fmt.Errorf("unknown MCP server %q", member.ID))
 			}
@@ -491,14 +497,22 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 		return ApplyResult{}, err
 	}
 
-	var overlapErrs []error
-	if err := checkCrossStepConfigFileOverlap(mcpPrepared, hooksPrepared); err != nil {
-		overlapErrs = append(overlapErrs, err)
+	verifyPreflightInvariants := func(baseline []configChainSnapshot) error {
+		if err := m.verifyConfigChainBaseline(baseline); err != nil {
+			return err
+		}
+		var errs []error
+		if err := checkCrossStepConfigFileOverlap(mcpPrepared, hooksPrepared); err != nil {
+			errs = append(errs, err)
+		}
+		if err := m.checkCrossStepSlotOverlap(batches, mcpPrepared, hooksPrepared, skillsPrepared); err != nil {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	}
-	if err := m.checkCrossStepSlotOverlap(batches, mcpPrepared, hooksPrepared, skillsPrepared); err != nil {
-		overlapErrs = append(overlapErrs, err)
-	}
-	if err := errors.Join(overlapErrs...); err != nil {
+
+	configBaseline, baselineErr := m.captureConfigChainBaseline(batches, mcpPrepared, hooksPrepared)
+	if err := errors.Join(baselineErr, verifyPreflightInvariants(configBaseline)); err != nil {
 		return ApplyResult{}, err
 	}
 
@@ -564,9 +578,12 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 		}
 	}
 
-	// Phase 2: Re-verify every step immediately before the first disk write,
-	// then apply in deterministic order and roll back strictly in reverse on
-	// any error.
+	// Phase 2: Re-verify traversed config symlink hops, SSOT/slot overlap, and
+	// every step immediately before the first disk write, then apply in
+	// deterministic order and roll back strictly in reverse on any error.
+	if err := verifyPreflightInvariants(configBaseline); err != nil {
+		return ApplyResult{}, err
+	}
 	for _, step := range steps {
 		if err := step.Verify(); err != nil {
 			return ApplyResult{}, fmt.Errorf("verify %s before apply: %w", step.Name(), err)
@@ -578,6 +595,9 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 		var applyErr error
 		if m.beforeStepApply != nil {
 			applyErr = m.beforeStepApply(step.Name())
+		}
+		if applyErr == nil {
+			applyErr = verifyPreflightInvariants(configBaseline)
 		}
 		if applyErr == nil {
 			applyErr = step.Verify()
@@ -940,7 +960,7 @@ func (m Manager) collectTransactionSlots(
 		appendSlot(rawPath, canonPath, category, kind, id, cid)
 	}
 
-	checkConfigSSOT := func(candidatePath, canonCandidate string, kind ResourceKind) bool {
+	checkConfigRootSSOT := func(candidatePath, canonCandidate string, kind ResourceKind) bool {
 		insideSSOT, err := pathInsideSSOTRoot(candidatePath, canonCandidate, resourcesRootInfo, canonResourcesRoot)
 		if err != nil {
 			resolveErrs = append(resolveErrs, fmt.Errorf("check %s target path %s against SSOT root %s: %w", kind, candidatePath, m.resourcesRoot, err))
@@ -957,6 +977,10 @@ func (m Manager) collectTransactionSlots(
 			))
 			return true
 		}
+		return false
+	}
+
+	checkConfigTargetSSOT := func(candidatePath, canonCandidate string, kind ResourceKind) bool {
 		for _, ssot := range ssotTargets {
 			insideTarget, err := pathInsideSSOTRoot(candidatePath, canonCandidate, ssot.info, ssot.canonPath)
 			if err != nil {
@@ -983,31 +1007,45 @@ func (m Manager) collectTransactionSlots(
 			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
 			return
 		}
+		type hopEntry struct {
+			raw   string
+			canon string
+		}
+		canonHops := make([]hopEntry, 0, len(hops))
 		for _, hop := range hops {
 			canonHop, hopErr := canonicalSlotPath(hop)
 			if hopErr != nil {
 				resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s symlink hop %s: %w", kind, hop, hopErr))
 				return
 			}
-			if checkConfigSSOT(hop, canonHop, kind) {
+			if checkConfigRootSSOT(hop, canonHop, kind) {
 				return
 			}
-			if statInfo, statErr := os.Stat(hop); statErr == nil && statInfo.IsDir() {
-				// Directory symlink hops (for example macOS /var -> /private/var or
-				// a skill-dir symlink inside the workspace) are checked against
-				// SSOT roots above and as slotConfigDirHop below so OS parent links
-				// like /var are never treated as ancestors of unrelated project slots.
-				appendSlot(hop, canonHop, slotConfigDirHop, kind, "", cid)
-				continue
-			}
-			appendSlot(hop, canonHop, category, kind, "", cid)
+			canonHops = append(canonHops, hopEntry{raw: hop, canon: canonHop})
 		}
 		canonResolved, err := atomicfile.CanonicalPath(resolvedPath)
 		if err != nil {
 			resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s target path %s: %w", kind, resolvedPath, err))
 			return
 		}
-		if checkConfigSSOT(resolvedPath, canonResolved, kind) {
+		if checkConfigRootSSOT(resolvedPath, canonResolved, kind) {
+			return
+		}
+		for _, h := range canonHops {
+			if checkConfigTargetSSOT(h.raw, h.canon, kind) {
+				return
+			}
+			if statInfo, statErr := os.Stat(h.raw); statErr == nil && statInfo.IsDir() {
+				// Directory symlink hops (for example macOS /var -> /private/var or
+				// a skill-dir symlink inside the workspace) are checked against
+				// SSOT roots above and as slotConfigDirHop below so OS parent links
+				// like /var are never treated as ancestors of unrelated project slots.
+				appendSlot(h.raw, h.canon, slotConfigDirHop, kind, "", cid)
+				continue
+			}
+			appendSlot(h.raw, h.canon, category, kind, "", cid)
+		}
+		if checkConfigTargetSSOT(resolvedPath, canonResolved, kind) {
 			return
 		}
 		appendSlot(resolvedPath, canonResolved, category, kind, "", cid)
@@ -1036,6 +1074,12 @@ func (m Manager) collectTransactionSlots(
 		}
 	}
 
+	configSpecs, specErrs := m.configTargetSpecs(batches, mcpPrepared, hooksPrepared)
+	resolveErrs = append(resolveErrs, specErrs...)
+	for _, spec := range configSpecs {
+		addConfigTargets(spec.rawPath, spec.category, spec.kind, spec.client, spec.includeAlias)
+	}
+
 	for _, op := range batches.hookBundleOps {
 		targetRoot, adapter, err := m.clients.UserHooks(m.userHome, op.Client)
 		if err != nil {
@@ -1047,32 +1091,6 @@ func (m Manager) collectTransactionSlots(
 			addSlot(filepath.Join(targetRoot, "skills-switch-"+op.Bundle+".ts"), slotHookExtension, KindHookBundle, op.Bundle, op.Client)
 		case client.UserHooksAgyPluginDir:
 			addSlot(filepath.Join(targetRoot, "skills-switch-"+op.Bundle), slotHookPluginDir, KindHookBundle, op.Bundle, op.Client)
-		case client.UserHooksClaudeJSON, client.UserHooksCodexJSON:
-			addConfigTargets(targetRoot, slotHookConfigFile, KindHookBundle, op.Client, true)
-		}
-	}
-	if hooksPrepared != nil {
-		for _, path := range hooksPrepared.TargetFiles() {
-			addConfigTargets(path, slotHookConfigFile, KindHookBundle, "", false)
-		}
-	}
-
-	for _, op := range batches.mcpOps {
-		reqPath, _, err := m.mcpManager.TargetFile(op.Client, op.Scope)
-		if err != nil {
-			resolveErrs = append(resolveErrs, fmt.Errorf("resolve mcp target path on %s (%s): %w", op.Client, op.Scope, err))
-			continue
-		}
-		addConfigTargets(reqPath, slotMCPConfigFile, KindMCP, op.Client, true)
-		if op.Enabled && op.Scope == mcp.ScopeGlobal && m.mcpManager.SupportsScope(op.Client, mcp.ScopeProject) {
-			if projPath, _, projErr := m.mcpManager.TargetFile(op.Client, mcp.ScopeProject); projErr == nil {
-				addConfigTargets(projPath, slotMCPConfigFile, KindMCP, op.Client, true)
-			}
-		}
-	}
-	if mcpPrepared != nil {
-		for _, path := range mcpPrepared.TargetPaths() {
-			addConfigTargets(path, slotMCPConfigFile, KindMCP, "", false)
 		}
 	}
 
@@ -1407,7 +1425,7 @@ type ssotGuardTarget struct {
 func (m Manager) ssotGuardTargets(batches plannedBatches) []ssotGuardTarget {
 	seen := make(map[string]struct{})
 	var targets []ssotGuardTarget
-	addTarget := func(path string) {
+	addRawTarget := func(path string) {
 		if path == "" {
 			return
 		}
@@ -1432,10 +1450,84 @@ func (m Manager) ssotGuardTargets(batches plannedBatches) []ssotGuardTarget {
 			info:      info,
 		})
 	}
+	addTargetChain := func(path string) {
+		if path == "" {
+			return
+		}
+		addRawTarget(path)
+		if resolved, err := atomicfile.EvalPath(path); err == nil {
+			addRawTarget(resolved)
+		}
+		// Follow leaf/intermediate symlink hops starting at path itself so
+		// externally symlinked SSOT files/roots are protected without adding
+		// unrelated OS parent directory symlinks such as /var -> /private/var.
+		cur := filepath.Clean(path)
+		for range 64 {
+			info, err := os.Lstat(cur)
+			if err != nil || info.Mode()&os.ModeSymlink == 0 {
+				break
+			}
+			linkTarget, err := os.Readlink(cur)
+			if err != nil || linkTarget == "" {
+				break
+			}
+			var next string
+			if filepath.IsAbs(linkTarget) || (os.PathSeparator == '\\' && len(linkTarget) > 0 && os.IsPathSeparator(linkTarget[0])) {
+				next = filepath.Clean(linkTarget)
+			} else {
+				parentDir := filepath.Dir(cur)
+				if evalParent, evalErr := atomicfile.EvalPath(parentDir); evalErr == nil {
+					parentDir = evalParent
+				}
+				next = filepath.Clean(filepath.Join(parentDir, linkTarget))
+			}
+			addRawTarget(next)
+			cur = next
+		}
+	}
+
+	addTargetChain(m.resourcesRoot)
+	addTargetChain(m.pluginsRoot)
+	addTargetChain(m.mcp.Path)
+	if m.resourcesRoot != "" {
+		addTargetChain(filepath.Join(m.resourcesRoot, "mcp", "mcp.json"))
+		addTargetChain(hooks.BundlesRoot(m.resourcesRoot))
+		addTargetChain(hooks.PolicyPath(m.resourcesRoot))
+		addTargetChain(filepath.Join(m.resourcesRoot, "skills"))
+		for _, desc := range userresource.Descriptors() {
+			addTargetChain(filepath.Join(m.resourcesRoot, desc.Directory))
+		}
+	}
+	for _, bundle := range m.hookBundlesList {
+		addTargetChain(bundle.Dir)
+		if bundle.Dir != "" {
+			addTargetChain(filepath.Join(bundle.Dir, hooks.BundleFile))
+		}
+		for _, fragPath := range bundle.Fragments {
+			addTargetChain(fragPath)
+		}
+		for _, handler := range bundle.Handlers {
+			if len(handler.Argv) == 0 || handler.Argv[0] == "" {
+				continue
+			}
+			exe := handler.Argv[0]
+			if filepath.IsAbs(exe) {
+				addTargetChain(exe)
+			} else if bundle.Dir != "" && strings.ContainsAny(exe, `/\`) {
+				addTargetChain(filepath.Join(bundle.Dir, exe))
+			}
+		}
+	}
 	for _, source := range m.skills.Sources {
-		addTarget(source.Path)
+		addTargetChain(source.Path)
 		for _, skill := range source.Skills {
-			addTarget(skill.Path)
+			addTargetChain(skill.Path)
+		}
+	}
+	for _, cat := range m.userResources {
+		addTargetChain(cat.Root)
+		for _, res := range cat.Resources {
+			addTargetChain(res.SourcePath)
 		}
 	}
 	for _, ops := range [][]userresource.Operation{
@@ -1445,7 +1537,7 @@ func (m Manager) ssotGuardTargets(batches plannedBatches) []ssotGuardTarget {
 		batches.outputStyleOps,
 	} {
 		for _, op := range ops {
-			addTarget(op.Resource.SourcePath)
+			addTargetChain(op.Resource.SourcePath)
 		}
 	}
 	return targets
@@ -1470,8 +1562,15 @@ func (m Manager) canonicalSSOTRoots() []string {
 	}
 
 	addRoot(m.resourcesRoot)
+	addRoot(m.pluginsRoot)
+	addRoot(m.mcp.Path)
 	if m.resourcesRoot != "" {
 		addRoot(filepath.Join(m.resourcesRoot, "skills"))
+		addRoot(hooks.BundlesRoot(m.resourcesRoot))
+		addRoot(filepath.Join(m.resourcesRoot, "mcp"))
+		for _, desc := range userresource.Descriptors() {
+			addRoot(filepath.Join(m.resourcesRoot, desc.Directory))
+		}
 	}
 	for _, source := range m.skills.Sources {
 		addRoot(source.Path)
@@ -1479,7 +1578,175 @@ func (m Manager) canonicalSSOTRoots() []string {
 			addRoot(skill.Path)
 		}
 	}
+	for _, cat := range m.userResources {
+		addRoot(cat.Root)
+	}
 	return roots
+}
+
+type configTargetSpec struct {
+	rawPath      string
+	category     slotCategory
+	kind         ResourceKind
+	client       client.ID
+	includeAlias bool
+}
+
+func (m Manager) configTargetSpecs(
+	batches plannedBatches,
+	mcpPrepared *mcp.PreparedApply,
+	hooksPrepared *hooks.PreparedApply,
+) ([]configTargetSpec, []error) {
+	var specs []configTargetSpec
+	var errs []error
+
+	for _, op := range batches.hookBundleOps {
+		targetRoot, adapter, err := m.clients.UserHooks(m.userHome, op.Client)
+		if err != nil {
+			continue
+		}
+		if adapter == client.UserHooksClaudeJSON || adapter == client.UserHooksCodexJSON {
+			specs = append(specs, configTargetSpec{
+				rawPath:      targetRoot,
+				category:     slotHookConfigFile,
+				kind:         KindHookBundle,
+				client:       op.Client,
+				includeAlias: true,
+			})
+		}
+	}
+	if hooksPrepared != nil {
+		for _, path := range hooksPrepared.TargetFiles() {
+			specs = append(specs, configTargetSpec{
+				rawPath:  path,
+				category: slotHookConfigFile,
+				kind:     KindHookBundle,
+			})
+		}
+	}
+
+	for _, op := range batches.mcpOps {
+		reqPath, _, err := m.mcpManager.TargetFile(op.Client, op.Scope)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("resolve mcp target path on %s (%s): %w", op.Client, op.Scope, err))
+			continue
+		}
+		specs = append(specs, configTargetSpec{
+			rawPath:      reqPath,
+			category:     slotMCPConfigFile,
+			kind:         KindMCP,
+			client:       op.Client,
+			includeAlias: true,
+		})
+		if op.Enabled && op.Scope == mcp.ScopeGlobal && m.mcpManager.SupportsScope(op.Client, mcp.ScopeProject) {
+			if projPath, _, projErr := m.mcpManager.TargetFile(op.Client, mcp.ScopeProject); projErr == nil {
+				specs = append(specs, configTargetSpec{
+					rawPath:      projPath,
+					category:     slotMCPConfigFile,
+					kind:         KindMCP,
+					client:       op.Client,
+					includeAlias: true,
+				})
+			}
+		}
+	}
+	if mcpPrepared != nil {
+		for _, path := range mcpPrepared.TargetPaths() {
+			specs = append(specs, configTargetSpec{
+				rawPath:  path,
+				category: slotMCPConfigFile,
+				kind:     KindMCP,
+			})
+		}
+	}
+	return specs, errs
+}
+
+type configChainSnapshot struct {
+	rawPath       string
+	canonResolved string
+	hops          []string
+	hopTargets    []string
+}
+
+func (m Manager) captureConfigChainBaseline(
+	batches plannedBatches,
+	mcpPrepared *mcp.PreparedApply,
+	hooksPrepared *hooks.PreparedApply,
+) ([]configChainSnapshot, error) {
+	specs, specErrs := m.configTargetSpecs(batches, mcpPrepared, hooksPrepared)
+	if err := errors.Join(specErrs...); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(specs))
+	snapshots := make([]configChainSnapshot, 0, len(specs))
+	var errs []error
+	for _, spec := range specs {
+		clean := filepath.Clean(spec.rawPath)
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		snap, err := snapshotConfigChain(spec.rawPath)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("resolve %s target path %s: %w", spec.kind, spec.rawPath, err))
+			continue
+		}
+		snapshots = append(snapshots, snap)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	return snapshots, nil
+}
+
+func snapshotConfigChain(rawPath string) (configChainSnapshot, error) {
+	resolved, hops, err := atomicfile.ResolveChain(rawPath)
+	if err != nil {
+		return configChainSnapshot{}, err
+	}
+	canonResolved, err := atomicfile.CanonicalPath(resolved)
+	if err != nil {
+		return configChainSnapshot{}, err
+	}
+	hopTargets := make([]string, len(hops))
+	for i, hop := range hops {
+		target, readErr := os.Readlink(hop)
+		if readErr != nil {
+			return configChainSnapshot{}, fmt.Errorf("read symlink %s: %w", hop, readErr)
+		}
+		hopTargets[i] = target
+	}
+	return configChainSnapshot{
+		rawPath:       rawPath,
+		canonResolved: canonResolved,
+		hops:          hops,
+		hopTargets:    hopTargets,
+	}, nil
+}
+
+func (m Manager) verifyConfigChainBaseline(baseline []configChainSnapshot) error {
+	for _, expected := range baseline {
+		current, err := snapshotConfigChain(expected.rawPath)
+		if err != nil {
+			return fmt.Errorf("config symlink chain changed during transaction for %s: %w", expected.rawPath, err)
+		}
+		if current.canonResolved != expected.canonResolved {
+			return fmt.Errorf("config target %s drifted after preflight: was %s, now %s", expected.rawPath, expected.canonResolved, current.canonResolved)
+		}
+		if len(current.hops) != len(expected.hops) {
+			return fmt.Errorf("config symlink hops drifted after preflight for %s: was %v, now %v", expected.rawPath, expected.hops, current.hops)
+		}
+		for i := range expected.hops {
+			if current.hops[i] != expected.hops[i] {
+				return fmt.Errorf("config symlink hops drifted after preflight for %s: was %v, now %v", expected.rawPath, expected.hops, current.hops)
+			}
+			if current.hopTargets[i] != expected.hopTargets[i] {
+				return fmt.Errorf("config symlink target drifted after preflight at %s (for %s): was %q, now %q", expected.hops[i], expected.rawPath, expected.hopTargets[i], current.hopTargets[i])
+			}
+		}
+	}
+	return nil
 }
 
 type protectedSlotSet struct {
@@ -1514,6 +1781,22 @@ func (m Manager) plannedSkillAndHookSlots(
 			slots.rawPaths = append(slots.rawPaths, path)
 		}
 	}
+	addConfigSlotPaths := func(rawPath string) {
+		addPath(rawPath)
+		resolved, hops, resErr := atomicfile.ResolveChain(rawPath)
+		if resErr != nil {
+			return
+		}
+		for _, hop := range hops {
+			if statInfo, statErr := os.Stat(hop); statErr == nil && statInfo.IsDir() {
+				// Exclude slotConfigDirHop directory hops (e.g. ~/.claude -> ~/dotfiles/claude)
+				// so pre-existing client root symlinks can host sibling user resources.
+				continue
+			}
+			addPath(hop)
+		}
+		addPath(resolved)
+	}
 	for _, op := range batches.skillOps {
 		for _, skill := range op.Skills {
 			if targetPath, err := m.projection.TargetPathAt(skill, op.Client, op.Scope); err == nil {
@@ -1536,47 +1819,11 @@ func (m Manager) plannedSkillAndHookSlots(
 			addPath(filepath.Join(targetRoot, "skills-switch-"+op.Bundle+".ts"))
 		case client.UserHooksAgyPluginDir:
 			addPath(filepath.Join(targetRoot, "skills-switch-"+op.Bundle))
-		case client.UserHooksClaudeJSON, client.UserHooksCodexJSON:
-			addPath(targetRoot)
-			if resolved, hops, resErr := atomicfile.ResolveChain(targetRoot); resErr == nil {
-				for _, hop := range hops {
-					addPath(hop)
-				}
-				addPath(resolved)
-			}
 		}
 	}
-	if hooksPrepared != nil {
-		for _, path := range hooksPrepared.TargetFiles() {
-			addPath(path)
-		}
-	}
-	for _, op := range batches.mcpOps {
-		if reqPath, _, err := m.mcpManager.TargetFile(op.Client, op.Scope); err == nil {
-			addPath(reqPath)
-			if resolved, hops, resErr := atomicfile.ResolveChain(reqPath); resErr == nil {
-				for _, hop := range hops {
-					addPath(hop)
-				}
-				addPath(resolved)
-			}
-		}
-		if op.Enabled && op.Scope == mcp.ScopeGlobal && m.mcpManager.SupportsScope(op.Client, mcp.ScopeProject) {
-			if projPath, _, projErr := m.mcpManager.TargetFile(op.Client, mcp.ScopeProject); projErr == nil {
-				addPath(projPath)
-				if resolved, hops, resErr := atomicfile.ResolveChain(projPath); resErr == nil {
-					for _, hop := range hops {
-						addPath(hop)
-					}
-					addPath(resolved)
-				}
-			}
-		}
-	}
-	if mcpPrepared != nil {
-		for _, path := range mcpPrepared.TargetPaths() {
-			addPath(path)
-		}
+	configSpecs, _ := m.configTargetSpecs(batches, mcpPrepared, hooksPrepared)
+	for _, spec := range configSpecs {
+		addConfigSlotPaths(spec.rawPath)
 	}
 	return slots
 }

@@ -3610,3 +3610,529 @@ resources:
 		}
 	})
 }
+
+func TestSSOTGuardCoversExternalSymlinkedCatalogAndNonBatchUserResource(t *testing.T) {
+	t.Run("mcp.json and client config symlinked to same external file", func(t *testing.T) {
+		f := newTestFixture(t)
+		outsideMCP := filepath.Join(f.root, "outside", "shared-mcp.json")
+		initialJSON := "{\n  \"mcpServers\": {\n    \"rtk-mcp\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@example/rtk-mcp\"]\n    }\n  }\n}\n"
+		f.writeFile(outsideMCP, initialJSON, 0o644)
+
+		mcpCatalogPath := f.layout.MCPCatalogFile()
+		if err := os.Remove(mcpCatalogPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideMCP, mcpCatalogPath); err != nil {
+			t.Fatal(err)
+		}
+		f.reload()
+
+		claudeCfg := filepath.Join(f.home, ".claude.json")
+		if err := os.Symlink(outsideMCP, claudeCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		f.writePlugin("mcp-shared-external", `version: 1
+id: mcp-shared-external
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+`)
+
+		mgr := f.manager()
+		for _, tc := range []struct {
+			enabled bool
+			dryRun  bool
+		}{
+			{enabled: false, dryRun: true},
+			{enabled: false, dryRun: false},
+			{enabled: true, dryRun: true},
+			{enabled: true, dryRun: false},
+		} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "mcp-shared-external",
+				Clients:  []client.ID{client.Claude},
+				Enabled:  tc.enabled,
+				DryRun:   tc.dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "resolves inside SSOT") {
+				t.Fatalf("enabled=%v dryRun=%v expected SSOT conflict, got %v", tc.enabled, tc.dryRun, err)
+			}
+			got, readErr := os.ReadFile(outsideMCP)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(got) != initialJSON {
+				t.Fatalf("enabled=%v dryRun=%v mutated external MCP catalog:\ngot:\n%s\nwant:\n%s", tc.enabled, tc.dryRun, string(got), initialJSON)
+			}
+		}
+	})
+
+	t.Run("non-batch user_resource and client config symlinked to same external file", func(t *testing.T) {
+		f := newTestFixture(t)
+		outsideFile := filepath.Join(f.root, "outside", "shared-claude.json")
+		initialJSON := "{\n  \"mcpServers\": {\n    \"rtk-mcp\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@example/rtk-mcp\"]\n    }\n  }\n}\n"
+		f.writeFile(outsideFile, initialJSON, 0o644)
+
+		nonBatchCmd := filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "external.md")
+		if err := os.MkdirAll(filepath.Dir(nonBatchCmd), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, nonBatchCmd); err != nil {
+			t.Fatal(err)
+		}
+		f.reload()
+
+		claudeCfg := filepath.Join(f.home, ".claude.json")
+		if err := os.Symlink(outsideFile, claudeCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		// Plugin references ONLY MCP, NOT commands/shared/external.md.
+		f.writePlugin("mcp-without-cmd", `version: 1
+id: mcp-without-cmd
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+`)
+
+		mgr := f.manager()
+		for _, tc := range []struct {
+			enabled bool
+			dryRun  bool
+		}{
+			{enabled: false, dryRun: true},
+			{enabled: false, dryRun: false},
+			{enabled: true, dryRun: true},
+			{enabled: true, dryRun: false},
+		} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "mcp-without-cmd",
+				Clients:  []client.ID{client.Claude},
+				Enabled:  tc.enabled,
+				DryRun:   tc.dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "resolves inside SSOT") {
+				t.Fatalf("enabled=%v dryRun=%v expected SSOT conflict, got %v", tc.enabled, tc.dryRun, err)
+			}
+			got, readErr := os.ReadFile(outsideFile)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(got) != initialJSON {
+				t.Fatalf("enabled=%v dryRun=%v mutated external SSOT target:\ngot:\n%s\nwant:\n%s", tc.enabled, tc.dryRun, string(got), initialJSON)
+			}
+		}
+	})
+
+	t.Run("hook bundle dir, fragment, and handler paths outside resourcesRoot are protected SSOT targets", func(t *testing.T) {
+		f := newTestFixture(t)
+		outsideBundleDir := filepath.Join(f.root, "outside", "ext-guard")
+		initialJSON := "{\n  \"mcpServers\": {\n    \"rtk-mcp\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@example/rtk-mcp\"]\n    }\n  }\n}\n"
+		outsideFragment := filepath.Join(outsideBundleDir, "claude.json")
+		outsideHandler := filepath.Join(outsideBundleDir, "check.sh")
+		f.writeFile(outsideFragment, initialJSON, 0o644)
+		f.writeFile(outsideHandler, "#!/bin/sh\nexit 0\n", 0o755)
+
+		claudeCfg := filepath.Join(f.home, ".claude.json")
+		if err := os.Symlink(outsideFragment, claudeCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		f.writePlugin("mcp-near-external-bundle", `version: 1
+id: mcp-near-external-bundle
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+`)
+
+		mgr := f.managerWith(func(cfg *Config) {
+			cfg.HookBundles = append(cfg.HookBundles, hooks.Bundle{
+				ID:  "ext-guard",
+				Dir: outsideBundleDir,
+				Handlers: []hooks.Handler{{
+					ID:       "pre-bash",
+					Argv:     []string{"./check.sh"},
+					Fallback: hooks.FallbackRun,
+				}},
+				Fragments: map[client.UserHooksAdapter]string{
+					client.UserHooksClaudeJSON: outsideFragment,
+				},
+			})
+		})
+
+		for _, tc := range []struct {
+			enabled bool
+			dryRun  bool
+		}{
+			{enabled: true, dryRun: true},
+			{enabled: true, dryRun: false},
+			{enabled: false, dryRun: true},
+			{enabled: false, dryRun: false},
+		} {
+			_, err := mgr.Apply(ApplyRequest{
+				PluginID: "mcp-near-external-bundle",
+				Clients:  []client.ID{client.Claude},
+				Enabled:  tc.enabled,
+				DryRun:   tc.dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "resolves inside SSOT") {
+				t.Fatalf("enabled=%v dryRun=%v expected SSOT conflict, got %v", tc.enabled, tc.dryRun, err)
+			}
+			got, readErr := os.ReadFile(outsideFragment)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(got) != initialJSON {
+				t.Fatalf("enabled=%v dryRun=%v mutated external hook fragment:\ngot:\n%s\nwant:\n%s", tc.enabled, tc.dryRun, string(got), initialJSON)
+			}
+		}
+	})
+}
+
+func TestBeforeCommitConfigHopRetargetingAbortsBeforeUnlink(t *testing.T) {
+	t.Run("disable aborts cleanly when BeforeCommit retargets symlink chain through skill slot", func(t *testing.T) {
+		f := newTestFixture(t)
+		outsideCfg := filepath.Join(f.root, "outside", "claude.json")
+		outsideInitial := "{\n  \"mcpServers\": {\n    \"rtk-mcp\": {\n      \"type\": \"stdio\",\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@example/rtk-mcp\"]\n    }\n  }\n}\n"
+		f.writeFile(outsideCfg, outsideInitial, 0o644)
+
+		claudeCfg := filepath.Join(f.home, ".claude.json")
+		if err := os.Symlink(outsideCfg, claudeCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pre-enable skill rtk via projection.Manager so ~/.claude/skills/rtk -> <resources>/skills/local/shared/rtk.
+		projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+		rtkSkill, ok := f.skills.Skill("local-shared/rtk/rtk")
+		if !ok {
+			t.Fatal("missing rtk skill")
+		}
+		if err := projMgr.Apply([]projection.Operation{{
+			Skills:  []catalog.Skill{rtkSkill},
+			Client:  client.Claude,
+			Enabled: true,
+			Scope:   projection.ScopeGlobal,
+		}}); err != nil {
+			t.Fatalf("seed global skill: %v", err)
+		}
+		skillSlot := filepath.Join(f.home, ".claude", "skills", "rtk")
+		assertExists(t, skillSlot)
+
+		f.writePlugin("mcp-and-skill", `version: 1
+id: mcp-and-skill
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+`)
+
+		// Retarget ~/.claude.json via <skillSlot>/../../../../../outside/claude.json
+		// (raw string concatenation so filepath.Clean does not collapse ".." before
+		// os.Symlink), which resolves through the skill symlink (<resources>/skills/local/shared/rtk)
+		// to the exact same canonical outsideCfg.
+		retargetedTarget := skillSlot + filepath.FromSlash("/../../../../../outside/claude.json")
+		if resolved, err := atomicfile.Resolve(retargetedTarget); err != nil {
+			t.Fatalf("resolve sanity check %s: %v", retargetedTarget, err)
+		} else if canonA, _ := atomicfile.CanonicalPath(resolved); canonA != func() string { c, _ := atomicfile.CanonicalPath(outsideCfg); return c }() {
+			t.Fatalf("test setup mismatch: retargeted %s != outsideCfg %s", resolved, outsideCfg)
+		}
+
+		mgr := f.manager()
+		_, err := mgr.Apply(ApplyRequest{
+			PluginID: "mcp-and-skill",
+			Clients:  []client.ID{client.Claude},
+			Enabled:  false,
+			BeforeCommit: func(ApplyResult) error {
+				if err := os.Remove(claudeCfg); err != nil {
+					return err
+				}
+				return os.Symlink(retargetedTarget, claudeCfg)
+			},
+		})
+		if err == nil {
+			t.Fatal("expected disable to fail when BeforeCommit retargeted config symlink chain through skill slot")
+		}
+
+		// Zero unlinks and zero config mutations.
+		info, lstatErr := os.Lstat(skillSlot)
+		if lstatErr != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected skill symlink %s to remain intact after abort, err=%v", skillSlot, lstatErr)
+		}
+		gotOutside, readErr := os.ReadFile(outsideCfg)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(gotOutside) != outsideInitial {
+			t.Fatalf("expected %s to remain untouched after abort:\ngot:\n%s\nwant:\n%s", outsideCfg, string(gotOutside), outsideInitial)
+		}
+	})
+
+	t.Run("disable aborts cleanly when BeforeCommit retargets symlink through copy-mode skill dir", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				ProjectSkillsDir:  ".custom/skills",
+				ProjectSkillsMode: client.SkillModeCopy,
+				ProjectMCPFile:    ".custom/mcp.json",
+				ProjectMCPFormat:  client.MCPClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.reload()
+
+		outsideCfg := filepath.Join(f.root, "outside", "custom-mcp.json")
+		outsideInitial := "{\n  \"mcpServers\": {\n    \"proj-mcp\": {\n      \"type\": \"http\",\n      \"url\": \"https://example.invalid/mcp\"\n    }\n  }\n}\n"
+		f.writeFile(outsideCfg, outsideInitial, 0o644)
+
+		projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+		reviewSkill, ok := f.skills.Skill("local-shared/review/review")
+		if !ok {
+			t.Fatal("missing review skill")
+		}
+		if err := projMgr.Apply([]projection.Operation{{
+			Skills:  []catalog.Skill{reviewSkill},
+			Client:  "custom",
+			Enabled: true,
+			Scope:   projection.ScopeProject,
+		}}); err != nil {
+			t.Fatalf("seed copy skill: %v", err)
+		}
+		skillSlot := filepath.Join(f.project, ".custom", "skills", "review")
+		assertExists(t, skillSlot)
+
+		customCfg := filepath.Join(f.project, ".custom", "mcp.json")
+		if err := os.Symlink(outsideCfg, customCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		f.writePlugin("custom-mcp-skill", `version: 1
+id: custom-mcp-skill
+resources:
+  mcp:
+    - server: proj-mcp
+      scope: project
+  skills:
+    - id: local-shared/review/review
+      scope: project
+`)
+
+		// In copy mode, skillSlot is a real directory: project/.custom/skills/review (depth 4 under f.root).
+		retargetedTarget := skillSlot + filepath.FromSlash("/../../../../outside/custom-mcp.json")
+		mgr := f.manager()
+		_, err = mgr.Apply(ApplyRequest{
+			PluginID: "custom-mcp-skill",
+			Clients:  []client.ID{"custom"},
+			Enabled:  false,
+			BeforeCommit: func(ApplyResult) error {
+				if err := os.Remove(customCfg); err != nil {
+					return err
+				}
+				return os.Symlink(retargetedTarget, customCfg)
+			},
+		})
+		if err == nil {
+			t.Fatal("expected disable to fail when BeforeCommit retargeted config symlink through copy-mode skill dir")
+		}
+		assertExists(t, skillSlot)
+		gotOutside, readErr := os.ReadFile(outsideCfg)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(gotOutside) != outsideInitial {
+			t.Fatalf("expected %s to remain untouched after abort:\ngot:\n%s\nwant:\n%s", outsideCfg, string(gotOutside), outsideInitial)
+		}
+	})
+
+	t.Run("enable aborts cleanly when BeforeCommit retargets config symlink hops", func(t *testing.T) {
+		f := newTestFixture(t)
+		outsideCfg := filepath.Join(f.root, "outside", "claude.json")
+		outsideInitial := "{}\n"
+		f.writeFile(outsideCfg, outsideInitial, 0o644)
+
+		claudeCfg := filepath.Join(f.home, ".claude.json")
+		if err := os.Symlink(outsideCfg, claudeCfg); err != nil {
+			t.Fatal(err)
+		}
+		hopDir := filepath.Join(f.root, "alt-hop")
+		if err := os.Symlink(filepath.Join(f.root, "outside"), hopDir); err != nil {
+			t.Fatal(err)
+		}
+		retargeted := filepath.Join(hopDir, "claude.json")
+
+		f.writePlugin("mcp-and-skill-enable", `version: 1
+id: mcp-and-skill-enable
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+`)
+
+		mgr := f.manager()
+		_, err := mgr.Apply(ApplyRequest{
+			PluginID: "mcp-and-skill-enable",
+			Clients:  []client.ID{client.Claude},
+			Enabled:  true,
+			BeforeCommit: func(ApplyResult) error {
+				if err := os.Remove(claudeCfg); err != nil {
+					return err
+				}
+				return os.Symlink(retargeted, claudeCfg)
+			},
+		})
+		if err == nil {
+			t.Fatal("expected enable to fail when BeforeCommit retargeted config symlink hops")
+		}
+		assertNotExists(t, filepath.Join(f.home, ".claude", "skills", "rtk"))
+		gotOutside, readErr := os.ReadFile(outsideCfg)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(gotOutside) != outsideInitial {
+			t.Fatalf("expected %s to remain untouched after abort:\ngot:\n%s\nwant:\n%s", outsideCfg, string(gotOutside), outsideInitial)
+		}
+	})
+
+	t.Run("mid-transaction hop retarget before skills step aborts and rolls back mcp", func(t *testing.T) {
+		f := newTestFixture(t)
+		outsideCfg := filepath.Join(f.root, "outside", "claude.json")
+		outsideInitial := "{\n  \"mcpServers\": {\n    \"rtk-mcp\": {\n      \"type\": \"stdio\",\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@example/rtk-mcp\"]\n    }\n  }\n}\n"
+		f.writeFile(outsideCfg, outsideInitial, 0o644)
+
+		claudeCfg := filepath.Join(f.home, ".claude.json")
+		if err := os.Symlink(outsideCfg, claudeCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+		rtkSkill, ok := f.skills.Skill("local-shared/rtk/rtk")
+		if !ok {
+			t.Fatal("missing rtk skill")
+		}
+		if err := projMgr.Apply([]projection.Operation{{
+			Skills:  []catalog.Skill{rtkSkill},
+			Client:  client.Claude,
+			Enabled: true,
+			Scope:   projection.ScopeGlobal,
+		}}); err != nil {
+			t.Fatalf("seed global skill: %v", err)
+		}
+		skillSlot := filepath.Join(f.home, ".claude", "skills", "rtk")
+		retargetedTarget := skillSlot + filepath.FromSlash("/../../../../../outside/claude.json")
+
+		f.writePlugin("mcp-and-skill-midtx", `version: 1
+id: mcp-and-skill-midtx
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  skills:
+    - id: local-shared/rtk/rtk
+      scope: global
+`)
+
+		mgr := f.manager()
+		mgr.beforeStepApply = func(stepName string) error {
+			if stepName != "skills" {
+				return nil
+			}
+			if err := os.Remove(claudeCfg); err != nil {
+				return err
+			}
+			return os.Symlink(retargetedTarget, claudeCfg)
+		}
+		_, err := mgr.Apply(ApplyRequest{
+			PluginID: "mcp-and-skill-midtx",
+			Clients:  []client.ID{client.Claude},
+			Enabled:  false,
+		})
+		if err == nil {
+			t.Fatal("expected mid-transaction retargeting before skills step to fail and roll back")
+		}
+		info, lstatErr := os.Lstat(skillSlot)
+		if lstatErr != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected skill symlink %s to remain intact after rollback, err=%v", skillSlot, lstatErr)
+		}
+		gotOutside, readErr := os.ReadFile(outsideCfg)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(gotOutside) != outsideInitial {
+			t.Fatalf("expected %s to be rolled back:\ngot:\n%s\nwant:\n%s", outsideCfg, string(gotOutside), outsideInitial)
+		}
+	})
+}
+
+func TestPreExistingClientRootSymlinkAllowsHookBundleAndUserResource(t *testing.T) {
+	f := newTestFixture(t)
+	dotfilesClaude := filepath.Join(f.root, "dotfiles", "claude")
+	if err := os.MkdirAll(dotfilesClaude, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeRoot := filepath.Join(f.home, ".claude")
+	if err := os.Symlink(dotfilesClaude, claudeRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	f.writePlugin("bundle-and-resources", `version: 1
+id: bundle-and-resources
+resources:
+  hookBundles:
+    - guard
+  commands:
+    - id: shared/global-cmd.md
+      scope: global
+  agents:
+    - id: shared/reviewer.md
+      scope: global
+  outputStyles:
+    - claude-only/concise.md
+`)
+
+	mgr := f.manager()
+	if _, err := mgr.Apply(ApplyRequest{
+		PluginID: "bundle-and-resources",
+		Clients:  []client.ID{client.Claude},
+		Enabled:  true,
+		DryRun:   true,
+	}); err != nil {
+		t.Fatalf("dry-run enable failed with symlinked ~/.claude root: %v", err)
+	}
+
+	enableRes, err := mgr.Apply(ApplyRequest{
+		PluginID: "bundle-and-resources",
+		Clients:  []client.ID{client.Claude},
+		Enabled:  true,
+	})
+	if err != nil || !enableRes.Changed {
+		t.Fatalf("enable failed with symlinked ~/.claude root: err=%v res=%+v", err, enableRes)
+	}
+	assertExists(t, filepath.Join(dotfilesClaude, "settings.json"))
+	assertExists(t, filepath.Join(dotfilesClaude, "commands", "global-cmd.md"))
+	assertExists(t, filepath.Join(dotfilesClaude, "agents", "reviewer.md"))
+	assertExists(t, filepath.Join(dotfilesClaude, "output-styles", "concise.md"))
+
+	disableRes, err := mgr.Apply(ApplyRequest{
+		PluginID: "bundle-and-resources",
+		Clients:  []client.ID{client.Claude},
+		Enabled:  false,
+	})
+	if err != nil || !disableRes.Changed {
+		t.Fatalf("disable failed with symlinked ~/.claude root: err=%v res=%+v", err, disableRes)
+	}
+	assertNotExists(t, filepath.Join(dotfilesClaude, "commands", "global-cmd.md"))
+	assertNotExists(t, filepath.Join(dotfilesClaude, "agents", "reviewer.md"))
+	assertNotExists(t, filepath.Join(dotfilesClaude, "output-styles", "concise.md"))
+}
