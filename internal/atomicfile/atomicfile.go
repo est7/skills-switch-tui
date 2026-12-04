@@ -16,12 +16,16 @@ import (
 // component to the file a write must replace, so an atomic rename never turns
 // a symlinked config into a plain file and symlinked parent directories resolve
 // to the same underlying target. A missing final target resolves with its
-// deepest existing ancestor canonicalized; any existing non-regular file is an
-// error.
+// deepest existing ancestor canonicalized; any trailing path separator (on the
+// input path or resolved final symlink target) or existing non-regular file is
+// an error.
 func Resolve(path string) (string, error) {
 	resolved, err := resolvePath(path)
 	if err != nil {
 		return "", err
+	}
+	if resolved.trailingSep {
+		return "", fmt.Errorf("config path is not a regular file: %s", resolved.real)
 	}
 	if !resolved.existed {
 		return resolved.real, nil

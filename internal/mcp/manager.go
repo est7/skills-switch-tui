@@ -660,6 +660,8 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 
 	enabledSet := make(map[string]struct{})
 	plans := make(map[string]*filePlan)
+	explicitIntents := make(map[intentKey]*fileServerIntent, len(ordered))
+	appliedOps := make([]appliedOperation, 0, len(ordered))
 	var aliases []aliasInvariant
 	addAlias := func(projectPath, globalPath, canonical string) {
 		for _, existing := range aliases {
@@ -690,21 +692,12 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 			return nil, fmt.Errorf("MCP server %s is incompatible with %s: %w", operation.Server, operation.Client, err)
 		}
 
-		// Mutual-exclusion preflight: enabling in project scope is refused when
-		// the same catalog server is already enabled in global scope (unless
-		// the same batch disables global scope to demote it atomically).
+		// Record the opposite-scope sentinel plan and alias invariant when
+		// enabling in project scope; actual mutual-exclusion conflict rejection
+		// is deferred to checkPostMergeMutualExclusion over the final plans.
 		if operation.Scope == ScopeProject && operation.Enabled && m.SupportsScope(operation.Client, ScopeGlobal) {
-			globalOp, hasGlobalOp := unique[opKey(ScopeGlobal, operation.Client, operation.Server)]
-			globalDisabledInBatch := hasGlobalOp && !globalOp.Enabled
-			if !globalDisabledInBatch {
-				conflict, err := m.checkGlobalMutualExclusion(operation, server, plans, addAlias)
-				if err != nil {
-					return nil, err
-				}
-				if conflict != nil {
-					conflicts = append(conflicts, *conflict)
-					continue
-				}
+			if err := m.checkGlobalMutualExclusion(operation, server, plans, addAlias); err != nil {
+				return nil, err
 			}
 		}
 
@@ -728,6 +721,25 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 			})
 			continue
 		}
+		key := intentKey{canonicalPath: plan.canonicalPath, server: operation.Server}
+		intent := explicitIntents[key]
+		if intent == nil {
+			intent = &fileServerIntent{}
+			explicitIntents[key] = intent
+		}
+		if operation.Enabled {
+			intent.wantEnabled = true
+		} else {
+			intent.wantDisabled = true
+		}
+		appliedOps = append(appliedOps, appliedOperation{
+			operation:     operation,
+			server:        server,
+			requestedPath: path,
+			format:        format,
+			expected:      expected,
+			plan:          plan,
+		})
 		switch {
 		case operation.Enabled && !exists:
 			if err := plan.document.add(operation.Server, expected); err != nil {
@@ -740,40 +752,29 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 			}
 			plan.changed = true
 		}
-
-		// Auto-promotion: enabling a server in global scope atomically retires
-		// an identical catalog-managed entry from the current project's config
-		// while leaving user-owned project overrides untouched.
-		if operation.Scope == ScopeGlobal && operation.Enabled && m.SupportsScope(operation.Client, ScopeProject) {
-			plan.verifyOnly = true
-			if err := m.planAutoPromotion(operation, server, plans, addAlias); err != nil {
-				return nil, err
+	}
+	if len(conflicts) == 0 {
+		// Auto-promotion runs after all explicit operations so client ordering
+		// cannot mask an explicit enable/disable targeting an aliased file.
+		for _, item := range appliedOps {
+			if item.operation.Scope == ScopeGlobal && item.operation.Enabled && m.SupportsScope(item.operation.Client, ScopeProject) {
+				item.plan.verifyOnly = true
+				conflict, err := m.planAutoPromotion(item.operation, item.server, plans, explicitIntents, addAlias)
+				if err != nil {
+					return nil, err
+				}
+				if conflict != nil {
+					conflicts = append(conflicts, *conflict)
+				}
 			}
 		}
 	}
 	if len(conflicts) == 0 {
-		checked := make(map[string]struct{}, len(ordered))
-		for _, operation := range ordered {
-			if !operation.Enabled || !m.SupportsScope(operation.Client, ScopeProject) || !m.SupportsScope(operation.Client, ScopeGlobal) {
-				continue
-			}
-			pairKey := string(operation.Client) + "\x00" + operation.Server
-			if _, seen := checked[pairKey]; seen {
-				continue
-			}
-			checked[pairKey] = struct{}{}
-			server, ok := liveCatalog.Server(operation.Server)
-			if !ok {
-				continue
-			}
-			conflict, err := m.checkPostMergeMutualExclusion(operation.Client, server, plans, addAlias)
-			if err != nil {
-				return nil, err
-			}
-			if conflict != nil {
-				conflicts = append(conflicts, *conflict)
-			}
+		postConflicts, err := m.verifyPostMergeState(appliedOps, explicitIntents, plans, addAlias)
+		if err != nil {
+			return nil, err
 		}
+		conflicts = append(conflicts, postConflicts...)
 	}
 	if len(conflicts) > 0 {
 		return nil, &ConflictError{Conflicts: conflicts}
@@ -878,24 +879,101 @@ func planHasCatalogServer(plan *filePlan, path string, format client.MCPFormat, 
 	return exists && definitionsEqual(format, existing, expected), nil
 }
 
-func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) (*Conflict, error) {
+type intentKey struct {
+	canonicalPath string
+	server        string
+}
+
+type fileServerIntent struct {
+	wantEnabled  bool
+	wantDisabled bool
+}
+
+type appliedOperation struct {
+	operation     Operation
+	server        Server
+	requestedPath string
+	format        client.MCPFormat
+	expected      map[string]any
+	plan          *filePlan
+}
+
+func (m Manager) checkGlobalMutualExclusion(operation Operation, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) error {
 	_, glob, sameTarget, ok, err := m.resolveDualScopeTargets(operation.Client, server, addAlias)
 	if err != nil || !ok || sameTarget {
-		return nil, err
+		return err
 	}
 	globalPlan, err := loadPlan(glob.path, glob.format, defaultGlobalFileMode, plans)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	globalPlan.verifyOnly = true
-	globEnabled, err := planHasCatalogServer(globalPlan, glob.path, glob.format, operation.Server, glob.expected)
-	if err != nil || !globEnabled {
-		return nil, err
+	return nil
+}
+
+func (m Manager) verifyPostMergeState(
+	appliedOps []appliedOperation,
+	explicitIntents map[intentKey]*fileServerIntent,
+	plans map[string]*filePlan,
+	addAlias func(string, string, string),
+) ([]Conflict, error) {
+	var conflicts []Conflict
+	checked := make(map[string]struct{}, len(appliedOps))
+	for _, item := range appliedOps {
+		if !item.operation.Enabled || !m.SupportsScope(item.operation.Client, ScopeProject) || !m.SupportsScope(item.operation.Client, ScopeGlobal) {
+			continue
+		}
+		pairKey := string(item.operation.Client) + "\x00" + item.operation.Server
+		if _, seen := checked[pairKey]; seen {
+			continue
+		}
+		checked[pairKey] = struct{}{}
+		conflict, err := m.checkPostMergeMutualExclusion(item.operation.Client, item.server, plans, addAlias)
+		if err != nil {
+			return nil, err
+		}
+		if conflict != nil {
+			conflicts = append(conflicts, *conflict)
+		}
 	}
-	return &Conflict{
-		Path:   glob.path,
-		Reason: fmt.Sprintf("server %q is globally configured; disable global scope first", operation.Server),
-	}, nil
+	reportedContradiction := make(map[intentKey]bool)
+	for _, item := range appliedOps {
+		key := intentKey{canonicalPath: item.plan.canonicalPath, server: item.operation.Server}
+		if intent := explicitIntents[key]; intent != nil && intent.wantEnabled && intent.wantDisabled {
+			if !reportedContradiction[key] {
+				reportedContradiction[key] = true
+				conflicts = append(conflicts, Conflict{
+					Path:   item.requestedPath,
+					Reason: fmt.Sprintf("server %q has conflicting enable and disable operations targeting %s", item.operation.Server, item.requestedPath),
+				})
+			}
+			continue
+		}
+		if item.operation.Enabled {
+			enabled, err := planHasCatalogServer(item.plan, item.requestedPath, item.format, item.operation.Server, item.expected)
+			if err != nil {
+				return nil, err
+			}
+			if !enabled {
+				conflicts = append(conflicts, Conflict{
+					Path:   item.requestedPath,
+					Reason: fmt.Sprintf("server %q could not remain enabled in %s due to conflicting batch operations", item.operation.Server, item.requestedPath),
+				})
+			}
+		} else {
+			_, exists, err := item.plan.document.server(item.operation.Server)
+			if err != nil {
+				return nil, fmt.Errorf("inspect %s server %s: %w", item.requestedPath, item.operation.Server, err)
+			}
+			if exists {
+				conflicts = append(conflicts, Conflict{
+					Path:   item.requestedPath,
+					Reason: fmt.Sprintf("server %q could not remain disabled in %s due to conflicting batch operations", item.operation.Server, item.requestedPath),
+				})
+			}
+		}
+	}
+	return conflicts, nil
 }
 
 func (m Manager) checkPostMergeMutualExclusion(clientID client.ID, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) (*Conflict, error) {
@@ -931,29 +1009,41 @@ func (m Manager) checkPostMergeMutualExclusion(clientID client.ID, server Server
 	}, nil
 }
 
-func (m Manager) planAutoPromotion(operation Operation, server Server, plans map[string]*filePlan, addAlias func(string, string, string)) error {
+func (m Manager) planAutoPromotion(
+	operation Operation,
+	server Server,
+	plans map[string]*filePlan,
+	explicitIntents map[intentKey]*fileServerIntent,
+	addAlias func(string, string, string),
+) (*Conflict, error) {
 	proj, _, sameTarget, ok, err := m.resolveDualScopeTargets(operation.Client, server, addAlias)
 	if err != nil || !ok || sameTarget {
-		return err
+		return nil, err
 	}
 	defaultMode, err := m.defaultModeForTarget(ScopeProject, proj.path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	projectPlan, err := loadPlan(proj.path, proj.format, defaultMode, plans)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	projectPlan.verifyOnly = true
 	projEnabled, err := planHasCatalogServer(projectPlan, proj.path, proj.format, operation.Server, proj.expected)
 	if err != nil || !projEnabled {
-		return err
+		return nil, err
+	}
+	if intent := explicitIntents[intentKey{canonicalPath: proj.canonical, server: operation.Server}]; intent != nil && intent.wantEnabled {
+		return &Conflict{
+			Path:   proj.path,
+			Reason: fmt.Sprintf("server %q is globally configured and cannot be retired from %s while also requested enabled there", operation.Server, proj.path),
+		}, nil
 	}
 	if err := projectPlan.document.remove(operation.Server); err != nil {
-		return fmt.Errorf("plan MCP auto-promotion removal in %s: %w", proj.path, err)
+		return nil, fmt.Errorf("plan MCP auto-promotion removal in %s: %w", proj.path, err)
 	}
 	projectPlan.changed = true
-	return nil
+	return nil, nil
 }
 
 func loadPlan(path string, format client.MCPFormat, defaultMode os.FileMode, existing map[string]*filePlan) (*filePlan, error) {

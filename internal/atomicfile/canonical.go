@@ -11,9 +11,10 @@ import (
 const maxSymlinkHops = 64
 
 type resolvedPath struct {
-	real      string
-	canonical string
-	existed   bool
+	real        string
+	canonical   string
+	existed     bool
+	trailingSep bool
 }
 
 // EvalPath resolves symlinks in both parent directories and the final path
@@ -153,9 +154,10 @@ func resolvePath(path string) (resolvedPath, error) {
 		if errors.Is(err, os.ErrNotExist) && len(dest) == volLen {
 			realFull := joinForwardTail(dest, tail)
 			return resolvedPath{
-				real:      realFull,
-				canonical: foldMissingRoot(realFull),
-				existed:   false,
+				real:        realFull,
+				canonical:   foldMissingRoot(realFull),
+				existed:     false,
+				trailingSep: trailingSep,
 			}, nil
 		}
 		return resolvedPath{}, err
@@ -175,9 +177,10 @@ func resolvePath(path string) (resolvedPath, error) {
 		canonicalFull = foldPathCase(realFull, foldPrefix)
 	}
 	return resolvedPath{
-		real:      realFull,
-		canonical: canonicalFull,
-		existed:   len(tail) == 0,
+		real:        realFull,
+		canonical:   canonicalFull,
+		existed:     len(tail) == 0,
+		trailingSep: trailingSep,
 	}, nil
 }
 

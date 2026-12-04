@@ -2211,3 +2211,141 @@ func TestBatchGlobalEnablesRejectAliasedProjectReAdd(t *testing.T) {
 		}
 	})
 }
+
+// R7-B1 & R7-S2: When beta.project aliases alpha.global (initially holding srv):
+//   - R7-B1: enabling global srv on both alpha and beta must fail with
+//     *ConflictError and zero writes (never silently auto-promoting/deleting alpha.global).
+//   - R7-S2: enabling alpha.project + disabling beta.project must succeed cleanly
+//     once mutual exclusion is evaluated post-merge over the final planned docs.
+func TestBatchBetaProjectAliasesAlphaGlobalR7(t *testing.T) {
+	alphaClient := client.ID("alpha")
+	betaClient := client.ID("beta")
+	newAlphaBetaManager := func(t *testing.T, project, home string) Manager {
+		t.Helper()
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			alphaClient: {
+				ProjectMCPFile:   ".alpha.json",
+				ProjectMCPFormat: client.MCPClaudeJSON,
+				UserMCPFile:      ".alpha-global.json",
+				UserMCPFormat:    client.MCPClaudeJSON,
+			},
+			betaClient: {
+				ProjectMCPFile:   ".beta/mcp.json",
+				ProjectMCPFormat: client.MCPClaudeJSON,
+				UserMCPFile:      ".beta-global.json",
+				UserMCPFormat:    client.MCPClaudeJSON,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		return NewManagerWithUserHome(project, home, Catalog{Servers: map[string]Server{
+			"srv": {Name: "srv", Transport: TransportStdio, Command: "srv-bin"},
+		}}, registry)
+	}
+
+	setupShared := func(t *testing.T) (project, home, alphaGlobal, alphaProject, betaGlobal string, origShared string, manager Manager) {
+		t.Helper()
+		project = t.TempDir()
+		home = t.TempDir()
+		alphaGlobal = filepath.Join(home, ".alpha-global.json")
+		alphaProject = filepath.Join(project, ".alpha.json")
+		betaGlobal = filepath.Join(home, ".beta-global.json")
+		origShared = "{\n  \"mcpServers\": {\n    \"srv\": {\n      \"type\": \"stdio\",\n      \"command\": \"srv-bin\"\n    }\n  }\n}\n"
+		writeTestFile(t, alphaGlobal, origShared)
+		betaProjectDir := filepath.Join(project, ".beta")
+		if err := os.MkdirAll(betaProjectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(alphaGlobal, filepath.Join(betaProjectDir, "mcp.json")); err != nil {
+			t.Fatal(err)
+		}
+		manager = newAlphaBetaManager(t, project, home)
+		return project, home, alphaGlobal, alphaProject, betaGlobal, origShared, manager
+	}
+
+	t.Run("R7-B1 dual global enable rejects auto-promotion retirement of shared alpha global", func(t *testing.T) {
+		_, _, alphaGlobal, _, betaGlobal, origShared, manager := setupShared(t)
+
+		err := manager.Apply([]Operation{
+			{Server: "srv", Client: alphaClient, Scope: ScopeGlobal, Enabled: true},
+			{Server: "srv", Client: betaClient, Scope: ScopeGlobal, Enabled: true},
+		})
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) {
+			t.Fatalf("Apply() error = %v, want ConflictError", err)
+		}
+		if _, statErr := os.Lstat(betaGlobal); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("beta global config created despite conflict: %v", statErr)
+		}
+		if got := readTestFile(t, alphaGlobal); got != origShared {
+			t.Fatalf("alpha global config mutated despite conflict:\ngot:\n%s\nwant:\n%s", got, origShared)
+		}
+	})
+
+	t.Run("R7-S2 cross-client demotion enables alpha project while disabling aliased beta project", func(t *testing.T) {
+		_, _, alphaGlobal, alphaProject, _, _, manager := setupShared(t)
+
+		if err := manager.Apply([]Operation{
+			{Server: "srv", Client: alphaClient, Scope: ScopeProject, Enabled: true},
+			{Server: "srv", Client: betaClient, Scope: ScopeProject, Enabled: false},
+		}); err != nil {
+			t.Fatalf("Apply(cross-client demotion) failed: %v", err)
+		}
+		if state, err := manager.StateAt("srv", alphaClient, ScopeProject); err != nil || state != StateEnabled {
+			t.Fatalf("alpha project state = %q, %v; want enabled", state, err)
+		}
+		if state, err := manager.StateAt("srv", alphaClient, ScopeGlobal); err != nil || state != StateDisabled {
+			t.Fatalf("alpha global state = %q, %v; want disabled", state, err)
+		}
+		if got := readTestFile(t, alphaProject); !strings.Contains(got, `"srv"`) {
+			t.Fatalf("alpha project config missing srv:\n%s", got)
+		}
+		if got := readTestFile(t, alphaGlobal); strings.Contains(got, `"srv"`) {
+			t.Fatalf("alpha global config still contains srv after demotion:\n%s", got)
+		}
+	})
+
+	t.Run("R7-B1 contradicting alpha global enable and beta project disable fails with ConflictError", func(t *testing.T) {
+		_, _, alphaGlobal, _, _, origShared, manager := setupShared(t)
+
+		err := manager.Apply([]Operation{
+			{Server: "srv", Client: alphaClient, Scope: ScopeGlobal, Enabled: true},
+			{Server: "srv", Client: betaClient, Scope: ScopeProject, Enabled: false},
+		})
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) {
+			t.Fatalf("Apply() error = %v, want ConflictError", err)
+		}
+		if got := readTestFile(t, alphaGlobal); got != origShared {
+			t.Fatalf("alpha global config mutated despite conflict:\ngot:\n%s\nwant:\n%s", got, origShared)
+		}
+	})
+}
+
+// R7-B4: Catalog read/write through a dangling directory symlink
+// (mcp/mcp.json -> future/) must fail cleanly without creating "future" as a
+// regular file.
+func TestCatalogRejectsDanglingDirectorySymlink(t *testing.T) {
+	root := t.TempDir()
+	mcpDir := filepath.Join(root, "mcp")
+	if err := os.MkdirAll(mcpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	catalogPath := filepath.Join(mcpDir, "mcp.json")
+	futureTarget := filepath.Join(mcpDir, "future")
+	if err := os.Symlink("future"+string(filepath.Separator), catalogPath); err != nil {
+		t.Fatal(err)
+	}
+
+	err := AddServer(catalogPath, Server{Name: "srv", Transport: TransportStdio, Command: "srv-bin"})
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("AddServer(mcp.json -> future/) error = %v, want not a regular file error", err)
+	}
+	if _, statErr := os.Lstat(futureTarget); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("future target was created as %v, want non-existent", statErr)
+	}
+	if _, loadErr := LoadCatalog(catalogPath); loadErr == nil {
+		t.Fatal("LoadCatalog(mcp.json -> future/) unexpectedly succeeded")
+	}
+}

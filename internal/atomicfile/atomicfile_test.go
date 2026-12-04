@@ -283,6 +283,53 @@ func TestResolveAndCanonicalPathDanglingSymlinkDotDotThroughIntermediateSymlink(
 	} else if wantMissing, err := CanonicalPath(filepath.Join(root, "future-dir")); err != nil || gotMissing != wantMissing {
 		t.Fatalf("CanonicalPath(future-dir/) = %q (err=%v), want %q", gotMissing, err, wantMissing)
 	}
+	if gotEvalMissing, err := EvalPath(missingDirWithSlash); err != nil {
+		t.Fatalf("EvalPath(future-dir/): %v", err)
+	} else if wantEvalMissing, err := EvalPath(filepath.Join(root, "future-dir")); err != nil || gotEvalMissing != wantEvalMissing {
+		t.Fatalf("EvalPath(future-dir/) = %q (err=%v), want %q", gotEvalMissing, err, wantEvalMissing)
+	}
+
+	// R7-B4: Resolve rejects any missing path with a trailing separator (direct
+	// input or via final symlink target), while CanonicalPath/EvalPath allow it
+	// as a future directory and Resolve allows trailing slash on an intermediate
+	// symlink directory when a regular leaf follows.
+	if _, err := Resolve(missingDirWithSlash); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("Resolve(future-dir/) error = %v, want not a regular file error", err)
+	}
+	danglingDirLink := filepath.Join(root, "link-to-future-dir")
+	if err := os.Symlink("future-dir"+string(filepath.Separator), danglingDirLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Resolve(danglingDirLink); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("Resolve(link -> future-dir/) error = %v, want not a regular file error", err)
+	}
+	chainedDirLink := filepath.Join(root, "chained-to-future-dir")
+	if err := os.Symlink("link-to-future-dir", chainedDirLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Resolve(chainedDirLink); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("Resolve(chained -> link -> future-dir/) error = %v, want not a regular file error", err)
+	}
+	if _, err := CanonicalPath(danglingDirLink); err != nil {
+		t.Fatalf("CanonicalPath(link -> future-dir/): %v", err)
+	}
+	if _, err := EvalPath(danglingDirLink); err != nil {
+		t.Fatalf("EvalPath(link -> future-dir/): %v", err)
+	}
+	// Trailing slash on raw input when symlink target has no trailing slash.
+	danglingFileLink := filepath.Join(root, "link-to-future-file")
+	if err := os.Symlink("future-file", danglingFileLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Resolve(danglingFileLink + string(filepath.Separator)); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("Resolve(link/) error = %v, want not a regular file error", err)
+	}
+	// Intermediate symlink with trailing slash followed by a regular file leaf is valid.
+	if gotChild, err := Resolve(filepath.Join(danglingDirLink, "config.json")); err != nil {
+		t.Fatalf("Resolve(link-to-future-dir/config.json): %v", err)
+	} else if wantChild, err := Resolve(filepath.Join(root, "future-dir", "config.json")); err != nil || gotChild != wantChild {
+		t.Fatalf("Resolve(link-to-future-dir/config.json) = %q (err=%v), want %q", gotChild, err, wantChild)
+	}
 
 	// Symlink whose target has a trailing separator onto a regular file must also fail.
 	regTrailingLink := filepath.Join(root, "link-to-reg-slash")
