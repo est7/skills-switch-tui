@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
 	"strings"
 	"testing"
 )
@@ -296,6 +297,62 @@ func TestSkillsDeleteRollsBackProjectionsWhenRemoveFails(t *testing.T) {
 	}
 	if target != skillDir {
 		t.Fatalf("rolled-back projection target = %q, want %q", target, skillDir)
+	}
+}
+
+func TestSkillsDeleteSurfacesStagingCleanupWarnings(t *testing.T) {
+	if goruntime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o555 enforcement requires non-root POSIX")
+	}
+	resourceRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	if err := os.Mkdir(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scopeRoot := filepath.Join(resourceRoot, "skills", "local", "shared")
+	groupDir := filepath.Join(scopeRoot, "core")
+	alphaDir := filepath.Join(groupDir, "alpha")
+	betaDir := filepath.Join(groupDir, "beta")
+	writeCLISkill(t, alphaDir, "alpha")
+	writeCLISkill(t, betaDir, "beta")
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(scopeRoot, func(path string, entry os.DirEntry, err error) error {
+			if err == nil && entry.IsDir() {
+				_ = os.Chmod(path, 0o755)
+			}
+			return nil
+		})
+	})
+
+	base := []string{"--resources", resourceRoot, "--project", projectRoot}
+	if _, err := execute(t, append(base, "skills", "enable", "local-shared/core/alpha", "--client", "claude")...); err != nil {
+		t.Fatalf("enable alpha: %v", err)
+	}
+	if _, err := execute(t, append(base, "skills", "enable", "local-shared/core/beta", "--client", "claude")...); err != nil {
+		t.Fatalf("enable beta: %v", err)
+	}
+
+	// Read-only child causes trash cleanup to warn after atomic group rename commits.
+	if err := os.Chmod(alphaDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := execute(t, append(base, "skills", "delete", "local-shared/core", "--yes", "--json")...)
+	if err != nil {
+		t.Fatalf("skills delete group --json with cleanup warning failed: %v\n%s", err, out)
+	}
+	deleted := decodeJSON[skillDeleteOutput](t, out)
+	if !deleted.Group || len(deleted.Warnings) != 1 || !strings.Contains(deleted.Warnings[0], ".skills-switch-rm-") {
+		t.Fatalf("expected staging cleanup warning in JSON output, got %+v", deleted)
+	}
+	if _, err := os.Stat(groupDir); !os.IsNotExist(err) {
+		t.Fatalf("groupDir %s still exists after committed stage delete", groupDir)
+	}
+	for _, name := range []string{"alpha", "beta"} {
+		if _, err := os.Lstat(filepath.Join(projectRoot, ".claude", "skills", name)); !os.IsNotExist(err) {
+			t.Fatalf("projection %s still exists after group delete", name)
+		}
 	}
 }
 

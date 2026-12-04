@@ -314,9 +314,10 @@ func resolveLocalDeletion(loaded catalog.Catalog, id string, translator i18n.Tra
 }
 
 type skillDeleteOutput struct {
-	ID    string `json:"id"`
-	Group bool   `json:"group"`
-	Path  string `json:"path"`
+	ID       string   `json:"id"`
+	Group    bool     `json:"group"`
+	Path     string   `json:"path"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 func newSkillDeleteCommand(options *rootOptions) *cobra.Command {
@@ -344,19 +345,23 @@ func newSkillDeleteCommand(options *rootOptions) *cobra.Command {
 			if len(clients) > 0 {
 				return errors.New("--client cannot limit cleanup when deleting a shared provider; omit it to retire every projection")
 			}
-			if err := runtime.projection.RetireAndRemove(runtime.projection.DisableEverywhere(plan.skills), plan.path, func() error {
-				return catalog.RemoveLocalResource(runtime.catalog.Root, plan.path)
-			}); err != nil {
+			warnings, err := runtime.projection.RetireAndRemove(runtime.projection.DisableEverywhere(plan.skills), plan.path, func() (func() error, error) {
+				return catalog.StageRemoveLocalResource(runtime.catalog.Root, plan.path)
+			})
+			if err != nil {
 				return err
 			}
 			if outputJSON {
-				return writeJSON(command, skillDeleteOutput{ID: id, Group: plan.isGroup, Path: plan.path})
+				return writeJSON(command, skillDeleteOutput{ID: id, Group: plan.isGroup, Path: plan.path, Warnings: warnings})
 			}
 			resultKey := i18n.DeletedSkill
 			if plan.isGroup {
 				resultKey = i18n.DeletedSource
 			}
 			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(resultKey, id))
+			for _, warning := range warnings {
+				fmt.Fprintln(command.ErrOrStderr(), runtime.translator.Text(i18n.PluginWarning, warning))
+			}
 			return nil
 		},
 	}

@@ -1652,8 +1652,8 @@ resources:
 		}()
 		go func() {
 			defer wg.Done()
-			_ = projMgr.RetireAndRemove(projMgr.DisableEverywhere([]catalog.Skill{skill}), skill.Path, func() error {
-				return catalog.RemoveLocalResource(f.skills.Root, skill.Path)
+			_, _ = projMgr.RetireAndRemove(projMgr.DisableEverywhere([]catalog.Skill{skill}), skill.Path, func() (func() error, error) {
+				return catalog.StageRemoveLocalResource(f.skills.Root, skill.Path)
 			})
 		}()
 		wg.Wait()

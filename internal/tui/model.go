@@ -175,8 +175,9 @@ type adoptionPlan struct {
 }
 
 type deleteFinishedMsg struct {
-	plan deletionPlan
-	err  error
+	plan     deletionPlan
+	warnings []string
+	err      error
 }
 
 type Model struct {
@@ -426,7 +427,13 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case deleteFinishedMsg:
 		m.deleting = false
+		m.notices = nil
 		reloadErr := m.reloadCatalog()
+		if len(message.warnings) > 0 {
+			for _, warning := range message.warnings {
+				m.notices = append(m.notices, m.translator.Text(i18n.PluginWarning, warning))
+			}
+		}
 		if message.err != nil {
 			m.err = message.err
 			if reloadErr != nil {
@@ -447,7 +454,12 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case deleteMCPServer:
 			resultKey = i18n.DeletedMCPServer
 		}
-		m.status = m.translator.Text(resultKey, message.plan.label)
+		baseStatus := m.translator.Text(resultKey, message.plan.label)
+		if len(message.warnings) > 0 {
+			m.status = strings.Join([]string{baseStatus, m.translator.Text(i18n.HooksBundleWarningsNotice, len(message.warnings))}, " · ")
+			return m, nil
+		}
+		m.status = baseStatus
 		return m, nil
 	case addFinishedMsg:
 		m.updating = false
@@ -788,6 +800,7 @@ func (m Model) executeDelete() (tea.Model, tea.Cmd) {
 	m.pendingDelete = nil
 	m.deleting = true
 	m.err = nil
+	m.notices = nil
 	m.status = m.translator.Text(i18n.Deleting, plan.label)
 
 	if plan.kind == deleteMCPServer {
@@ -814,10 +827,10 @@ func (m Model) executeDelete() (tea.Model, tea.Cmd) {
 			err := (source.Lifecycle{Manager: manager, ProjectRoot: projectRoot, UserHome: userHome}).Remove(ctx, plan.source)
 			return deleteFinishedMsg{plan: plan, err: err}
 		}
-		err := proj.RetireAndRemove(proj.DisableEverywhere(plan.skills), plan.path, func() error {
-			return catalog.RemoveLocalResource(root, plan.path)
+		warnings, err := proj.RetireAndRemove(proj.DisableEverywhere(plan.skills), plan.path, func() (func() error, error) {
+			return catalog.StageRemoveLocalResource(root, plan.path)
 		})
-		return deleteFinishedMsg{plan: plan, err: err}
+		return deleteFinishedMsg{plan: plan, warnings: warnings, err: err}
 	}
 	return m, m.withSpinner(command)
 }

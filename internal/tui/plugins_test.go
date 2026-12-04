@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -611,6 +612,76 @@ func TestDeleteLocalSkillFailureRollsBackRetiredProjections(t *testing.T) {
 	}
 	if st, err := model.skillState(skill, client.Claude); err != nil || st != projection.StateEnabled {
 		t.Fatalf("cached skill state after rollback = %q (err=%v), want enabled", st, err)
+	}
+}
+
+func TestDeleteLocalGroupSurfacesCleanupWarningsInTUI(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0o555 enforcement requires non-root POSIX")
+	}
+	resourcesRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	userHome := t.TempDir()
+
+	scopeRoot := filepath.Join(resourcesRoot, "skills", "local", "shared")
+	groupDir := filepath.Join(scopeRoot, "demo")
+	alphaDir := filepath.Join(groupDir, "alpha")
+	betaDir := filepath.Join(groupDir, "beta")
+	writeSkill(t, alphaDir, "alpha")
+	writeSkill(t, betaDir, "beta")
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(scopeRoot, func(path string, entry os.DirEntry, err error) error {
+			if err == nil && entry.IsDir() {
+				_ = os.Chmod(path, 0o755)
+			}
+			return nil
+		})
+	})
+
+	registry := client.DefaultRegistry()
+	loaded, err := catalog.Load(filepath.Join(resourcesRoot, "skills"), registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := projection.NewWithUserHome(projectRoot, userHome, loaded)
+	if err := proj.Apply([]projection.Operation{{
+		Skills:  loaded.Sources[0].Skills,
+		Client:  client.Claude,
+		Enabled: true,
+		Scope:   projection.ScopeProject,
+	}}); err != nil {
+		t.Fatalf("enable group: %v", err)
+	}
+
+	model := NewModel(loaded, projectRoot, proj, nil, i18n.New(i18n.English), Resources{UserHome: userHome})
+	model = switchToTab(model, tabSkills)
+	model = selectClient(model, client.Claude)
+	model.cursor = 0 // sourceRow (local-shared/demo)
+
+	if err := os.Chmod(alphaDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, _ := model.Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	model = updated.(Model)
+	if model.pendingDelete == nil || model.pendingDelete.kind != deleteLocalSource {
+		t.Fatalf("pendingDelete = %+v, want deleteLocalSource", model.pendingDelete)
+	}
+	updated, command := model.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	model = updated.(Model)
+	if command == nil {
+		t.Fatal("expected delete command on confirmation")
+	}
+	updated, _ = model.Update(runOperationCommand(t, command))
+	model = updated.(Model)
+	if model.err != nil {
+		t.Fatalf("expected group delete with cleanup warning to succeed without model.err, got %v", model.err)
+	}
+	if !strings.Contains(model.status, "cleanup warning") {
+		t.Fatalf("status = %q, want cleanup warning indicator", model.status)
+	}
+	if len(model.notices) != 1 || !strings.Contains(model.notices[0], ".skills-switch-rm-") {
+		t.Fatalf("notices = %v, want warning naming staging dir", model.notices)
 	}
 }
 
