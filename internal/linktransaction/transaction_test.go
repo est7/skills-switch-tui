@@ -1439,3 +1439,218 @@ func TestAliasFlipMidBatchCleansUpCreatedDirsInBothTargets(t *testing.T) {
 		assertMissing(t, filepath.Join(dirB, "sub"))
 	})
 }
+
+func TestRestoreSurfacesMetadataErrorsDuringCreatedDirCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod permission enforcement requires POSIX")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("chmod permission enforcement requires non-root")
+	}
+
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{name: "read-only parent 0o555 blocks Remove with EACCES", mode: 0o555},
+		{name: "unsearchable parent 0o000 blocks Lstat with EACCES", mode: 0o000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			projectRoot := t.TempDir()
+			src := filepath.Join(t.TempDir(), "src.md")
+			if err := os.WriteFile(src, []byte("ok\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			// Create nested directories parent/nested/sub/cmd.md where parent/nested
+			// is newly created and becomes the parent of newly created sub.
+			nestedParent := filepath.Join(projectRoot, "nested")
+			linkPath := filepath.Join(nestedParent, "sub", "cmd.md")
+			applied, err := (Engine{Label: "test"}).Execute([]Change{
+				Create(linkPath, src).WithRoot(projectRoot),
+			})
+			if err != nil {
+				t.Fatalf("Execute(): %v", err)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(nestedParent, 0o755)
+				_ = applied.Close()
+			})
+
+			if err := os.Chmod(nestedParent, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+
+			err = applied.Restore()
+			if err == nil {
+				t.Fatalf("Restore() = nil with parent mode %#o, want non-nil permission error", tc.mode)
+			}
+			if !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("Restore() error = %v, want os.ErrPermission", err)
+			}
+
+			// Restore permissions and verify the nested directory was indeed left behind.
+			if err := os.Chmod(nestedParent, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, statErr := os.Stat(filepath.Join(nestedParent, "sub")); statErr != nil {
+				t.Fatalf("expected nested sub directory to still exist after failed cleanup: %v", statErr)
+			}
+		})
+	}
+
+	t.Run("failWithRoots surfaces EACCES when created dir parent becomes 0o000 before mid-batch failure", func(t *testing.T) {
+		projectRoot := t.TempDir()
+		src := filepath.Join(t.TempDir(), "src.md")
+		if err := os.WriteFile(src, []byte("ok\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		nestedParent := filepath.Join(projectRoot, "nested")
+		linkPath := filepath.Join(nestedParent, "sub", "cmd.md")
+		blocker := filepath.Join(projectRoot, "blocker.md")
+		t.Cleanup(func() { _ = os.Chmod(nestedParent, 0o755) })
+
+		engine := Engine{
+			Label: "test",
+			beforeApply: func(next Change) {
+				if next.path != blocker {
+					return
+				}
+				if err := os.WriteFile(blocker, []byte("conflict\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(nestedParent, 0o000); err != nil {
+					t.Fatal(err)
+				}
+			},
+		}
+		_, err := engine.Execute([]Change{
+			Create(linkPath, src).WithRoot(projectRoot),
+			Create(blocker, src).WithRoot(projectRoot),
+		})
+		if err == nil {
+			t.Fatal("Execute() = nil, want conflict and cleanup permission error")
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Execute() error = %v, want os.ErrPermission from cleanup", err)
+		}
+	})
+
+	t.Run("cleanupSingleCreatedDirectory surfaces non-ErrNotExist metadata errors and tolerates ErrNotExist", func(t *testing.T) {
+		tmp := t.TempDir()
+		lockedParent := filepath.Join(tmp, "locked")
+		missingSub := filepath.Join(lockedParent, "sub")
+		if err := os.MkdirAll(missingSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedParent, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedParent, 0o755) })
+
+		// Fallback os.Lstat path (no retained parent root): EACCES must surface.
+		if err := cleanupSingleCreatedDirectory(createdDirectory{path: missingSub}, nil); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("cleanupSingleCreatedDirectory(os.Lstat EACCES) = %v, want os.ErrPermission", err)
+		}
+
+		// Fallback os.Lstat path: ErrNotExist must return nil.
+		if err := cleanupSingleCreatedDirectory(createdDirectory{path: filepath.Join(tmp, "nonexistent")}, nil); err != nil {
+			t.Fatalf("cleanupSingleCreatedDirectory(os.Lstat ErrNotExist) = %v, want nil", err)
+		}
+
+		// Pinned parent Lstat: EACCES must surface AND close owned parent handle.
+		openDir := filepath.Join(tmp, "open-parent")
+		if err := os.MkdirAll(openDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		parentRoot, err := os.OpenRoot(openDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parentInfo, err := parentRoot.Stat(".")
+		if err != nil {
+			_ = parentRoot.Close()
+			t.Fatal(err)
+		}
+		if err := os.Chmod(openDir, 0o000); err != nil {
+			_ = parentRoot.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(openDir, 0o755) })
+
+		dir := createdDirectory{
+			path: filepath.Join(openDir, "leaf"),
+			leaf: "leaf",
+			parent: retainedParent{
+				root:     parentRoot,
+				info:     parentInfo,
+				ownsRoot: true,
+				once:     &sync.Once{},
+			},
+		}
+		if err := cleanupSingleCreatedDirectory(dir, nil); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("cleanupSingleCreatedDirectory(parent.Lstat EACCES) = %v, want os.ErrPermission", err)
+		}
+		if _, statErr := parentRoot.Stat("."); !errors.Is(statErr, os.ErrClosed) {
+			t.Fatalf("expected owned parent handle to be closed on metadata error, got Stat(.) = %v", statErr)
+		}
+
+		// Pinned parent Lstat ErrNotExist must return nil and close parent handle.
+		okDir := filepath.Join(tmp, "ok-parent")
+		if err := os.MkdirAll(okDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		okRoot, err := os.OpenRoot(okDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		okInfo, err := okRoot.Stat(".")
+		if err != nil {
+			_ = okRoot.Close()
+			t.Fatal(err)
+		}
+		missingDir := createdDirectory{
+			path: filepath.Join(okDir, "absent"),
+			leaf: "absent",
+			parent: retainedParent{
+				root:     okRoot,
+				info:     okInfo,
+				ownsRoot: true,
+				once:     &sync.Once{},
+			},
+		}
+		if err := cleanupSingleCreatedDirectory(missingDir, nil); err != nil {
+			t.Fatalf("cleanupSingleCreatedDirectory(parent.Lstat ErrNotExist) = %v, want nil", err)
+		}
+		if _, statErr := okRoot.Stat("."); !errors.Is(statErr, os.ErrClosed) {
+			t.Fatalf("expected owned parent handle to be closed on ErrNotExist, got Stat(.) = %v", statErr)
+		}
+
+		// Pinned parent Stat(".") non-ErrNotExist (e.g. closed handle) must surface.
+		closedRoot, err := os.OpenRoot(okDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedInfo, err := closedRoot.Stat(".")
+		if err != nil {
+			_ = closedRoot.Close()
+			t.Fatal(err)
+		}
+		if err := closedRoot.Close(); err != nil {
+			t.Fatal(err)
+		}
+		closedDir := createdDirectory{
+			path: filepath.Join(okDir, "leaf"),
+			leaf: "leaf",
+			parent: retainedParent{
+				root:     closedRoot,
+				info:     closedInfo,
+				ownsRoot: false,
+			},
+		}
+		if err := cleanupSingleCreatedDirectory(closedDir, nil); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("cleanupSingleCreatedDirectory(Stat('.') closed) = %v, want os.ErrClosed", err)
+		}
+	})
+}

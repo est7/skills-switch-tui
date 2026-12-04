@@ -1667,6 +1667,17 @@ func sameCreatedDirectory(a, b createdDirectory, canonA, canonB string) bool {
 	return canonA == canonB
 }
 
+func handleCreatedDirMetadataErr(dir createdDirectory, targetPath string, err error) error {
+	closeErr := dir.parent.close()
+	if errors.Is(err, os.ErrNotExist) {
+		return closeErr
+	}
+	if dir.root != "" {
+		err = wrapRootEscapeErr(dir.root, dir.path, err)
+	}
+	return errors.Join(fmt.Errorf("inspect created directory %s: %w", targetPath, err), closeErr)
+}
+
 func cleanupSingleCreatedDirectory(dir createdDirectory, roots *RootSet) error {
 	if dir.root != "" {
 		if _, ok := roots.get(dir.root); !ok {
@@ -1677,12 +1688,18 @@ func cleanupSingleCreatedDirectory(dir createdDirectory, roots *RootSet) error {
 	if dir.parent.root != nil && dir.leaf != "" {
 		if dir.parent.info != nil {
 			curParent, statErr := dir.parent.root.Stat(".")
-			if statErr != nil || !os.SameFile(dir.parent.info, curParent) {
+			if statErr != nil {
+				return handleCreatedDirMetadataErr(dir, filepath.Dir(dir.path), statErr)
+			}
+			if !os.SameFile(dir.parent.info, curParent) {
 				return dir.parent.close()
 			}
 		}
 		info, err := dir.parent.root.Lstat(dir.leaf)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if err != nil {
+			return handleCreatedDirMetadataErr(dir, dir.path, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return dir.parent.close()
 		}
 		if dir.dirInfo != nil && !os.SameFile(dir.dirInfo, info) {
@@ -1697,7 +1714,10 @@ func cleanupSingleCreatedDirectory(dir createdDirectory, roots *RootSet) error {
 		return dir.parent.close()
 	}
 	info, err := os.Lstat(dir.path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if err != nil {
+		return handleCreatedDirMetadataErr(dir, dir.path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return dir.parent.close()
 	}
 	if err := os.Remove(dir.path); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) {
