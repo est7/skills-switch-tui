@@ -1998,7 +1998,7 @@ resources:
 		assertNotExists(t, filepath.Join(f.project, ".custom", "items"))
 	})
 
-	t.Run("symlinked parent directory and case-normalized base", func(t *testing.T) {
+	t.Run("symlinked parent directory", func(t *testing.T) {
 		f := newTestFixture(t)
 		registry, err := client.NewRegistry(map[client.ID]client.Definition{
 			"custom": {
@@ -2013,6 +2013,72 @@ resources:
 		commandsDir := filepath.Join(f.project, ".custom", "commands")
 		if err := os.MkdirAll(commandsDir, 0o755); err != nil {
 			t.Fatal(err)
+		}
+		if err := os.Symlink("commands", filepath.Join(f.project, ".custom", "agents-link")); err != nil {
+			t.Fatal(err)
+		}
+		f.writeFile(filepath.Join(f.layout.UserResourceRoot("agents"), "shared", "check.md"), "# Agent check\n", 0o644)
+		f.reload()
+
+		f.writePlugin("symlink-collide-exact", `version: 1
+id: symlink-collide-exact
+resources:
+  commands:
+    - id: shared/check.md
+      scope: project
+  agents:
+    - id: shared/check.md
+      scope: project
+`)
+
+		mgr := f.manager()
+		applyEntered := false
+		mgr.beforeStepApply = func(step string) error {
+			applyEntered = true
+			return nil
+		}
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "symlink-collide-exact",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+			DryRun:   true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("dry-run err = %v, want cross-resource target slot conflict", err)
+		}
+		assertNotExists(t, filepath.Join(commandsDir, "check.md"))
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "symlink-collide-exact",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("enable err = %v, want cross-resource target slot conflict", err)
+		}
+		if applyEntered {
+			t.Fatal("expected preflight to reject symlinked slot collision before Phase 2 step.Apply")
+		}
+		assertNotExists(t, filepath.Join(commandsDir, "check.md"))
+	})
+
+	t.Run("symlinked parent directory and case-insensitive base", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				ProjectCommandsDir: ".custom/commands",
+				ProjectAgentsDir:   ".custom/agents-link",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		commandsDir := filepath.Join(f.project, ".custom", "commands")
+		if err := os.MkdirAll(commandsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !isCaseInsensitiveDir(t, commandsDir) {
+			t.Skip("temp directory is on a case-sensitive filesystem")
 		}
 		if err := os.Symlink("commands", filepath.Join(f.project, ".custom", "agents-link")); err != nil {
 			t.Fatal(err)
@@ -2063,6 +2129,54 @@ resources:
 		assertNotExists(t, filepath.Join(commandsDir, "CHECK.md"))
 	})
 
+	t.Run("distinct-case filenames allowed in case-sensitive directory", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				ProjectCommandsDir: ".custom/commands",
+				ProjectAgentsDir:   ".custom/agents-link",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		commandsDir := filepath.Join(f.project, ".custom", "commands")
+		if err := os.MkdirAll(commandsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if isCaseInsensitiveDir(t, commandsDir) {
+			t.Skip("temp directory is on a case-insensitive filesystem")
+		}
+		if err := os.Symlink("commands", filepath.Join(f.project, ".custom", "agents-link")); err != nil {
+			t.Fatal(err)
+		}
+		f.writeFile(filepath.Join(f.layout.UserResourceRoot("agents"), "shared", "CHECK.md"), "# Agent CHECK\n", 0o644)
+		f.reload()
+
+		f.writePlugin("case-sensitive-ok", `version: 1
+id: case-sensitive-ok
+resources:
+  commands:
+    - id: shared/check.md
+      scope: project
+  agents:
+    - id: shared/CHECK.md
+      scope: project
+`)
+
+		mgr := f.manager()
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "case-sensitive-ok",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+		}); err != nil {
+			t.Fatalf("enable distinct-case files on CS dir: %v", err)
+		}
+		assertExists(t, filepath.Join(commandsDir, "check.md"))
+		assertExists(t, filepath.Join(commandsDir, "CHECK.md"))
+	})
+
 	t.Run("same resource projected across clients sharing a directory still succeeds", func(t *testing.T) {
 		f := newTestFixture(t)
 		registry, err := client.NewRegistry(map[client.ID]client.Definition{
@@ -2103,4 +2217,371 @@ resources:
 		}
 		assertExists(t, filepath.Join(f.project, ".shared", "commands", "check.md"))
 	})
+}
+
+func TestPreflightRejectsSkillAndHookBundleSlotCollisions(t *testing.T) {
+	t.Run("global skill symlink ancestor of userCommandsDir rejected with zero SSOT writes", func(t *testing.T) {
+		f := newTestFixture(t)
+		skillSSOT := filepath.Join(f.layout.SkillsRoot(), "local", "shared", "tool")
+		f.writeFile(filepath.Join(skillSSOT, "SKILL.md"), "---\nname: tool\ndescription: Tool skill\n---\n# Tool\n", 0o644)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				UserSkillsDir:   ".custom/skills",
+				UserCommandsDir: ".custom/skills/tool",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.reload()
+
+		f.writePlugin("skill-cmd-ancestor", `version: 1
+id: skill-cmd-ancestor
+resources:
+  skills:
+    - id: local-shared/tool/tool
+      scope: global
+  commands:
+    - id: shared/check.md
+      scope: global
+`)
+
+		mgr := f.manager()
+		applyEntered := false
+		mgr.beforeStepApply = func(step string) error {
+			applyEntered = true
+			return nil
+		}
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "skill-cmd-ancestor",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+			DryRun:   true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("dry-run err = %v, want cross-resource target slot conflict", err)
+		}
+		assertNotExists(t, filepath.Join(f.home, ".custom", "skills"))
+		assertNotExists(t, filepath.Join(skillSSOT, "check.md"))
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "skill-cmd-ancestor",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("enable err = %v, want cross-resource target slot conflict", err)
+		}
+		if applyEntered {
+			t.Fatal("expected preflight to reject skill/command ancestor collision before Phase 2 step.Apply")
+		}
+		assertNotExists(t, filepath.Join(f.home, ".custom", "skills"))
+		assertNotExists(t, filepath.Join(skillSSOT, "check.md"))
+	})
+
+	t.Run("pre-existing skill symlink ancestor rejected before writing to SSOT", func(t *testing.T) {
+		f := newTestFixture(t)
+		skillSSOT := filepath.Join(f.layout.SkillsRoot(), "local", "shared", "tool")
+		f.writeFile(filepath.Join(skillSSOT, "SKILL.md"), "---\nname: tool\ndescription: Tool skill\n---\n# Tool\n", 0o644)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				UserSkillsDir:   ".custom/skills",
+				UserCommandsDir: ".custom/skills/tool",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.reload()
+
+		// Pre-enable the skill outside the plugin so .custom/skills/tool is already a symlink -> SSOT.
+		skill, ok := f.skills.Skill("local-shared/tool/tool")
+		if !ok {
+			t.Fatal("expected local-shared/tool/tool in catalog")
+		}
+		projMgr := projection.NewWithUserHome(f.project, f.home, f.skills)
+		if err := projMgr.Apply([]projection.Operation{{Skills: []catalog.Skill{skill}, Client: "custom", Enabled: true, Scope: projection.ScopeGlobal}}); err != nil {
+			t.Fatalf("pre-enable skill: %v", err)
+		}
+
+		f.writePlugin("cmd-into-skill-ssot", `version: 1
+id: cmd-into-skill-ssot
+resources:
+  commands:
+    - id: shared/check.md
+      scope: global
+`)
+
+		mgr := f.manager()
+		applyEntered := false
+		mgr.beforeStepApply = func(step string) error {
+			applyEntered = true
+			return nil
+		}
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "cmd-into-skill-ssot",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+			DryRun:   true,
+		}); err == nil || !strings.Contains(err.Error(), "SSOT") {
+			t.Fatalf("dry-run err = %v, want SSOT symlink ancestor error", err)
+		}
+		assertNotExists(t, filepath.Join(skillSSOT, "check.md"))
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "cmd-into-skill-ssot",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+		}); err == nil || !strings.Contains(err.Error(), "SSOT") {
+			t.Fatalf("enable err = %v, want SSOT symlink ancestor error", err)
+		}
+		if applyEntered {
+			t.Fatal("expected Verify to reject SSOT symlink ancestor before step.Apply")
+		}
+		assertNotExists(t, filepath.Join(skillSSOT, "check.md"))
+	})
+
+	t.Run("mid-transaction symlink ancestor into SSOT caught by Verify and rolls back", func(t *testing.T) {
+		f := newTestFixture(t)
+		skillSSOT := filepath.Join(f.layout.SkillsRoot(), "local", "shared", "tool")
+		f.writeFile(filepath.Join(skillSSOT, "SKILL.md"), "---\nname: tool\ndescription: Tool skill\n---\n# Tool\n", 0o644)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			"custom": {
+				UserMCPFile:     ".custom/mcp.json",
+				UserMCPFormat:   client.MCPClaudeJSON,
+				UserCommandsDir: ".custom/skills/tool",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.reload()
+
+		f.writePlugin("mid-tx-symlink-race", `version: 1
+id: mid-tx-symlink-race
+resources:
+  mcp:
+    - server: rtk-mcp
+      scope: global
+  commands:
+    - id: shared/check.md
+      scope: global
+`)
+
+		mgr := f.manager()
+		mgr.beforeStepApply = func(step string) error {
+			if step == "commands" {
+				skillsDir := filepath.Join(f.home, ".custom", "skills")
+				if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+					return err
+				}
+				return os.Symlink(skillSSOT, filepath.Join(skillsDir, "tool"))
+			}
+			return nil
+		}
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "mid-tx-symlink-race",
+			Clients:  []client.ID{"custom"},
+			Enabled:  true,
+		}); err == nil || !strings.Contains(err.Error(), "SSOT") {
+			t.Fatalf("expected Verify error on mid-tx SSOT symlink ancestor, got %v", err)
+		}
+		assertNotExists(t, filepath.Join(skillSSOT, "check.md"))
+		assertNotExists(t, filepath.Join(f.home, ".custom", "mcp.json"))
+	})
+
+	t.Run("pi-extension hook bundle slot collision with userresource rejected in preflight", func(t *testing.T) {
+		f := newTestFixture(t)
+		f.writeFile(filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "skills-switch-guard.ts"), "export default {}\n", 0o644)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			client.Pi: {
+				UserHooksTarget:  ".pi/agent/extensions",
+				UserHooksAdapter: client.UserHooksPiExtension,
+			},
+			"custom": {
+				UserCommandsDir: ".pi/agent/extensions",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.reload()
+
+		f.writePlugin("pi-cmd-collide", `version: 1
+id: pi-cmd-collide
+resources:
+  hookBundles:
+    - guard
+  commands:
+    - id: shared/skills-switch-guard.ts
+      scope: global
+`)
+
+		mgr := f.manager()
+		applyEntered := false
+		mgr.beforeStepApply = func(step string) error {
+			applyEntered = true
+			return nil
+		}
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "pi-cmd-collide",
+			Clients:  []client.ID{client.Pi, "custom"},
+			Enabled:  true,
+			DryRun:   true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("dry-run err = %v, want cross-resource target slot conflict", err)
+		}
+		assertNotExists(t, filepath.Join(f.home, ".pi", "agent", "extensions"))
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "pi-cmd-collide",
+			Clients:  []client.ID{client.Pi, "custom"},
+			Enabled:  true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("enable err = %v, want cross-resource target slot conflict", err)
+		}
+		if applyEntered {
+			t.Fatal("expected preflight to reject pi-extension collision before Phase 2 step.Apply")
+		}
+		assertNotExists(t, filepath.Join(f.home, ".pi", "agent", "extensions"))
+	})
+
+	t.Run("agy-plugin-dir hook bundle ancestor collision with userresource rejected in preflight", func(t *testing.T) {
+		f := newTestFixture(t)
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			client.Agy: {
+				UserHooksTarget:  ".gemini/config/plugins",
+				UserHooksAdapter: client.UserHooksAgyPluginDir,
+			},
+			"custom": {
+				UserCommandsDir: ".gemini/config/plugins/skills-switch-guard",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.reload()
+
+		f.writePlugin("agy-cmd-collide", `version: 1
+id: agy-cmd-collide
+resources:
+  hookBundles:
+    - guard
+  commands:
+    - id: shared/check.md
+      scope: global
+`)
+
+		mgr := f.manager()
+		applyEntered := false
+		mgr.beforeStepApply = func(step string) error {
+			applyEntered = true
+			return nil
+		}
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "agy-cmd-collide",
+			Clients:  []client.ID{client.Agy, "custom"},
+			Enabled:  true,
+			DryRun:   true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("dry-run err = %v, want cross-resource target slot conflict", err)
+		}
+		assertNotExists(t, filepath.Join(f.home, ".gemini", "config", "plugins"))
+
+		if _, err := mgr.Apply(ApplyRequest{
+			PluginID: "agy-cmd-collide",
+			Clients:  []client.ID{client.Agy, "custom"},
+			Enabled:  true,
+		}); err == nil || !strings.Contains(err.Error(), "cross-resource target slot conflict") {
+			t.Fatalf("enable err = %v, want cross-resource target slot conflict", err)
+		}
+		if applyEntered {
+			t.Fatal("expected preflight to reject agy-plugin-dir collision before Phase 2 step.Apply")
+		}
+		assertNotExists(t, filepath.Join(f.home, ".gemini", "config", "plugins"))
+	})
+
+	t.Run("same pi-extension bundle across symlinked extensions dir coalesces cleanly", func(t *testing.T) {
+		f := newTestFixture(t)
+		realExt := filepath.Join(f.home, ".pi", "agent", "extensions")
+		if err := os.MkdirAll(realExt, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realExt, filepath.Join(f.home, ".pi-ext-link")); err != nil {
+			t.Fatal(err)
+		}
+		registry, err := client.NewRegistry(map[client.ID]client.Definition{
+			client.Pi: {
+				UserHooksTarget:  ".pi/agent/extensions",
+				UserHooksAdapter: client.UserHooksPiExtension,
+			},
+			"pi-alias": {
+				UserHooksTarget:  ".pi-ext-link",
+				UserHooksAdapter: client.UserHooksPiExtension,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.clients = registry
+		f.reload()
+
+		f.writePlugin("pi-shared-bundle", `version: 1
+id: pi-shared-bundle
+resources:
+  hookBundles:
+    - guard
+`)
+
+		mgr := f.manager()
+		res, err := mgr.Apply(ApplyRequest{
+			PluginID: "pi-shared-bundle",
+			Clients:  []client.ID{client.Pi, "pi-alias"},
+			Enabled:  true,
+		})
+		if err != nil || !res.Changed {
+			t.Fatalf("apply shared pi-extension err=%v res=%+v", err, res)
+		}
+		assertExists(t, filepath.Join(realExt, "skills-switch-guard.ts"))
+	})
+}
+
+func TestCrossStepSlotKeyAndAncestorEdgeCases(t *testing.T) {
+	if !isStrictAncestorPath("/tmp/skills/tool", "/tmp/skills/tool/check.md") {
+		t.Fatal("expected /tmp/skills/tool to be strict ancestor of /tmp/skills/tool/check.md")
+	}
+	if isStrictAncestorPath("/tmp/skills/tool", "/tmp/skills/tool-extra/check.md") {
+		t.Fatal("sibling prefix /tmp/skills/tool-extra must not match ancestor /tmp/skills/tool")
+	}
+	if isStrictAncestorPath("/tmp/skills/tool", "/tmp/skills/tool") {
+		t.Fatal("identical path must not be a strict ancestor")
+	}
+	if isStrictAncestorPath("/tmp/Skills/tool", "/tmp/skills/tool/check.md") {
+		t.Fatal("isStrictAncestorPath must preserve exact case of canonicalized paths")
+	}
+
+	// Distinct case slots (as produced by atomicfile.CanonicalPath on a case-sensitive
+	// directory) must not collide, while identical canonical slots across distinct
+	// resource kinds or IDs must collide.
+	cmdLower := txSlotEntry{canonPath: "/cs/dir/check.md", category: slotUserResource, kind: KindCommand, id: "shared/check.md", client: "a"}
+	agentUpper := txSlotEntry{canonPath: "/cs/dir/CHECK.md", category: slotUserResource, kind: KindAgent, id: "shared/CHECK.md", client: "a"}
+	if cmdLower.canonPath == agentUpper.canonPath {
+		t.Fatal("expected distinct canonical paths on CS dir")
+	}
+	cmdSame := txSlotEntry{canonPath: "/cs/dir/check.md", category: slotUserResource, kind: KindCommand, id: "shared/check.md", client: "b"}
+	if !slotsCoalesce(cmdLower, cmdSame) {
+		t.Fatal("expected identical resource across clients on same slot to coalesce")
+	}
+	agentSame := txSlotEntry{canonPath: "/cs/dir/check.md", category: slotUserResource, kind: KindAgent, id: "shared/check.md", client: "b"}
+	if slotsCoalesce(cmdLower, agentSame) {
+		t.Fatal("expected distinct resource kinds on same slot not to coalesce")
+	}
 }

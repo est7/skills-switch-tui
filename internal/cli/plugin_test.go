@@ -735,5 +735,73 @@ func TestDoctorJSONCapturesCorruptPluginsRootAlongsideOtherIssues(t *testing.T) 
 	}
 }
 
+func TestDoctorJSONCapturesCorruptSkillDirAlongsideOtherIssues(t *testing.T) {
+	for _, withSkillInCatalog := range []bool{false, true} {
+		name := "empty_skill_catalog"
+		if withSkillInCatalog {
+			name = "populated_skill_catalog"
+		}
+		t.Run(name, func(t *testing.T) {
+			userHome := t.TempDir()
+			projectRoot := t.TempDir()
+			resourceRoot := t.TempDir()
+			t.Setenv("HOME", userHome)
+			t.Setenv("PATH", "")
+
+			if err := os.MkdirAll(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(resourceRoot, "skills"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if withSkillInCatalog {
+				writePluginTestFile(t, filepath.Join(resourceRoot, "skills", "local", "shared", "rtk", "SKILL.md"), "---\nname: rtk\ndescription: RTK\n---\n# RTK\n")
+			}
+
+			// Corrupt .claude/skills as a regular file alongside MCP and plugin issues.
+			corruptSkillsPath := filepath.Join(projectRoot, ".claude", "skills")
+			writePluginTestFile(t, corruptSkillsPath, "not a directory\n")
+			writePluginTestFile(t, filepath.Join(resourceRoot, "mcp", "mcp.json"), `{"mcpServers":{}}`)
+			writePluginTestFile(t, filepath.Join(projectRoot, ".mcp.json"), `{"mcpServers": null}`)
+			writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "broken-ref.yaml"), `version: 1
+id: broken-ref
+resources:
+  skills:
+    - id: local-shared/missing/nope
+      scope: global
+`)
+
+			out, err := execute(t, "--resources", resourceRoot, "--project", projectRoot, "doctor", "--json")
+			if err == nil {
+				t.Fatal("expected doctor --json to fail when .claude/skills is a regular file")
+			}
+			if code := ExitCode(err); code != 1 {
+				t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
+			}
+
+			doc := decodeJSON[doctorOutput](t, out)
+			if doc.Healthy {
+				t.Fatalf("expected healthy=false, got %+v", doc)
+			}
+
+			var foundSkillInvalid, foundMCPInvalid, foundPluginInvalid bool
+			for _, issue := range doc.Issues {
+				switch {
+				case issue.Kind == "skill" && issue.State == "invalid" && issue.Client == "claude" && issue.Scope == "project" && issue.Path == corruptSkillsPath && issue.Detail != "":
+					foundSkillInvalid = true
+				case issue.Kind == "mcp" && issue.State == "invalid" && issue.Client == "claude":
+					foundMCPInvalid = true
+				case issue.Kind == "plugin" && issue.Resource == "broken-ref" && issue.State == "invalid":
+					foundPluginInvalid = true
+				}
+			}
+			if !foundSkillInvalid || !foundMCPInvalid || !foundPluginInvalid {
+				t.Fatalf("doctor --json missing expected diagnostic issues (skill=%v mcp=%v plugin=%v): %+v",
+					foundSkillInvalid, foundMCPInvalid, foundPluginInvalid, doc.Issues)
+			}
+		})
+	}
+}
+
 // Keep unused import check satisfied if hooks.IndexShift is referenced in assertions.
 var _ hooks.IndexShift

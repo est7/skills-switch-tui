@@ -3,6 +3,7 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -115,13 +116,22 @@ func (s skillsTxStep) Finalize() []string {
 }
 
 type userResourceTxStep struct {
-	name     string
-	prepared *userresource.PreparedApply
+	name          string
+	prepared      *userresource.PreparedApply
+	verifyTargets func() error
 }
 
-func (s userResourceTxStep) Name() string    { return s.name }
-func (s userResourceTxStep) Changed() bool   { return s.prepared.Changed() }
-func (s userResourceTxStep) Verify() error   { return s.prepared.Verify() }
+func (s userResourceTxStep) Name() string  { return s.name }
+func (s userResourceTxStep) Changed() bool { return s.prepared.Changed() }
+func (s userResourceTxStep) Verify() error {
+	if err := s.prepared.Verify(); err != nil {
+		return err
+	}
+	if s.verifyTargets != nil {
+		return s.verifyTargets()
+	}
+	return nil
+}
 func (s userResourceTxStep) Apply() error    { return s.prepared.Apply() }
 func (s userResourceTxStep) Rollback() error { return s.prepared.Rollback() }
 func (s userResourceTxStep) Finalize() []string {
@@ -485,14 +495,15 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 	if err := checkCrossStepConfigFileOverlap(mcpPrepared, hooksPrepared); err != nil {
 		overlapErrs = append(overlapErrs, err)
 	}
-	if err := m.checkCrossStepUserResourceOverlap(batches); err != nil {
+	if err := m.checkCrossStepSlotOverlap(batches, mcpPrepared); err != nil {
 		overlapErrs = append(overlapErrs, err)
 	}
 	if err := errors.Join(overlapErrs...); err != nil {
 		return ApplyResult{}, err
 	}
 
-	steps := assembleSteps(
+	steps := m.assembleSteps(
+		batches,
 		mcpPrepared,
 		hooksPrepared,
 		skillsPrepared,
@@ -567,6 +578,9 @@ func (m Manager) applyLocked(p Plugin, candidateClients []client.ID, explicitCli
 		var applyErr error
 		if m.beforeStepApply != nil {
 			applyErr = m.beforeStepApply(step.Name())
+		}
+		if applyErr == nil {
+			applyErr = step.Verify()
 		}
 		if applyErr == nil {
 			applyErr = step.Apply()
@@ -808,61 +822,173 @@ func checkCrossStepConfigFileOverlap(mcpPrepared *mcp.PreparedApply, hooksPrepar
 	return errors.Join(overlaps...)
 }
 
-type userResourceSlotKey struct {
-	dir  string
-	base string
+type slotCategory string
+
+const (
+	slotSkill          slotCategory = "skill"
+	slotHookExtension  slotCategory = "hook-extension"
+	slotHookPluginDir  slotCategory = "hook-plugin-dir"
+	slotHookConfigFile slotCategory = "hook-config"
+	slotMCPConfigFile  slotCategory = "mcp-config"
+	slotUserResource   slotCategory = "user-resource"
+)
+
+type txSlotEntry struct {
+	canonPath string
+	rawPath   string
+	category  slotCategory
+	kind      ResourceKind
+	id        string
+	client    client.ID
 }
 
-type userResourceSlotOwner struct {
-	kind   userresource.Kind
-	id     string
-	client client.ID
+func (e txSlotEntry) describe() string {
+	switch {
+	case e.client != "" && e.id != "":
+		return fmt.Sprintf("%s %s (%s)", e.kind, e.id, e.client)
+	case e.client != "":
+		return fmt.Sprintf("%s (%s)", e.kind, e.client)
+	case e.id != "":
+		return fmt.Sprintf("%s %s", e.kind, e.id)
+	default:
+		return string(e.kind)
+	}
 }
 
-func (m Manager) checkCrossStepUserResourceOverlap(batches plannedBatches) error {
-	allBatches := [][]userresource.Operation{
+func toPluginKind(kind userresource.Kind) ResourceKind {
+	switch kind {
+	case userresource.KindHook:
+		return KindHook
+	case userresource.KindCommand:
+		return KindCommand
+	case userresource.KindAgent:
+		return KindAgent
+	case userresource.KindOutputStyle:
+		return KindOutputStyle
+	default:
+		return ResourceKind(kind)
+	}
+}
+
+func (m Manager) collectTransactionSlots(batches plannedBatches, mcpPrepared *mcp.PreparedApply) ([]txSlotEntry, error) {
+	var slots []txSlotEntry
+	var resolveErrs []error
+
+	addSlot := func(rawPath string, category slotCategory, kind ResourceKind, id string, cid client.ID) {
+		canonPath, err := atomicfile.CanonicalPath(rawPath)
+		if err != nil {
+			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
+			return
+		}
+		slots = append(slots, txSlotEntry{
+			canonPath: canonPath,
+			rawPath:   rawPath,
+			category:  category,
+			kind:      kind,
+			id:        id,
+			client:    cid,
+		})
+	}
+
+	for _, op := range batches.skillOps {
+		for _, skill := range op.Skills {
+			targetPath, err := m.projection.TargetPathAt(skill, op.Client, op.Scope)
+			if err != nil {
+				resolveErrs = append(resolveErrs, fmt.Errorf("resolve skill %s target path on %s: %w", skill.ID, op.Client, err))
+				continue
+			}
+			addSlot(targetPath, slotSkill, KindSkill, skill.ID, op.Client)
+		}
+	}
+
+	for _, op := range batches.hookBundleOps {
+		targetRoot, adapter, err := m.clients.UserHooks(m.userHome, op.Client)
+		if err != nil {
+			resolveErrs = append(resolveErrs, fmt.Errorf("resolve hook bundle %s target on %s: %w", op.Bundle, op.Client, err))
+			continue
+		}
+		switch adapter {
+		case client.UserHooksPiExtension:
+			addSlot(filepath.Join(targetRoot, "skills-switch-"+op.Bundle+".ts"), slotHookExtension, KindHookBundle, op.Bundle, op.Client)
+		case client.UserHooksAgyPluginDir:
+			addSlot(filepath.Join(targetRoot, "skills-switch-"+op.Bundle), slotHookPluginDir, KindHookBundle, op.Bundle, op.Client)
+		case client.UserHooksClaudeJSON, client.UserHooksCodexJSON:
+			addSlot(targetRoot, slotHookConfigFile, KindHookBundle, "", op.Client)
+		}
+	}
+
+	if mcpPrepared != nil {
+		for _, path := range mcpPrepared.TargetPaths() {
+			addSlot(path, slotMCPConfigFile, KindMCP, "", "")
+		}
+	}
+
+	allUserResourceBatches := [][]userresource.Operation{
 		batches.projectHookOps,
 		batches.commandOps,
 		batches.agentOps,
 		batches.outputStyleOps,
 	}
-	owners := make(map[userResourceSlotKey]userResourceSlotOwner)
-	var conflicts []error
-	for _, ops := range allBatches {
+	for _, ops := range allUserResourceBatches {
 		for _, op := range ops {
 			targetPath, err := m.userResourceMgr.TargetPathAt(op.Resource, op.Client, op.Scope)
 			if err != nil {
-				conflicts = append(conflicts, fmt.Errorf("resolve %s %s target path on %s: %w", op.Resource.Kind, op.Resource.ID, op.Client, err))
+				resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s %s target path on %s: %w", op.Resource.Kind, op.Resource.ID, op.Client, err))
 				continue
 			}
-			canonDir, err := atomicfile.CanonicalPath(filepath.Dir(targetPath))
-			if err != nil {
-				conflicts = append(conflicts, fmt.Errorf("resolve %s target directory %s: %w", op.Resource.Kind, filepath.Dir(targetPath), err))
-				continue
+			addSlot(targetPath, slotUserResource, toPluginKind(op.Resource.Kind), op.Resource.ID, op.Client)
+		}
+	}
+
+	if err := errors.Join(resolveErrs...); err != nil {
+		return nil, err
+	}
+	return slots, nil
+}
+
+func (m Manager) checkCrossStepSlotOverlap(batches plannedBatches, mcpPrepared *mcp.PreparedApply) error {
+	slots, err := m.collectTransactionSlots(batches, mcpPrepared)
+	if err != nil {
+		return err
+	}
+	sort.Slice(slots, func(i, j int) bool {
+		if slots[i].canonPath != slots[j].canonPath {
+			return slots[i].canonPath < slots[j].canonPath
+		}
+		if slots[i].category != slots[j].category {
+			return slots[i].category < slots[j].category
+		}
+		if slots[i].kind != slots[j].kind {
+			return slots[i].kind < slots[j].kind
+		}
+		if slots[i].id != slots[j].id {
+			return slots[i].id < slots[j].id
+		}
+		return slots[i].client < slots[j].client
+	})
+
+	var conflicts []error
+	for i := 0; i < len(slots); i++ {
+		a := slots[i]
+		for j := i + 1; j < len(slots); j++ {
+			b := slots[j]
+			if !strings.HasPrefix(b.canonPath, a.canonPath) {
+				break
 			}
-			slot := userResourceSlotKey{
-				dir:  canonDir,
-				base: strings.ToLower(filepath.Base(targetPath)),
-			}
-			owner := userResourceSlotOwner{
-				kind:   op.Resource.Kind,
-				id:     op.Resource.ID,
-				client: op.Client,
-			}
-			prev, exists := owners[slot]
-			if !exists {
-				owners[slot] = owner
-				continue
-			}
-			// Two clients sharing a target directory for the same resource are
-			// coalesced by linkprojection; distinct resources colliding on the
-			// same slot cannot both occupy it.
-			if prev.kind != owner.kind || prev.id != owner.id {
+			if a.canonPath == b.canonPath {
+				if slotsCoalesce(a, b) {
+					continue
+				}
 				conflicts = append(conflicts, fmt.Errorf(
-					"cross-resource target slot conflict: %s is targeted by both %s %s (%s) and %s %s (%s)",
-					filepath.Join(canonDir, filepath.Base(targetPath)),
-					prev.kind, prev.id, prev.client,
-					owner.kind, owner.id, owner.client,
+					"cross-resource target slot conflict: %s is targeted by both %s and %s",
+					a.canonPath, a.describe(), b.describe(),
+				))
+				continue
+			}
+			if isStrictAncestorPath(a.canonPath, b.canonPath) {
+				conflicts = append(conflicts, fmt.Errorf(
+					"cross-resource target slot conflict: %s (%s) is an ancestor of %s (%s)",
+					a.canonPath, a.describe(), b.canonPath, b.describe(),
 				))
 			}
 		}
@@ -870,7 +996,171 @@ func (m Manager) checkCrossStepUserResourceOverlap(batches plannedBatches) error
 	return errors.Join(conflicts...)
 }
 
-func assembleSteps(
+func slotsCoalesce(a, b txSlotEntry) bool {
+	if a.category == slotMCPConfigFile && b.category == slotMCPConfigFile {
+		return true
+	}
+	if a.category == slotHookConfigFile && b.category == slotHookConfigFile {
+		return true
+	}
+	// Exact MCP vs hook-config file overlap is reported by checkCrossStepConfigFileOverlap.
+	if (a.category == slotMCPConfigFile && b.category == slotHookConfigFile) ||
+		(a.category == slotHookConfigFile && b.category == slotMCPConfigFile) {
+		return true
+	}
+	// Multiple clients sharing a directory for the exact same resource are
+	// coalesced by the underlying projection subsystem.
+	return a.category == b.category && a.kind == b.kind && a.id != "" && a.id == b.id
+}
+
+func isStrictAncestorPath(ancestor, descendant string) bool {
+	if ancestor == "" || descendant == "" || ancestor == descendant {
+		return false
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(ancestor, sep) {
+		return strings.HasPrefix(descendant, ancestor)
+	}
+	return strings.HasPrefix(descendant, ancestor+sep)
+}
+
+func isSameOrAncestorPath(root, path string) bool {
+	return path == root || isStrictAncestorPath(root, path)
+}
+
+func (m Manager) canonicalSSOTRoots() []string {
+	seen := make(map[string]struct{})
+	var roots []string
+	addRoot := func(path string) {
+		if path == "" {
+			return
+		}
+		canon, err := atomicfile.CanonicalPath(path)
+		if err != nil {
+			return
+		}
+		if _, exists := seen[canon]; exists {
+			return
+		}
+		seen[canon] = struct{}{}
+		roots = append(roots, canon)
+	}
+
+	addRoot(m.resourcesRoot)
+	if m.resourcesRoot != "" {
+		addRoot(filepath.Join(m.resourcesRoot, "skills"))
+	}
+	for _, source := range m.skills.Sources {
+		addRoot(source.Path)
+		for _, skill := range source.Skills {
+			addRoot(skill.Path)
+		}
+	}
+	return roots
+}
+
+func (m Manager) plannedSkillAndHookSlots(batches plannedBatches) map[string]struct{} {
+	slots := make(map[string]struct{})
+	addPath := func(path string) {
+		if path == "" {
+			return
+		}
+		slots[filepath.Clean(path)] = struct{}{}
+		if canon, err := atomicfile.CanonicalPath(path); err == nil {
+			slots[canon] = struct{}{}
+		}
+	}
+	for _, op := range batches.skillOps {
+		for _, skill := range op.Skills {
+			if targetPath, err := m.projection.TargetPathAt(skill, op.Client, op.Scope); err == nil {
+				addPath(targetPath)
+			}
+		}
+	}
+	for _, op := range batches.hookBundleOps {
+		targetRoot, adapter, err := m.clients.UserHooks(m.userHome, op.Client)
+		if err != nil {
+			continue
+		}
+		switch adapter {
+		case client.UserHooksPiExtension:
+			addPath(filepath.Join(targetRoot, "skills-switch-"+op.Bundle+".ts"))
+		case client.UserHooksAgyPluginDir:
+			addPath(filepath.Join(targetRoot, "skills-switch-"+op.Bundle))
+		}
+	}
+	return slots
+}
+
+type userResourceTargetCheck struct {
+	targetPath string
+	baseRoot   string
+}
+
+func (m Manager) newUserResourceAncestorVerifier(ops []userresource.Operation, ssotRoots []string, protectedSlots map[string]struct{}) func() error {
+	if len(ops) == 0 {
+		return nil
+	}
+	targets := make([]userResourceTargetCheck, 0, len(ops))
+	initialSymlinks := make(map[string]struct{})
+	for _, op := range ops {
+		targetPath, err := m.userResourceMgr.TargetPathAt(op.Resource, op.Client, op.Scope)
+		if err != nil {
+			continue
+		}
+		baseRoot := m.projectRoot
+		if op.Scope == userresource.ScopeGlobal {
+			baseRoot = m.userHome
+		}
+		targets = append(targets, userResourceTargetCheck{targetPath: targetPath, baseRoot: baseRoot})
+		cleanBase := filepath.Clean(baseRoot)
+		for cur := filepath.Dir(filepath.Clean(targetPath)); cur != "" && cur != cleanBase && isStrictAncestorPath(cleanBase, cur); cur = filepath.Dir(cur) {
+			info, lstatErr := os.Lstat(cur)
+			if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				initialSymlinks[cur] = struct{}{}
+			}
+		}
+	}
+	return func() error {
+		for _, target := range targets {
+			cleanBase := filepath.Clean(target.baseRoot)
+			for cur := filepath.Dir(filepath.Clean(target.targetPath)); cur != "" && cur != cleanBase && isStrictAncestorPath(cleanBase, cur); cur = filepath.Dir(cur) {
+				info, err := os.Lstat(cur)
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if err != nil {
+					return fmt.Errorf("inspect ancestor directory %s for %s: %w", cur, target.targetPath, err)
+				}
+				if info.Mode()&os.ModeSymlink == 0 {
+					continue
+				}
+				if _, protected := protectedSlots[cur]; protected {
+					return fmt.Errorf("refusing to traverse managed symlink ancestor %s for target %s", cur, target.targetPath)
+				}
+				canonCur, canonErr := atomicfile.CanonicalPath(cur)
+				if canonErr != nil {
+					return fmt.Errorf("resolve symlink ancestor %s for %s: %w", cur, target.targetPath, canonErr)
+				}
+				if _, protected := protectedSlots[canonCur]; protected {
+					return fmt.Errorf("refusing to traverse managed symlink ancestor %s (%s) for target %s", cur, canonCur, target.targetPath)
+				}
+				for _, root := range ssotRoots {
+					if isSameOrAncestorPath(root, canonCur) {
+						return fmt.Errorf("refusing to traverse symlink ancestor %s pointing into SSOT %s for target %s", cur, canonCur, target.targetPath)
+					}
+				}
+				if _, preExisting := initialSymlinks[cur]; !preExisting {
+					return fmt.Errorf("ancestor directory %s became a symlink (%s) after preflight for target %s", cur, canonCur, target.targetPath)
+				}
+			}
+		}
+		return nil
+	}
+}
+
+func (m Manager) assembleSteps(
+	batches plannedBatches,
 	mcpPrepared *mcp.PreparedApply,
 	hooksPrepared *hooks.PreparedApply,
 	skillsPrepared *projection.PreparedApply,
@@ -879,6 +1169,9 @@ func assembleSteps(
 	agentsPrepared *userresource.PreparedApply,
 	outputStylesPrepared *userresource.PreparedApply,
 ) []txStep {
+	ssotRoots := m.canonicalSSOTRoots()
+	protectedSlots := m.plannedSkillAndHookSlots(batches)
+
 	steps := make([]txStep, 0, 7)
 	if mcpPrepared != nil {
 		steps = append(steps, mcpTxStep{prepared: mcpPrepared})
@@ -890,16 +1183,32 @@ func assembleSteps(
 		steps = append(steps, skillsTxStep{prepared: skillsPrepared})
 	}
 	if projectHooksPrepared != nil {
-		steps = append(steps, userResourceTxStep{name: "project-hooks", prepared: projectHooksPrepared})
+		steps = append(steps, userResourceTxStep{
+			name:          "project-hooks",
+			prepared:      projectHooksPrepared,
+			verifyTargets: m.newUserResourceAncestorVerifier(batches.projectHookOps, ssotRoots, protectedSlots),
+		})
 	}
 	if commandsPrepared != nil {
-		steps = append(steps, userResourceTxStep{name: "commands", prepared: commandsPrepared})
+		steps = append(steps, userResourceTxStep{
+			name:          "commands",
+			prepared:      commandsPrepared,
+			verifyTargets: m.newUserResourceAncestorVerifier(batches.commandOps, ssotRoots, protectedSlots),
+		})
 	}
 	if agentsPrepared != nil {
-		steps = append(steps, userResourceTxStep{name: "agents", prepared: agentsPrepared})
+		steps = append(steps, userResourceTxStep{
+			name:          "agents",
+			prepared:      agentsPrepared,
+			verifyTargets: m.newUserResourceAncestorVerifier(batches.agentOps, ssotRoots, protectedSlots),
+		})
 	}
 	if outputStylesPrepared != nil {
-		steps = append(steps, userResourceTxStep{name: "output-styles", prepared: outputStylesPrepared})
+		steps = append(steps, userResourceTxStep{
+			name:          "output-styles",
+			prepared:      outputStylesPrepared,
+			verifyTargets: m.newUserResourceAncestorVerifier(batches.outputStyleOps, ssotRoots, protectedSlots),
+		})
 	}
 	return steps
 }
