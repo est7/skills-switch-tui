@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // Resolve follows symlinks in both parent directories and the final path
@@ -87,6 +88,45 @@ func Write(path string, data []byte, mode os.FileMode) error {
 		_ = directory.Close()
 	}
 	return nil
+}
+
+// NormalizePerm normalizes mode to the permission bits preserved by the
+// current OS on regular files. On Windows, Go only toggles
+// FILE_ATTRIBUTE_READONLY and os.Stat reports 0o666 (writable) or 0o444
+// (read-only).
+func NormalizePerm(mode os.FileMode) os.FileMode {
+	return normalizePermForOS(runtime.GOOS, mode)
+}
+
+func normalizePermForOS(goos string, mode os.FileMode) os.FileMode {
+	perm := mode.Perm()
+	if goos == "windows" {
+		if perm&0o200 == 0 {
+			return 0o444
+		}
+		return 0o666
+	}
+	return perm
+}
+
+// EquivalentPerm reports whether a and b represent the same effective regular
+// file permissions on the current OS.
+func EquivalentPerm(a, b os.FileMode) bool {
+	return equivalentPermForOS(runtime.GOOS, a, b)
+}
+
+func equivalentPermForOS(goos string, a, b os.FileMode) bool {
+	return normalizePermForOS(goos, a) == normalizePermForOS(goos, b)
+}
+
+// ActualPerm returns path's current permission bits from os.Stat, falling back
+// to NormalizePerm(fallback) when path cannot be stat'd.
+func ActualPerm(path string, fallback os.FileMode) os.FileMode {
+	info, err := os.Stat(path)
+	if err != nil {
+		return NormalizePerm(fallback)
+	}
+	return info.Mode().Perm()
 }
 
 // EnsureParentDirectory creates path and its missing ancestors and returns

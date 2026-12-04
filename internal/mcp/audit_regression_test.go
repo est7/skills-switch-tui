@@ -624,12 +624,13 @@ func TestRollbackCatchesChmodDriftAndRepointedSymlink(t *testing.T) {
 		}
 	})
 
-	t.Run("symlink repointed before Rollback", func(t *testing.T) {
+	t.Run("requestedPath symlink repointed before Rollback still rolls back resolvedPath", func(t *testing.T) {
 		home := t.TempDir()
 		targetsDir := t.TempDir()
 		targetA := filepath.Join(targetsDir, "a.json")
 		targetB := filepath.Join(targetsDir, "b.json")
-		writeTestFile(t, targetA, "{\n  \"mcpServers\": {}\n}\n")
+		originalA := "{\n  \"mcpServers\": {}\n}\n"
+		writeTestFile(t, targetA, originalA)
 		linkPath := filepath.Join(home, ".claude.json")
 		if err := os.Symlink(targetA, linkPath); err != nil {
 			t.Fatal(err)
@@ -648,22 +649,58 @@ func TestRollbackCatchesChmodDriftAndRepointedSymlink(t *testing.T) {
 		appliedA := readTestFile(t, targetA)
 		writeTestFile(t, targetB, appliedA)
 
-		// Repoint symlink to targetB (same bytes and mode as applied targetA).
+		// Repoint requested symlink to targetB: Rollback must revert targetA
+		// (the file Apply actually wrote) and leave targetB untouched.
 		if err := os.Remove(linkPath); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(targetB, linkPath); err != nil {
 			t.Fatal(err)
 		}
-		rbErr := prepared.Rollback()
-		if rbErr == nil || !strings.Contains(rbErr.Error(), "refuse to overwrite concurrently changed config during rollback") || !strings.Contains(rbErr.Error(), "now leads to") {
-			t.Fatalf("Rollback() after symlink repoint = %v, want refusal with target mismatch", rbErr)
+		if rbErr := prepared.Rollback(); rbErr != nil {
+			t.Fatalf("Rollback() after requestedPath symlink repoint = %v, want nil", rbErr)
 		}
-		if got := readTestFile(t, targetA); got != appliedA {
-			t.Fatalf("targetA was modified despite repointed symlink:\n%s", got)
+		if got := readTestFile(t, targetA); got != originalA {
+			t.Fatalf("targetA was not rolled back:\ngot:\n%s\nwant:\n%s", got, originalA)
 		}
 		if got := readTestFile(t, targetB); got != appliedA {
-			t.Fatalf("targetB was modified despite repointed symlink:\n%s", got)
+			t.Fatalf("targetB was modified during rollback:\n%s", got)
+		}
+	})
+
+	t.Run("resolvedPath symlinked before Rollback", func(t *testing.T) {
+		home := t.TempDir()
+		targetsDir := t.TempDir()
+		targetA := filepath.Join(targetsDir, "a.json")
+		targetB := filepath.Join(targetsDir, "b.json")
+		writeTestFile(t, targetA, "{\n  \"mcpServers\": {}\n}\n")
+
+		manager := testDualScopeManager("", home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		prepared, err := manager.Prepare([]Operation{{Server: "context7", Client: client.Claude, Scope: ScopeGlobal, Enabled: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := prepared.Apply(); err != nil {
+			t.Fatal(err)
+		}
+		claudePath := filepath.Join(home, ".claude.json")
+		appliedA := readTestFile(t, claudePath)
+		writeTestFile(t, targetB, appliedA)
+
+		if err := os.Remove(claudePath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetB, claudePath); err != nil {
+			t.Fatal(err)
+		}
+		rbErr := prepared.Rollback()
+		if rbErr == nil || !strings.Contains(rbErr.Error(), "refuse to overwrite concurrently changed config during rollback") || !strings.Contains(rbErr.Error(), "now leads to") {
+			t.Fatalf("Rollback() after resolvedPath symlink replace = %v, want refusal with target mismatch", rbErr)
+		}
+		if got := readTestFile(t, targetB); got != appliedA {
+			t.Fatalf("targetB was modified despite resolvedPath target mismatch:\n%s", got)
 		}
 	})
 }
@@ -1636,4 +1673,240 @@ func TestCodexTOMLInlineTableCommentedDeletions(t *testing.T) {
 			[]string{"# keep comment", "# before trailing comma"},
 		)
 	})
+}
+
+// R4-B3: PreparedApply.Apply must re-verify verifyOnly opposite-scope plans on
+// every write-loop iteration (and after committing) so an external opposite-scope
+// mutation mid-Apply is caught and rolls back earlier writes.
+func TestApplyVerifiesVerifyOnlyOppositeScopeMidLoop(t *testing.T) {
+	t.Run("beforeWrite creates opposite-scope config before second write", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		globalClaudePath := filepath.Join(home, ".claude.json")
+		projectClaudePath := filepath.Join(project, ".mcp.json")
+		projectCodexPath := filepath.Join(project, ".codex", "config.toml")
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		writes := 0
+		manager.beforeWrite = func(string) {
+			writes++
+			if writes == 2 {
+				writeTestFile(t, globalClaudePath, "{\n  \"mcpServers\": {\n    \"context7\": {\n      \"command\": \"npx\"\n    }\n  }\n}\n")
+			}
+		}
+
+		err := manager.Apply([]Operation{
+			{Server: "context7", Client: client.Claude, Scope: ScopeProject, Enabled: true},
+			{Server: "context7", Client: client.Codex, Scope: ScopeProject, Enabled: true},
+		})
+		if err == nil || !strings.Contains(err.Error(), "MCP config changed during operation") {
+			t.Fatalf("Apply() error = %v, want verifyOnly opposite-scope change error", err)
+		}
+		if _, statErr := os.Lstat(projectClaudePath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("projectClaudePath was not rolled back: %v", statErr)
+		}
+		if _, statErr := os.Lstat(projectCodexPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("projectCodexPath should not have been written: %v", statErr)
+		}
+	})
+
+	t.Run("single write catches opposite-scope mutation during write", func(t *testing.T) {
+		project := t.TempDir()
+		home := t.TempDir()
+		globalClaudePath := filepath.Join(home, ".claude.json")
+		projectClaudePath := filepath.Join(project, ".mcp.json")
+
+		manager := testDualScopeManager(project, home, map[string]Server{
+			"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		})
+		manager.writeFile = func(path string, data []byte, mode os.FileMode) error {
+			if err := testDefaultWriteFile(path, data, mode); err != nil {
+				return err
+			}
+			writeTestFile(t, globalClaudePath, "{}\n")
+			return nil
+		}
+
+		err := manager.Apply([]Operation{
+			{Server: "context7", Client: client.Claude, Scope: ScopeProject, Enabled: true},
+		})
+		if err == nil || !strings.Contains(err.Error(), "MCP config changed during operation") {
+			t.Fatalf("Apply() error = %v, want post-write verifyOnly change error", err)
+		}
+		if _, statErr := os.Lstat(projectClaudePath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("projectClaudePath was not rolled back after post-write verify failure: %v", statErr)
+		}
+	})
+}
+
+// R4-B4: Repointing the primary requestedPath symlink after resolvedPath was
+// written must not block rollback of resolvedPath when a subsequent write fails.
+func TestRollbackSucceedsWhenPrimaryRequestedSymlinkRepointedAfterWrite(t *testing.T) {
+	project := t.TempDir()
+	home := t.TempDir()
+
+	globalCodexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(globalCodexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	globalConfig := filepath.Join(globalCodexDir, "config.toml")
+	originalCodex := "# shared original\n"
+	writeTestFile(t, globalConfig, originalCodex)
+
+	// Project .codex symlinks to globalCodexDir, so a ScopeProject Codex
+	// operation has requestedPath=<project>/.codex/config.toml and
+	// resolvedPath=<home>/.codex/config.toml.
+	projectCodexLink := filepath.Join(project, ".codex")
+	if err := os.Symlink(globalCodexDir, projectCodexLink); err != nil {
+		t.Fatal(err)
+	}
+
+	otherCodexDir := filepath.Join(t.TempDir(), ".codex-other")
+	if err := os.MkdirAll(otherCodexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherConfig := filepath.Join(otherCodexDir, "config.toml")
+	writeTestFile(t, otherConfig, "# other untouched\n")
+
+	manager := testDualScopeManager(project, home, map[string]Server{
+		"alpha": {Name: "alpha", Transport: TransportStdio, Command: "alpha-bin"},
+	})
+	manager.writeFile = func(path string, data []byte, mode os.FileMode) error {
+		if strings.HasSuffix(path, ".mcp.json") {
+			// Primary Codex file (globalConfig) has already been written; now
+			// repoint the primary requestedPath parent symlink (<project>/.codex)
+			// as the later Claude write fails.
+			if err := os.Remove(projectCodexLink); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(otherCodexDir, projectCodexLink); err != nil {
+				t.Fatal(err)
+			}
+			return errors.New("injected claude write failure")
+		}
+		return testDefaultWriteFile(path, data, mode)
+	}
+
+	err := manager.Apply([]Operation{
+		{Server: "alpha", Client: client.Codex, Scope: ScopeProject, Enabled: true},
+		{Server: "alpha", Client: client.Claude, Scope: ScopeProject, Enabled: true},
+	})
+	if err == nil || !strings.Contains(err.Error(), "injected claude write failure") {
+		t.Fatalf("Apply() error = %v, want injected claude write failure", err)
+	}
+	if strings.Contains(err.Error(), "refuse to overwrite concurrently changed config during rollback") {
+		t.Fatalf("rollback aborted due to requestedPath alias drift: %v", err)
+	}
+	if got := readTestFile(t, globalConfig); got != originalCodex {
+		t.Fatalf("globalConfig was not rolled back:\ngot:\n%s\nwant:\n%s", got, originalCodex)
+	}
+	if got := readTestFile(t, otherConfig); got != "# other untouched\n" {
+		t.Fatalf("repointed otherConfig was modified:\n%s", got)
+	}
+}
+
+// R4-S1: Appending to a single-line inline TOML table with space before comma
+// and a trailing comma must not emit a double comma ",,".
+func TestCodexTOMLInlineTableSpaceBeforeCommaAndTrailingCommaAppend(t *testing.T) {
+	servers := map[string]Server{
+		"a": {Name: "a", Transport: TransportStdio, Command: "a"},
+		"b": {Name: "b", Transport: TransportStdio, Command: "b"},
+		"c": {Name: "c", Transport: TransportStdio, Command: "c"},
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input string
+		add   []string
+		want  []string
+	}{
+		{
+			name:  "single member with space before trailing comma",
+			input: "mcp_servers = { a = { command = \"a\" } , }\n",
+			add:   []string{"b"},
+			want:  []string{"a", "b"},
+		},
+		{
+			name:  "two members with space before comma and trailing comma",
+			input: "mcp_servers = { a = { command = \"a\" } , b = { command = \"b\" } , }\n",
+			add:   []string{"c"},
+			want:  []string{"a", "b", "c"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			codexPath := filepath.Join(home, ".codex", "config.toml")
+			writeTestFile(t, codexPath, tc.input)
+
+			manager := testDualScopeManager("", home, servers)
+			var ops []Operation
+			for _, name := range tc.add {
+				ops = append(ops, Operation{Server: name, Client: client.Codex, Scope: ScopeGlobal, Enabled: true})
+			}
+			if err := manager.Apply(ops); err != nil {
+				t.Fatalf("Apply(append %v): %v", tc.add, err)
+			}
+			got := readTestFile(t, codexPath)
+			if strings.Contains(got, ",,") {
+				t.Fatalf("double comma emitted:\n%s", got)
+			}
+			var decoded map[string]any
+			if _, err := burnttoml.Decode(got, &decoded); err != nil {
+				t.Fatalf("rendered TOML invalid: %v\n%s", err, got)
+			}
+			gotServers, _ := decoded["mcp_servers"].(map[string]any)
+			if len(gotServers) != len(tc.want) {
+				t.Fatalf("mcp_servers = %#v, want keys %v\n%s", gotServers, tc.want, got)
+			}
+			for _, key := range tc.want {
+				if _, ok := gotServers[key]; !ok {
+					t.Fatalf("missing key %q in %s", key, got)
+				}
+			}
+
+			// Clean remove roundtrip of added server(s).
+			var removeOps []Operation
+			for _, name := range tc.add {
+				removeOps = append(removeOps, Operation{Server: name, Client: client.Codex, Scope: ScopeGlobal, Enabled: false})
+			}
+			if err := manager.Apply(removeOps); err != nil {
+				t.Fatalf("Apply(remove %v): %v", tc.add, err)
+			}
+			afterRemove := readTestFile(t, codexPath)
+			var decodedAfter map[string]any
+			if _, err := burnttoml.Decode(afterRemove, &decodedAfter); err != nil {
+				t.Fatalf("TOML invalid after remove roundtrip: %v\n%s", err, afterRemove)
+			}
+		})
+	}
+}
+
+// R4-S2: Manager.StateAt(ScopeProject) must return project StateConflict
+// immediately without failing on an unparseable global MCP config.
+func TestStateAtProjectConflictNotHiddenByCorruptGlobalConfig(t *testing.T) {
+	project := t.TempDir()
+	home := t.TempDir()
+
+	writeTestFile(t, filepath.Join(project, ".mcp.json"), "{\n  \"mcpServers\": {\n    \"context7\": {\n      \"command\": \"other-cmd\"\n    }\n  }\n}\n")
+	writeTestFile(t, filepath.Join(home, ".claude.json"), "{broken global json")
+
+	manager := testDualScopeManager(project, home, map[string]Server{
+		"context7": {Name: "context7", Transport: TransportStdio, Command: "npx"},
+		"other":    {Name: "other", Transport: TransportStdio, Command: "other"},
+	})
+
+	state, err := manager.StateAt("context7", client.Claude, ScopeProject)
+	if err != nil {
+		t.Fatalf("StateAt(project conflict with corrupt global) error = %v, want nil", err)
+	}
+	if state != StateConflict {
+		t.Fatalf("StateAt(project conflict) = %q, want %q", state, StateConflict)
+	}
+
+	// Non-conflicting server still reports global config parse error.
+	if _, err := manager.StateAt("other", client.Claude, ScopeProject); err == nil {
+		t.Fatal("StateAt(project disabled with corrupt global) unexpectedly succeeded")
+	}
 }

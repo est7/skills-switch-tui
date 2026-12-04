@@ -3,6 +3,7 @@ package atomicfile
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -264,5 +265,137 @@ func TestCanonicalPathCaseInsensitiveVolume(t *testing.T) {
 	}
 	if resolvedUpperExisting != resolvedLowerExisting {
 		t.Fatalf("Resolve mismatch on case-insensitive volume (existing):\n upper = %q\n lower = %q", resolvedUpperExisting, resolvedLowerExisting)
+	}
+}
+
+func TestPermNormalizationAndActualPerm(t *testing.T) {
+	if got := normalizePermForOS("windows", 0o600); got != 0o666 {
+		t.Fatalf("normalizePermForOS(windows, 0600) = %#o, want 0666", got)
+	}
+	if got := normalizePermForOS("windows", 0o644); got != 0o666 {
+		t.Fatalf("normalizePermForOS(windows, 0644) = %#o, want 0666", got)
+	}
+	if got := normalizePermForOS("windows", 0o400); got != 0o444 {
+		t.Fatalf("normalizePermForOS(windows, 0400) = %#o, want 0444", got)
+	}
+	if !equivalentPermForOS("windows", 0o666, 0o600) {
+		t.Fatal("equivalentPermForOS(windows, 0666, 0600) = false, want true")
+	}
+	if equivalentPermForOS("windows", 0o444, 0o600) {
+		t.Fatal("equivalentPermForOS(windows, 0444, 0600) = true, want false")
+	}
+	if equivalentPermForOS("linux", 0o666, 0o600) {
+		t.Fatal("equivalentPermForOS(linux, 0666, 0600) = true, want false")
+	}
+	if !equivalentPermForOS("linux", 0o600, 0o600) {
+		t.Fatal("equivalentPermForOS(linux, 0600, 0600) = false, want true")
+	}
+
+	target := filepath.Join(t.TempDir(), "secret.json")
+	if err := Write(target, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	actual := ActualPerm(target, 0o600)
+	if !EquivalentPerm(actual, 0o600) {
+		t.Fatalf("ActualPerm(0600) = %#o, not equivalent to 0600 on %s", actual, runtime.GOOS)
+	}
+	if runtime.GOOS != "windows" && actual != 0o600 {
+		t.Fatalf("ActualPerm(0600) on %s = %#o, want 0600", runtime.GOOS, actual)
+	}
+}
+
+func TestMixedCaseSensitiveCaseInsensitiveFolding(t *testing.T) {
+	winParent := func(p string) string {
+		if len(p) == 3 && p[1] == ':' && p[2] == '\\' {
+			return p
+		}
+		idx := strings.LastIndexByte(p, '\\')
+		if idx < 0 {
+			return p
+		}
+		if idx == 2 && p[1] == ':' {
+			return p[:3]
+		}
+		return p[:idx]
+	}
+
+	// Simulated Windows NTFS hierarchy:
+	//   C:\                     -> CI
+	//   C:\Users                -> CI
+	//   C:\Users\P              -> CS
+	//   C:\Users\P\Dev          -> CI
+	//   C:\Users\P\dev          -> CI
+	//   C:\Users\P\Dev\CSChild  -> CS
+	//   C:\Users\P\Dev\CSChild\SubCI -> CI
+	caseInsensitiveDirs := map[string]bool{
+		`C:\`:                          true,
+		`C:\Users`:                     true,
+		`C:\Users\P`:                   false,
+		`C:\Users\P\Dev`:               true,
+		`C:\Users\P\dev`:               true,
+		`C:\Users\P\Dev\CSChild`:       false,
+		`C:\Users\P\Dev\CSChild\SubCI`: true,
+	}
+
+	canonicalizeSimulated := func(deepestExistingDir, fullPath string) string {
+		ci, ok := caseInsensitiveDirs[deepestExistingDir]
+		if !ok {
+			t.Fatalf("missing simulated dir %q", deepestExistingDir)
+		}
+		if !ci {
+			return fullPath
+		}
+		prefix, err := caseFoldPrefix(deepestExistingDir, winParent, func(dir string) (bool, error) {
+			val, exists := caseInsensitiveDirs[dir]
+			if !exists {
+				t.Fatalf("missing ancestor dir %q", dir)
+			}
+			return val, nil
+		})
+		if err != nil {
+			t.Fatalf("caseFoldPrefix(%q): %v", deepestExistingDir, err)
+		}
+		return foldPathCaseWithSep(fullPath, prefix, `\`)
+	}
+
+	// 1. P (CS) exists, P\Dev (CI) exists, P\dev (CI) exists:
+	// P\Dev\config.toml and P\dev\config.toml must remain distinct!
+	upperDev := canonicalizeSimulated(`C:\Users\P\Dev`, `C:\Users\P\Dev\config.toml`)
+	lowerDev := canonicalizeSimulated(`C:\Users\P\dev`, `C:\Users\P\dev\config.toml`)
+	if upperDev != `C:\Users\P\Dev\config.toml` {
+		t.Fatalf("upperDev = %q, want C:\\Users\\P\\Dev\\config.toml", upperDev)
+	}
+	if lowerDev != `C:\Users\P\dev\config.toml` {
+		t.Fatalf("lowerDev = %q, want C:\\Users\\P\\dev\\config.toml", lowerDev)
+	}
+	if upperDev == lowerDev {
+		t.Fatalf("mixed CS/CI collapsed distinct directories: %q == %q", upperDev, lowerDev)
+	}
+
+	// 2. P\Dev (CI) exists, config.toml & CONFIG.toml don't exist (and after creation):
+	// both must fold to the exact same canonical identity while preserving P\Dev.
+	missingLower := canonicalizeSimulated(`C:\Users\P\Dev`, `C:\Users\P\Dev\config.toml`)
+	missingUpper := canonicalizeSimulated(`C:\Users\P\Dev`, `C:\Users\P\Dev\CONFIG.toml`)
+	if missingLower != missingUpper || missingUpper != `C:\Users\P\Dev\config.toml` {
+		t.Fatalf("missing children in CI dir under CS parent did not fold identically: %q vs %q", missingLower, missingUpper)
+	}
+
+	// 3. P (CS) exists, Dev & dev don't exist: must stay distinct.
+	missingChildUpper := canonicalizeSimulated(`C:\Users\P`, `C:\Users\P\Dev\config.toml`)
+	missingChildLower := canonicalizeSimulated(`C:\Users\P`, `C:\Users\P\dev\config.toml`)
+	if missingChildUpper == missingChildLower {
+		t.Fatalf("missing children under CS parent collapsed: %q == %q", missingChildUpper, missingChildLower)
+	}
+
+	// 4. Nested CS -> CI -> CS -> CI preserves every component up to SubCI and folds descendants.
+	nested := canonicalizeSimulated(`C:\Users\P\Dev\CSChild\SubCI`, `C:\Users\P\Dev\CSChild\SubCI\Config.TOML`)
+	if nested != `C:\Users\P\Dev\CSChild\SubCI\config.toml` {
+		t.Fatalf("nested mixed CS/CI = %q, want C:\\Users\\P\\Dev\\CSChild\\SubCI\\config.toml", nested)
+	}
+
+	// 5. All-CI path under C:\ folds the entire path.
+	allCI := canonicalizeSimulated(`C:\Users`, `C:\Users\Foo\Config.toml`)
+	if allCI != `c:\users\foo\config.toml` {
+		t.Fatalf("allCI = %q, want c:\\users\\foo\\config.toml", allCI)
 	}
 }

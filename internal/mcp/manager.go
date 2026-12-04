@@ -174,6 +174,9 @@ func (m Manager) StateAt(serverName string, clientID client.ID, scope Scope) (St
 	if err != nil {
 		return "", err
 	}
+	if direct != StateDisabled && direct != StateEnabled {
+		return direct, nil
+	}
 	if normalized == ScopeGlobal || !m.SupportsScope(clientID, ScopeGlobal) {
 		return direct, nil
 	}
@@ -422,6 +425,31 @@ func (p *PreparedApply) Verify() error {
 	return nil
 }
 
+func (p *PreparedApply) verifyPending(committed map[*filePlan]bool) error {
+	if err := p.verifyCatalog(); err != nil {
+		return err
+	}
+	if err := p.verifyAliases(); err != nil {
+		return err
+	}
+	for _, plan := range p.plans {
+		if committed[plan] {
+			continue
+		}
+		if err := verifyUnchanged(plan); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *PreparedApply) failWithRollback(err error) error {
+	if rollbackErr := p.Rollback(); rollbackErr != nil {
+		return errors.Join(err, rollbackErr)
+	}
+	return err
+}
+
 // Apply writes every changed file atomically, rolling back any files already
 // written in this call if a later verification or write fails.
 func (p *PreparedApply) Apply() error {
@@ -440,6 +468,7 @@ func (p *PreparedApply) Apply() error {
 		writeFile = atomicfile.Write
 	}
 
+	committed := make(map[*filePlan]bool, len(p.plans))
 	for _, plan := range p.plans {
 		if !plan.changed || bytes.Equal(plan.original, plan.result) {
 			continue
@@ -447,34 +476,12 @@ func (p *PreparedApply) Apply() error {
 		if p.beforeWrite != nil {
 			p.beforeWrite(plan.requestedPath)
 		}
-		if err := p.verifyCatalog(); err != nil {
-			rollbackErr := p.Rollback()
-			if rollbackErr != nil {
-				return errors.Join(err, rollbackErr)
-			}
-			return err
-		}
-		if err := p.verifyAliases(); err != nil {
-			rollbackErr := p.Rollback()
-			if rollbackErr != nil {
-				return errors.Join(err, rollbackErr)
-			}
-			return err
-		}
-		if err := verifyUnchanged(plan); err != nil {
-			rollbackErr := p.Rollback()
-			if rollbackErr != nil {
-				return errors.Join(err, rollbackErr)
-			}
-			return err
+		if err := p.verifyPending(committed); err != nil {
+			return p.failWithRollback(err)
 		}
 		created, err := atomicfile.EnsureParentDirectory(filepath.Dir(plan.resolvedPath))
 		if err != nil {
-			rollbackErr := p.Rollback()
-			if rollbackErr != nil {
-				return errors.Join(err, rollbackErr)
-			}
-			return err
+			return p.failWithRollback(err)
 		}
 		plan.createdDirs = created
 		mode := plan.originalMode
@@ -486,15 +493,16 @@ func (p *PreparedApply) Apply() error {
 		}
 		if err := writeFile(plan.resolvedPath, plan.result, mode); err != nil {
 			atomicfile.RemoveDirectories(created)
-			rollbackErr := p.Rollback()
-			operationErr := fmt.Errorf("write MCP config %s: %w", plan.requestedPath, err)
-			if rollbackErr != nil {
-				return errors.Join(operationErr, rollbackErr)
-			}
-			return operationErr
+			return p.failWithRollback(fmt.Errorf("write MCP config %s: %w", plan.requestedPath, err))
 		}
-		plan.writtenMode = mode.Perm()
+		plan.writtenMode = atomicfile.ActualPerm(plan.resolvedPath, mode)
 		p.committed = append(p.committed, plan)
+		committed[plan] = true
+	}
+	if len(committed) > 0 {
+		if err := p.verifyPending(committed); err != nil {
+			return p.failWithRollback(err)
+		}
 	}
 	p.applied = true
 	return nil

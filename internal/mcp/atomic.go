@@ -43,10 +43,6 @@ func expectPlanState(plan *filePlan, exists bool, data []byte, mode os.FileMode,
 				return err
 			}
 		}
-	} else if plan.requestedPath != "" {
-		if _, err := verifyTargetCanonical(plan.requestedPath, planCanonical, plan.resolvedPath); err != nil {
-			return err
-		}
 	}
 	primaryResolved, err := verifyTargetCanonical(plan.resolvedPath, planCanonical, plan.resolvedPath)
 	if err != nil {
@@ -60,7 +56,7 @@ func expectPlanState(plan *filePlan, exists bool, data []byte, mode os.FileMode,
 		return errors.New("it was created or removed")
 	case !bytes.Equal(current, data):
 		return errors.New("its content differs")
-	case exists && currentMode != mode.Perm():
+	case exists && !atomicfile.EquivalentPerm(currentMode, mode):
 		return fmt.Errorf("its mode is %v, not %v", currentMode, mode.Perm())
 	}
 	return nil

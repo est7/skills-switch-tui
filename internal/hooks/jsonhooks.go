@@ -452,7 +452,7 @@ func (t *jsonHooksTarget) expect(exists bool, data []byte, mode os.FileMode) err
 		return errors.New("it was created or removed")
 	case !bytes.Equal(current, data):
 		return errors.New("its content differs")
-	case exists && currentMode != mode:
+	case exists && !atomicfile.EquivalentPerm(currentMode, mode):
 		return fmt.Errorf("its mode is %v, not %v", currentMode, mode)
 	}
 	return nil
@@ -472,7 +472,7 @@ func (t *jsonHooksTarget) commit(write writeFunc) error {
 		return fmt.Errorf("write hook config %s: %w", t.requestedPath, err)
 	}
 	t.createdDirs = created
-	t.writtenMode = mode
+	t.writtenMode = atomicfile.ActualPerm(t.resolvedPath, mode)
 	return nil
 }
 

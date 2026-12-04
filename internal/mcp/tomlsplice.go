@@ -1041,7 +1041,10 @@ func deleteTOMLCommaOnly(data []byte, commaPos, minStart, maxEnd int, cursor *in
 }
 
 func appendTOMLAfterKeptTail(data []byte, closeBrace, lastEnd, trailingComma int, items [][]byte, separator string) []splice {
-	itemPrefix := strings.TrimPrefix(separator, ",")
+	itemPrefix := separator
+	if _, afterComma, ok := strings.Cut(separator, ","); ok {
+		itemPrefix = afterComma
+	}
 	if trailingComma >= 0 {
 		insertAt := trailingSameLineTOMLCommentEnd(data, trailingComma+1, closeBrace)
 		var text bytes.Buffer

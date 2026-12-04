@@ -141,14 +141,45 @@ func joinTail(base string, reversedTail []string) string {
 }
 
 func foldPathCase(path, mountPrefix string) string {
-	if mountPrefix != "" && mountPrefix != string(filepath.Separator) {
-		sep := string(filepath.Separator)
+	return foldPathCaseWithSep(path, mountPrefix, string(filepath.Separator))
+}
+
+func foldPathCaseWithSep(path, mountPrefix, sep string) string {
+	if mountPrefix != "" && mountPrefix != sep {
 		if path == mountPrefix {
 			return path
 		}
-		if strings.HasPrefix(path, mountPrefix+sep) {
+		prefix := mountPrefix
+		if !strings.HasSuffix(prefix, sep) {
+			prefix += sep
+		}
+		if strings.HasPrefix(path, prefix) {
 			return mountPrefix + strings.ToLower(path[len(mountPrefix):])
 		}
 	}
 	return strings.ToLower(path)
+}
+
+// caseFoldPrefix walks ancestors of a case-insensitive directory to find the
+// top of its contiguous case-insensitive subtree beneath the deepest
+// case-sensitive ancestor. Components up to and including the returned prefix
+// retain their exact on-disk casing; descendants beneath it are folded.
+func caseFoldPrefix(dirPath string, parentFn func(string) string, isCaseInsensitive func(string) (bool, error)) (string, error) {
+	cur := parentFn(dirPath)
+	for cur != "" && cur != dirPath {
+		caseInsensitive, err := isCaseInsensitive(cur)
+		if err != nil {
+			return "", err
+		}
+		if !caseInsensitive {
+			return dirPath, nil
+		}
+		next := parentFn(cur)
+		if next == cur {
+			break
+		}
+		dirPath = cur
+		cur = next
+	}
+	return "", nil
 }
