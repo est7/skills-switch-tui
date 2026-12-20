@@ -37,7 +37,7 @@ type RunOptions struct {
 	// Stdin is the host's JSON payload, read once.
 	Stdin io.Reader
 	// Environ is the process environment, as os.Environ returns it. The
-	// runner reads the unattended markers from it and passes it to the
+	// runner reads the ME_LANE marker from it and passes it to the
 	// child unchanged.
 	Environ []string
 }

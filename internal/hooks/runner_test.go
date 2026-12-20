@@ -463,10 +463,11 @@ func TestRunnerPolicyScopesTheCall(t *testing.T) {
 		{name: "missing cwd falls back to run", pair: stop, fallback: FallbackRun, policy: "repos: {include: [" + inScope + "]}", payload: "", check: ranVerbatim},
 		{name: "relative cwd falls back to skip", pair: stop, fallback: FallbackSkip, policy: "repos: {include: [" + inScope + "]}", payload: "relative/dir", check: func(t *testing.T, o Outcome) { abstained(t, o, "no usable cwd") }},
 		{name: "missing cwd without a repo scope runs", pair: stop, fallback: FallbackSkip, policy: "enabled: true", payload: "", check: ran},
-		{name: "unattended skip", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"ME_UNATTENDED=1"}, check: func(t *testing.T, o Outcome) { abstained(t, o, "") }},
-		{name: "unattended skip by an owl-dispatch run", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"OWL_DISPATCH_RUN_ID=r1"}, check: func(t *testing.T, o Outcome) { abstained(t, o, "") }},
-		{name: "attended run under unattended skip", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"ME_UNATTENDED=0"}, check: ran},
-		{name: "unattended run by default", pair: stop, policy: "enabled: true", payload: inScope, environ: []string{"AGY_UNATTENDED=true"}, check: ran},
+		{name: "unattended skip", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"ME_LANE=delegated"}, check: func(t *testing.T, o Outcome) { abstained(t, o, "") }},
+		{name: "retired owl-dispatch marker no longer skips", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"OWL_DISPATCH_RUN_ID=r1"}, check: ran},
+		{name: "retired agy marker no longer skips", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"AGY_UNATTENDED=1"}, check: ran},
+		{name: "personal run under unattended skip", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"ME_LANE="}, check: ran},
+		{name: "unattended run by default", pair: stop, policy: "enabled: true", payload: inScope, environ: []string{"ME_LANE=delegated"}, check: ran},
 		{name: "corrupt policy falls back to run", pair: stop, fallback: FallbackRun, policy: "enabled: [", payload: inScope, check: ranVerbatim},
 		{name: "corrupt policy falls back to skip", pair: stop, fallback: FallbackSkip, policy: "failMode: sideways", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "policy.yaml cannot be used") }},
 		{name: "policy that fails plan time falls back", pair: stop, fallback: FallbackSkip, policy: "failMode: closed", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "does not fit this hook") }},
@@ -577,22 +578,24 @@ func TestRunnerOversizedPayloadIsAnInfrastructureFailure(t *testing.T) {
 	}
 }
 
-func TestRunnerUnattendedMarkers(t *testing.T) {
+func TestRunnerLaneMarker(t *testing.T) {
 	for _, tt := range []struct {
 		environ []string
 		want    bool
 	}{
 		{nil, false},
-		{[]string{"ME_UNATTENDED=1"}, true},
-		{[]string{"ME_UNATTENDED=true"}, true},
-		{[]string{"ME_UNATTENDED=0"}, false},
-		{[]string{"ME_UNATTENDED="}, false},
-		{[]string{"AGY_UNATTENDED=yes"}, true},
-		{[]string{"AGY_UNATTENDED=off"}, false},
-		{[]string{"OWL_DISPATCH_RUN=0"}, true},
-		{[]string{"OWL_DISPATCH_RUN_ID=abc"}, true},
-		{[]string{"OWL_DISPATCH_RUN_ID="}, false},
-		{[]string{"OWL_DISPATCH=1"}, false},
+		{[]string{"ME_LANE=delegated"}, true},
+		{[]string{"ME_LANE=1"}, true},
+		{[]string{"ME_LANE=0"}, true},
+		{[]string{"ME_LANE=personal"}, true},
+		{[]string{"ME_LANE= "}, true},
+		{[]string{"ME_LANE="}, false},
+		{[]string{"ME_LANE"}, false},
+		{[]string{"ME_LANES=delegated", "XME_LANE=delegated"}, false},
+		{[]string{"PATH=/bin", "ME_LANE=delegated"}, true},
+		{[]string{"AGY_UNATTENDED=yes"}, false},
+		{[]string{"OWL_DISPATCH_RUN=1"}, false},
+		{[]string{"OWL_DISPATCH_RUN_ID=abc"}, false},
 	} {
 		if got := Unattended(tt.environ); got != tt.want {
 			t.Fatalf("Unattended(%v) = %t, want %t", tt.environ, got, tt.want)

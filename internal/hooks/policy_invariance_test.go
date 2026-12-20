@@ -619,10 +619,10 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 	if got := managedCodexItem(t, report, "PreToolUse", "guard", "pre-bash").Policy["unattended"]; got != "skip" {
 		t.Fatalf("audit policy unattended = %q, want skip", got)
 	}
-	assertSkipped("unattended: skip with ME_UNATTENDED=1", client.Claude, "guard/pre-bash", "PreToolUse", f.workApp, "ME_UNATTENDED=1")
-	assertSkipped("unattended: skip with ME_UNATTENDED=1", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_UNATTENDED=1")
-	assertSkipped("unattended: skip with AGY_UNATTENDED=1", client.Agy, "guard/pre-bash", "PreInvocation", f.workApp, "AGY_UNATTENDED=1")
-	assertSkipped("unattended: skip with ME_UNATTENDED=1", client.Pi, "guard/pre-bash", "tool_call", f.workApp, "ME_UNATTENDED=1")
+	assertSkipped("unattended: skip with ME_LANE=delegated", client.Claude, "guard/pre-bash", "PreToolUse", f.workApp, "ME_LANE=delegated")
+	assertSkipped("unattended: skip with ME_LANE=delegated", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_LANE=delegated")
+	assertSkipped("unattended: skip with ME_LANE=delegated", client.Agy, "guard/pre-bash", "PreInvocation", f.workApp, "ME_LANE=delegated")
+	assertSkipped("unattended: skip with ME_LANE=delegated", client.Pi, "guard/pre-bash", "tool_call", f.workApp, "ME_LANE=delegated")
 	assertRan("unattended: interactive still runs", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp)
 
 	report = update("unattended: bundle override guard skip", func(p *Policy) error {
@@ -638,23 +638,23 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 	if got := managedCodexItem(t, report, "PostToolUse", "extra", "ping").Policy["unattended"]; got != "run" {
 		t.Fatalf("audit policy extra unattended = %q, want run", got)
 	}
-	assertSkipped("unattended: bundle override skips guard", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_UNATTENDED=1")
-	assertSkipped("unattended: bundle override skips guard agy", client.Agy, "guard/pre-bash", "PreInvocation", f.workApp, "AGY_UNATTENDED=1")
-	assertRan("unattended: bundle override leaves extra running", client.Codex, "extra/ping", "PostToolUse", f.workApp, "ME_UNATTENDED=1")
+	assertSkipped("unattended: bundle override skips guard", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_LANE=delegated")
+	assertSkipped("unattended: bundle override skips guard agy", client.Agy, "guard/pre-bash", "PreInvocation", f.workApp, "ME_LANE=delegated")
+	assertRan("unattended: bundle override leaves extra running", client.Codex, "extra/ping", "PostToolUse", f.workApp, "ME_LANE=delegated")
 
 	update("unattended: handler override guard/pre-bash run", func(p *Policy) error {
 		p.Overrides["guard/pre-bash"] = Rules{Unattended: UnattendedRun}
 		return nil
 	})
-	assertRan("unattended: handler override runs under ME_UNATTENDED=1", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_UNATTENDED=1")
-	assertSkipped("unattended: bundle override still skips guard/audit-log under ME_UNATTENDED=1", client.Codex, "guard/audit-log", "PostToolUse", f.workApp, "ME_UNATTENDED=1")
+	assertRan("unattended: handler override runs under ME_LANE=delegated", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_LANE=delegated")
+	assertSkipped("unattended: bundle override still skips guard/audit-log under ME_LANE=delegated", client.Codex, "guard/audit-log", "PostToolUse", f.workApp, "ME_LANE=delegated")
 
 	update("unattended: restore top-level run", func(p *Policy) error {
 		p.Unattended = UnattendedRun
 		p.Overrides = nil
 		return nil
 	})
-	assertRan("unattended: restored run", client.Codex, "guard/audit-log", "PostToolUse", f.workApp, "ME_UNATTENDED=1")
+	assertRan("unattended: restored run", client.Codex, "guard/audit-log", "PostToolUse", f.workApp, "ME_LANE=delegated")
 
 	// Axis 3: repos (include + exclude -> narrowed bundle override -> widened handler override -> cleared).
 	workGlob := filepath.Join(f.root, "work", "*")
