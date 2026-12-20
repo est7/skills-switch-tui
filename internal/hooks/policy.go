@@ -777,23 +777,14 @@ func fallbackVerdict(call Invocation, reason string) Verdict {
 	return verdict
 }
 
-// Unattended reports whether environ marks an unattended run: a truthy
-// ME_UNATTENDED or AGY_UNATTENDED, or any non-empty OWL_DISPATCH_RUN*.
-// Truthy is any non-empty value other than 0, false, no, or off.
+// Unattended reports whether environ marks a delegated-lane run, which the
+// `unattended` policy axis governs: any non-empty ME_LANE. ME_LANE=delegated
+// is the only value emitted; any other non-empty value, a typo included,
+// still counts as delegated, so a variable can never claim the personal lane.
 func Unattended(environ []string) bool {
 	for _, entry := range environ {
-		name, value, _ := strings.Cut(entry, "=")
-		value = strings.TrimSpace(value)
-		switch {
-		case value == "":
-		case strings.HasPrefix(name, "OWL_DISPATCH_RUN"):
+		if name, value, _ := strings.Cut(entry, "="); name == "ME_LANE" && value != "" {
 			return true
-		case name == "ME_UNATTENDED" || name == "AGY_UNATTENDED":
-			switch strings.ToLower(value) {
-			case "0", "false", "no", "off":
-			default:
-				return true
-			}
 		}
 	}
 	return false
