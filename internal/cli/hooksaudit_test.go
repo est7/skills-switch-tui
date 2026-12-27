@@ -195,9 +195,6 @@ func TestHooksAuditOnUninitializedHomeWritesNothing(t *testing.T) {
 // TestHooksAuditProcessExitCodes runs the real binary, so the exit code
 // and the stream split are what a caller sees.
 func TestHooksAuditProcessExitCodes(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds the binary")
-	}
 	binary := filepath.Join(t.TempDir(), "skills-switch")
 	build := exec.Command("go", "build", "-o", binary, "github.com/est7/skills-switch-tui/cmd/skills-switch")
 	if output, err := build.CombinedOutput(); err != nil {

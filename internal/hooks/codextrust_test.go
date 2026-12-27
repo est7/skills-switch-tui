@@ -293,10 +293,13 @@ func (s trustScenario) relativeStatuses(statuses map[string]TrustStatus) map[str
 	return out
 }
 
-// requireCodex finds codex-cli 0.172.0 for the oracle. Only CI without
-// codex skips; a local run without it fails.
+// requireCodex finds codex-cli 0.172.0 for the oracle. Only a -short run and
+// CI without codex skip; a full local run without it fails.
 func requireCodex(t *testing.T) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("the oracle needs codex-cli 0.172.0; the golden subtest pins its hashes")
+	}
 	codex, err := exec.LookPath("codex")
 	if err != nil {
 		if os.Getenv("CI") == "true" {

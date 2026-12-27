@@ -62,9 +62,6 @@ esac
 // handler's exit code, stdout, and stderr reach the client with nothing
 // added, and a fail-closed timeout exits 2 with the runner's message.
 func TestHooksRunProcessExitCodes(t *testing.T) {
-	if testing.Short() {
-		t.Skip("builds the binary")
-	}
 	binary := filepath.Join(t.TempDir(), "skills-switch")
 	build := exec.Command("go", "build", "-o", binary, "github.com/est7/skills-switch-tui/cmd/skills-switch")
 	if output, err := build.CombinedOutput(); err != nil {
