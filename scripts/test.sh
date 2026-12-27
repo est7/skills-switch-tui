@@ -42,6 +42,6 @@ jq -rn '
       | select($result[.key] == "skip" and (.key | endswith(" ") | not))
       | "skipped \(.key): \(.value | lines | map(sub("^\\s*[^ ]+\\.go:[0-9]+: "; "")) | join(" "))"),
     ([$result | to_entries[] | select(.key | test(" [^/]+$")) | .value]
-      | "test.sh: \(map(select(. == "pass")) | length) tests passed, \(map(select(. == "skip")) | length) skipped, \(map(select(. == "fail")) | length) failed")
+      | "test.sh: top-level tests: \(map(select(. == "pass")) | length) passed, \(map(select(. == "skip")) | length) skipped, \(map(select(. == "fail")) | length) failed")
 ' "$events"
 exit "$code"
