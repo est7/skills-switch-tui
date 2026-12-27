@@ -72,16 +72,20 @@ Build the CLI path first, then wrap it in UI. A capability that exists only in t
 Require Go 1.25 or newer.
 
 ```bash
-go test ./...
-go vet ./...
-go test -race ./...
-go build -trimpath -o /tmp/skills-switch ./cmd/skills-switch
+make check   # before every land: build, vet, lint, docs/cli, the tests under the race detector
+make build   # dist/skills-switch
+scripts/test.sh -race ./internal/<package>   # one package, with the reason of each skipped test
 ```
+
+- `make gate` is the full suite. `full.yml` runs it on Linux and macOS, with a Windows job beside it, on a release candidate and every night that `main` has a new commit. Do not wait for it before a land; when a change touches something only another system shows, start `full.yml` by hand on the branch.
+- Outside CI, `make gate` fails unless the codex-cli version pinned in `internal/hooks/codextrust_test.go` is on `PATH`.
+- Run `go test` with `-count=1`. With its result cache on, `go test` spends minutes on the paths that `internal/plugin` looked at.
+- When a command or flag changes, regenerate its reference: `rm -rf docs/cli && go run ./cmd/gendoc`.
 
 Run against the real catalog without mutating it:
 
 ```bash
-/tmp/skills-switch \
+dist/skills-switch \
   --resources /Users/est9/.agents/resources \
   --project /Users/est9/EstProjects/skills-switch-tui \
   tui
@@ -106,7 +110,7 @@ There is no version file to edit. `cmd/skills-switch/main.go` defaults to `dev`;
 -X main.version={{ .Version }}
 ```
 
-Therefore, “bump version” means choosing and pushing the next SemVer Git tag:
+Therefore, “bump version” means choosing the next SemVer version, for its candidate tags and then its final tag:
 
 - patch: compatible bug fix, for example `v0.3.0` to `v0.3.1`;
 - minor: backward-compatible feature, for example `v0.3.0` to `v0.4.0`;
@@ -116,54 +120,38 @@ Never edit generated Homebrew checksums by hand. The tap workflow renders them f
 
 ## Release
 
-Release only from a clean `main` that has been pushed to `origin`.
+A release goes through a candidate: skill `cut-release` has the steps and says who may push a `v*` tag. Never push `vX.Y.Z` without a green `vX.Y.Z-rc.N` on the same commit, and never move a tag that was pushed. What is particular to this repository:
 
-1. Run repository gates:
-
-   ```bash
-   go test ./...
-   go vet ./...
-   go test -race ./...
-   git diff --check
-   ```
-
-2. Validate GoReleaser and all target archives:
-
-   ```bash
-   go run github.com/goreleaser/goreleaser/v2@v2.17.0 check
-   go run github.com/goreleaser/goreleaser/v2@v2.17.0 \
-     release --snapshot --clean
-   ```
-
-3. Regenerate and publish the changelog:
+1. Before the candidate, land the changelog of the new version on `main`. The final tag goes on the same commit, and the archives contain the file:
 
    ```bash
    VERSION=v0.4.0
    npx -y git-cliff --tag "$VERSION" -o CHANGELOG.md
    git add CHANGELOG.md
    git commit -m "docs(changelog): 📝 update for $VERSION"
-   git push origin main
    ```
 
-4. Create and push the chosen tag:
+2. Check the commit, then tag it as the candidate:
 
    ```bash
-   VERSION=v0.4.0
-   git tag -a "$VERSION" -m "$VERSION"
-   git push origin "$VERSION"
+   scripts/verify-promote.sh --rc "$VERSION-rc.1" origin/main
    ```
 
-5. Watch the release workflow and verify the published assets:
+3. `full.yml` runs the full suite and uploads the files as the artifact `candidate`. They already report the final version, so unpack them only under a scratch directory.
+
+4. Before pushing the final tag, an annotated one whose message body is the release notes, check it:
 
    ```bash
-   gh run list --workflow release.yml --limit 3
-   gh run watch <release-run-id> --exit-status
+   scripts/verify-promote.sh "$VERSION"
+   ```
+
+5. `release.yml` publishes the candidate's files. A complete release contains `SHA256SUMS`, `checksums.txt` with the same content, plus macOS, Linux, and Windows archives for both `amd64` and `arm64`:
+
+   ```bash
    gh release view "$VERSION"
    ```
 
-   A complete release contains `checksums.txt` plus macOS, Linux, and Windows archives for both `amd64` and `arm64`.
-
-6. Update the third-party Homebrew tap immediately instead of waiting for its hourly schedule:
+6. Update the third-party Homebrew tap immediately instead of waiting for its hourly schedule. It reads `checksums.txt` from the release, so keep that name:
 
    ```bash
    gh workflow run update-skills-switch.yml \

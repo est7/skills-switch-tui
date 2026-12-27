@@ -32,13 +32,8 @@ archives:
           - zip
 
 checksum:
-  name_template: checksums.txt
+  name_template: SHA256SUMS
 
+# release.yml takes the release notes from the message of the tag.
 changelog:
-  use: git
-  sort: asc
-  filters:
-    exclude:
-      - '^docs:'
-      - '^test:'
-      - '^chore:'
+  disable: true
