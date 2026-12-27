@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"maps"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -293,7 +294,7 @@ func TestAuditClaudeRejectsNonBooleanEnabledPlugins(t *testing.T) {
 
 // Round 2 S1: handler fields decode as Codex's per-variant types.
 func TestAuditCodexRejectsMistypedNativeHandlerFields(t *testing.T) {
-	for name, handler := range map[string]string{
+	handlers := map[string]string{
 		"async string":             `{"type": "command", "command": "x", "async": "true"}`,
 		"async null":               `{"type": "command", "command": "x", "async": null}`,
 		"timeout string":           `{"type": "command", "command": "x", "timeout": "3"}`,
@@ -307,7 +308,9 @@ func TestAuditCodexRejectsMistypedNativeHandlerFields(t *testing.T) {
 		"group hooks null":         `__hooks_null__`,
 		"hooks file hooks null":    `__file_hooks_null__`,
 		"group matcher non-string": `__matcher_number__`,
-	} {
+	}
+	maps.Copy(handlers, codexRefusedHandlers)
+	for name, handler := range handlers {
 		t.Run(name, func(t *testing.T) {
 			f := newCodexFixture(t)
 			body := `{"hooks": {"Stop": [{"hooks": [` + handler + `]}]}}`
@@ -333,11 +336,11 @@ func TestAuditCodexAcceptsEveryNativeHandlerField(t *testing.T) {
 	f := newCodexFixture(t)
 	f.write(f.userHooks, `{"hooks": {
   "PreToolUse": [{"matcher": null, "hooks": [
-    {"type": "command", "command": "full", "commandWindows": "full.exe", "timeout": 5, "async": true, "statusMessage": "s", "additionalContextLimit": 0, "server": "ignored by command"},
-    {"type": "command", "command": "nulls", "commandWindows": null, "timeout": null, "statusMessage": null, "additionalContextLimit": null}
+    {"type": "command", "command": "full", "commandWindows": "full.exe", "timeout": 5, "async": true, "statusMessage": "s", "onFailure": "continue", "includeWorkspaceRoots": true, "additionalContextLimit": 0, "server": "ignored by command"},
+    {"type": "command", "command": "nulls", "commandWindows": null, "timeout": null, "statusMessage": null, "onFailure": null, "additionalContextLimit": null}
   ]}],
   "Stop": [{"hooks": [
-    {"type": "mcp_tool", "server": "s", "tool": "t", "input": {"k": [1, "a", {"n": 1.5}]}, "timeout": 2, "statusMessage": "m", "command": "ignored by mcp_tool"},
+    {"type": "mcp_tool", "server": "s", "tool": "t", "input": {"k": [1, "a", {"n": 1.5}]}, "timeout": 2, "statusMessage": "m", "onFailure": "block", "includeWorkspaceRoots": true, "additionalContextLimit": 1, "command": "ignored by mcp_tool"},
     {"type": "mcp_tool", "server": "s", "tool": "no-input"},
     {"type": "prompt", "prompt": "anything"},
     {"type": "agent"}

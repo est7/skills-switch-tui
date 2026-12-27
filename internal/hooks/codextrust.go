@@ -22,8 +22,8 @@ import (
 	"github.com/est7/skills-switch-tui/internal/client"
 )
 
-// Codex 0.172.0 approves a hook by hashing a normalized declaration
-// (codex-rs rust-v0.172.0 hooks/src/engine/discovery.rs hook_hash,
+// Codex 0.180.0 approves a hook by hashing a normalized declaration
+// (codex-rs rust-v0.180.0 hooks/src/engine/discovery.rs hook_hash,
 // config/src/fingerprint.rs version_for_toml): sha256 over the sorted,
 // compact serde_json form of {event_name, matcher?, hooks: [handler]}. A
 // plugin hook also pins its plugin's contents, either in
@@ -33,27 +33,29 @@ import (
 
 // codexEvent is what Codex's discovery does per event: the [hooks.state]
 // key label, whether a group's matcher counts (matcher_pattern_for_event),
-// whether timeouts follow SessionEnd's 1..3 s rule, and whether
-// additionalContextLimit applies.
+// whether timeouts follow SessionEnd's 1..3 s rule, whether
+// additionalContextLimit applies, and whether the event has nothing to
+// block, so that Codex skips a hook of it with onFailure "block".
 type codexEvent struct {
-	label   string
-	matches bool
-	short   bool
-	context bool
+	label      string
+	matches    bool
+	short      bool
+	context    bool
+	unblocking bool
 }
 
 // codexEvents are the event names Codex loads (HookEventsToml in pinned
 // protocol/src/hooks.rs). Codex ignores any other key.
 var codexEvents = map[string]codexEvent{
-	"PreModelRequest":   {label: "pre_model_request"},
-	"PostModelRequest":  {label: "post_model_request"},
+	"PreModelRequest":   {label: "pre_model_request", unblocking: true},
+	"PostModelRequest":  {label: "post_model_request", unblocking: true},
 	"PreToolUse":        {label: "pre_tool_use", matches: true, context: true},
 	"PermissionRequest": {label: "permission_request", matches: true},
 	"PostToolUse":       {label: "post_tool_use", matches: true, context: true},
 	"PreCompact":        {label: "pre_compact", matches: true},
 	"PostCompact":       {label: "post_compact", matches: true},
 	"SessionStart":      {label: "session_start", matches: true, context: true},
-	"SessionEnd":        {label: "session_end", matches: true, short: true},
+	"SessionEnd":        {label: "session_end", matches: true, short: true, unblocking: true},
 	"UserPromptSubmit":  {label: "user_prompt_submit", context: true},
 	"SubagentStart":     {label: "subagent_start", matches: true, context: true},
 	"SubagentStop":      {label: "subagent_stop", matches: true},
@@ -61,9 +63,14 @@ var codexEvents = map[string]codexEvent{
 	"Interrupt":         {label: "interrupt", short: true},
 }
 
-// codexDefaultContextLimit is DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT: a limit equal
-// to it is left out of the hashed declaration.
-const codexDefaultContextLimit = 2500
+const (
+	// codexDefaultContextLimit is DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT: a limit
+	// equal to it is left out of the hashed declaration.
+	codexDefaultContextLimit = 2500
+	// codexMCPContextLimit is MAX_MCP_HOOK_CONTEXT_TOKENS, which an MCP hook
+	// gets for a limit of 0 or above it.
+	codexMCPContextLimit = 10_000
+)
 
 // timeout is normalize_command_hook: SessionEnd and Interrupt default to
 // 1 s and clamp to 1..3 s; every other event defaults to 600 s, at least 1.
@@ -80,6 +87,22 @@ func (e codexEvent) timeout(declared *uint64) uint64 {
 	}
 }
 
+// contextLimit is normalize_additional_context_limit without the default,
+// which Codex does not hash: nil on an event that adds no context.
+func (e codexEvent) contextLimit(kind HandlerType, declared *uint64) *uint64 {
+	if !e.context || declared == nil {
+		return nil
+	}
+	limit := *declared
+	if kind == TypeMCPTool && (limit < 1 || limit > codexMCPContextLimit) {
+		limit = codexMCPContextLimit
+	}
+	if limit == codexDefaultContextLimit {
+		return nil
+	}
+	return &limit
+}
+
 // codexHandler holds the handler fields Codex hashes and that the shared
 // hookHandler does not carry.
 type codexHandler struct {
@@ -87,16 +110,24 @@ type codexHandler struct {
 	timeout                *uint64
 	async                  bool
 	statusMessage          *string
+	onFailure              *string
+	includeWorkspaceRoots  bool
 	additionalContextLimit *uint64
 	input                  map[string]any
 }
+
+// The values of onFailure (HookFailurePolicy).
+const (
+	codexFailureContinue = "continue"
+	codexFailureBlock    = "block"
+)
 
 // codexDeclaration returns the trusted_hash Codex computes for a handler
 // decodeCodexHandler decoded, of event in a group with matcher. It returns
 // an error for a handler Codex skips at load and never lists or runs: an
 // empty command, an MCP tool on SessionEnd or without a server and tool,
-// and prompt and agent hooks. Whether the matcher compiles is
-// codexMatcherVerdict's call.
+// onFailure "block" where Codex cannot block, and prompt and agent hooks.
+// Whether the matcher compiles is codexMatcherVerdict's call.
 func codexDeclaration(event string, matcher *string, handler hookHandler) (string, error) {
 	spec := codexEvents[event]
 	if !spec.matches {
@@ -105,6 +136,9 @@ func codexDeclaration(event string, matcher *string, handler hookHandler) (strin
 	fields := handler.codex
 	var normalized map[string]any
 	command := handler.Command
+	if fields.onFailure != nil && *fields.onFailure == codexFailureBlock && (spec.unblocking || fields.async) {
+		return "", errors.New(`onFailure "block" needs a synchronous hook of an event that can block`)
+	}
 	switch HandlerType(handler.Type) {
 	case TypeCommand:
 		if runtime.GOOS == "windows" && fields.commandWindows != nil {
@@ -114,9 +148,6 @@ func codexDeclaration(event string, matcher *string, handler hookHandler) (strin
 			return "", errors.New("its command is empty")
 		}
 		normalized = map[string]any{"type": "command", "command": command, "timeout": spec.timeout(fields.timeout), "async": fields.async}
-		if limit := fields.additionalContextLimit; spec.context && limit != nil && *limit != codexDefaultContextLimit {
-			normalized["additionalContextLimit"] = *limit
-		}
 	case TypeMCPTool:
 		if event == "SessionEnd" {
 			return "", errors.New("SessionEnd does not run MCP tool hooks")
@@ -134,6 +165,15 @@ func codexDeclaration(event string, matcher *string, handler hookHandler) (strin
 	}
 	if fields.statusMessage != nil {
 		normalized["statusMessage"] = *fields.statusMessage
+	}
+	if fields.onFailure != nil {
+		normalized["onFailure"] = *fields.onFailure
+	}
+	if fields.includeWorkspaceRoots {
+		normalized["includeWorkspaceRoots"] = true
+	}
+	if limit := spec.contextLimit(HandlerType(handler.Type), fields.additionalContextLimit); limit != nil {
+		normalized["additionalContextLimit"] = *limit
 	}
 	identity := map[string]any{"event_name": spec.label, "hooks": []any{normalized}}
 	if matcher != nil {
@@ -279,21 +319,15 @@ func codexTOMLValue(value any) (any, bool) {
 	}
 }
 
-// codexTOMLNumber is the text Codex's serde_json (1.0.149 with
+// codexTOMLNumber is the text Codex's serde_json (1.0.157 with
 // arbitrary_precision) keeps for a JSON number literal, or false when
-// deserialize_mcp_tool_input rejects it. An integer that fits i64 or u64 is
-// kept as that integer, which turns -0 into 0, and one that fits u64 but
-// not i64 is rejected; any other literal is kept as scanned, with its
-// exponent marker lowercased and a + added when it has no sign.
+// deserialize_mcp_tool_input rejects it: an integer that fits u64 but not
+// i64. Any other literal is kept as scanned, -0 included, with its exponent
+// marker lowercased and a + added when it has no sign.
 func codexTOMLNumber(literal string) (codexNumber, bool) {
 	if !strings.ContainsAny(literal, ".eE") {
-		if value, err := strconv.ParseInt(literal, 10, 64); err == nil {
-			return codexNumber(strconv.FormatInt(value, 10)), true
-		}
-		if _, err := strconv.ParseUint(literal, 10, 64); err == nil {
-			return "", false
-		}
-		return codexNumber(literal), true
+		value, err := strconv.ParseUint(literal, 10, 64)
+		return codexNumber(literal), err != nil || value <= math.MaxInt64
 	}
 	mantissa, exponent, scientific := strings.Cut(strings.ReplaceAll(literal, "E", "e"), "e")
 	if !scientific {

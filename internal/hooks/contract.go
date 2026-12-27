@@ -12,7 +12,7 @@ import (
 // whether the host blocks on the hook, what output abstains (leaves the
 // host's own decision in place), what output denies, and the host's fixed
 // outer timeout. Sources: Claude Code 2.1.332 (event list from the binary,
-// timeouts from its changelog), Codex 0.172.0 (codexEvents), agy 1.5.20
+// timeouts from its changelog), Codex 0.180.0 (codexEvents), agy 1.5.20
 // docs/hooks.md, and Pi, whose extension calls the runner itself (C22).
 
 // claudeEvents are the hook events Claude Code 2.1.332 loads.

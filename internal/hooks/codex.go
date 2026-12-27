@@ -49,7 +49,7 @@ type codexPluginState struct {
 // hooks.json; CODEX_HOME is its parent. Approvals and enabled flags live in
 // the user config's [hooks.state].
 //
-// Options.UserHome is Codex run without CODEX_HOME: Codex 0.172.0 then
+// Options.UserHome is Codex run without CODEX_HOME: Codex 0.180.0 then
 // takes $HOME/.codex as given, so [hooks.state] keys and .hook-trust names
 // keep any symlink in UserHome. A CODEX_HOME override, which Codex
 // canonicalizes, is not an audit input (utils/home-dir find_codex_home).
@@ -107,7 +107,7 @@ func readCodex(a *audit, definition client.Definition) {
 	a.diagnoseStaleCodexState(definition.ID, user, scan)
 }
 
-// codexProjectDirs lists the directories whose .codex folder Codex 0.172.0
+// codexProjectDirs lists the directories whose .codex folder Codex 0.180.0
 // reads as project layers: from the project root (the nearest ancestor of
 // the project holding a project_root_markers entry, .git by default) down
 // to the project itself, lowest precedence first (config/src/loader/mod.rs
@@ -137,7 +137,7 @@ func codexProjectDirs(project string, user codexConfig, codexHome string) []stri
 }
 
 // codexHooksFolder is the .codex folder a project layer at dir takes its
-// hook declarations from. In a linked Git worktree Codex 0.172.0 keeps the
+// hook declarations from. In a linked Git worktree Codex 0.180.0 keeps the
 // worktree layer's other settings, [features] and trust included, but reads
 // both hooks.json and inline config.toml hooks from the same relative
 // folder of the main checkout (config/src/loader/mod.rs
@@ -161,7 +161,7 @@ func codexHooksFolder(dir string) (string, bool) {
 }
 
 // codexProjectTrust is whether Codex loads a project .codex layer: its
-// hooks.json, inline hooks, and [features]. Codex 0.172.0 loads a project
+// hooks.json, inline hooks, and [features]. Codex 0.180.0 loads a project
 // layer only when its directory's [projects."<dir>"].trust_level in the user
 // config is "trusted" (codex-rs config/src/loader/mod.rs decision_for_dir).
 type codexProjectTrust struct {
@@ -400,12 +400,13 @@ func decodeCodexGroups(raw json.RawMessage) ([]hookGroup, error) {
 // protocol/src/hooks.rs HookHandlerConfig does: an internally tagged enum
 // whose variants ignore keys they do not declare.
 //   - command: command (string), commandWindows (alias command_windows,
-//     not both) and statusMessage (optional strings), timeout and
-//     additionalContextLimit (optional unsigned integers), async (Boolean,
-//     default false).
+//     not both; optional string), async (Boolean, default false).
 //   - mcp_tool: server and tool (strings), input (an object Codex can
-//     hash, default empty), timeout (optional unsigned integer),
-//     statusMessage (optional string).
+//     hash, default empty).
+//   - command and mcp_tool: statusMessage (optional string), timeout and
+//     additionalContextLimit (optional unsigned integers), onFailure
+//     (optional, "continue" or "block"), includeWorkspaceRoots (Boolean,
+//     default false).
 //   - prompt, agent: no fields.
 //
 // An optional field accepts null; a defaulted one does not.
@@ -426,15 +427,12 @@ func decodeCodexHandler(raw json.RawMessage) (hookHandler, error) {
 		err = errors.Join(
 			requiredField(fields, "command", &handler.Command),
 			codexCommandWindows(fields, &codex.commandWindows),
-			optionalField(fields, "statusMessage", &codex.statusMessage),
-			optionalUint(fields, "additionalContextLimit", &codex.additionalContextLimit),
 			defaultedField(fields, "async", &codex.async),
 		)
 	case string(TypeMCPTool):
 		err = errors.Join(
 			requiredField(fields, "server", &handler.Server),
 			requiredField(fields, "tool", &handler.Tool),
-			optionalField(fields, "statusMessage", &codex.statusMessage),
 		)
 		if raw, ok := fields["input"]; ok {
 			input, valid := codexMCPInput(raw)
@@ -448,7 +446,14 @@ func decodeCodexHandler(raw json.RawMessage) (hookHandler, error) {
 	default:
 		return hookHandler{}, fmt.Errorf("unknown handler type %q", kind)
 	}
-	err = errors.Join(err, optionalUint(fields, "timeout", &codex.timeout))
+	err = errors.Join(
+		err,
+		optionalField(fields, "statusMessage", &codex.statusMessage),
+		optionalUint(fields, "timeout", &codex.timeout),
+		optionalUint(fields, "additionalContextLimit", &codex.additionalContextLimit),
+		codexOnFailure(fields, &codex.onFailure),
+		defaultedField(fields, "includeWorkspaceRoots", &codex.includeWorkspaceRoots),
+	)
 	if err != nil {
 		return hookHandler{}, err
 	}
@@ -472,6 +477,17 @@ func codexCommandWindows(fields map[string]json.RawMessage, target **string) err
 	default:
 		return optionalField(fields, "commandWindows", target)
 	}
+}
+
+// codexOnFailure decodes onFailure, for which serde knows two values.
+func codexOnFailure(fields map[string]json.RawMessage, target **string) error {
+	if err := optionalField(fields, "onFailure", target); err != nil {
+		return err
+	}
+	if policy := *target; policy != nil && *policy != codexFailureContinue && *policy != codexFailureBlock {
+		return fmt.Errorf("onFailure: %q is neither %q nor %q", *policy, codexFailureContinue, codexFailureBlock)
+	}
+	return nil
 }
 
 // requiredField decodes a field serde requires: present and not null.

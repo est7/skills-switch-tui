@@ -12,13 +12,11 @@
 - composite plugins (`plugins/<id>.yaml`) that compose Skills, MCP servers, hook bundles, and file resources into one atomic two-phase transaction across `codex`, `claude`, `agy`, and `pi`;
 - Git-submodule-backed Skill source repositories.
 
-Repository path: `/Users/est9/EstProjects/skills-switch-tui`
+Related paths (the commands in this file run from the root of a checkout of this repository):
 
-Related paths:
-
-- resource SSOT: `/Users/est9/.agents/resources`
-- registered self source: `/Users/est9/.agents/resources/skills/vendor/shared/skills-switch-tui`
-- Homebrew tap: `/Users/est9/EstProjects/homebrew-tap`
+- resource SSOT: `~/.agents/resources`
+- registered self source: `~/.agents/resources/skills/vendor/shared/est7/skills-switch-tui`
+- Homebrew tap: the repository `est7/homebrew-tap`; Homebrew's own clone of it is at `brew --repository est7/tap`
 - bundled operator Skill: `skills/skills-switch/SKILL.md`
 - marketplace registration: `.agents/plugins/marketplace.json`
 
@@ -86,8 +84,8 @@ Run against the real catalog without mutating it:
 
 ```bash
 dist/skills-switch \
-  --resources /Users/est9/.agents/resources \
-  --project /Users/est9/EstProjects/skills-switch-tui \
+  --resources ~/.agents/resources \
+  --project "$PWD" \
   tui
 ```
 
@@ -97,7 +95,7 @@ Validate the bundled Skill and marketplace after changing either:
 
 ```bash
 uv run --no-project --with pyyaml \
-  python /Users/est9/.codex/skills/.system/skill-creator/scripts/quick_validate.py \
+  python ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py \
   skills/skills-switch
 jq empty .agents/plugins/marketplace.json
 ```
@@ -122,11 +120,11 @@ Never edit generated Homebrew checksums by hand. The tap workflow renders them f
 
 A release goes through a candidate: skill `cut-release` has the steps and says who may push a `v*` tag. Never push `vX.Y.Z` without a green `vX.Y.Z-rc.N` on the same commit, and never move a tag that was pushed. What is particular to this repository:
 
-1. Before the candidate, land the changelog of the new version on `main`. The final tag goes on the same commit, and the archives contain the file:
+1. Before the candidate, land the changelog of the new version on `main`. The final tag goes on the same commit, and the archives contain the file. The command adds a draft of the new section and leaves the older ones, which were edited by hand, as they are; rewrite the draft for the people who use the tool:
 
    ```bash
-   VERSION=v0.4.0
-   npx -y git-cliff --tag "$VERSION" -o CHANGELOG.md
+   VERSION=vX.Y.Z   # the version to release, not one that has a section
+   npx -y git-cliff --unreleased --tag "$VERSION" --prepend CHANGELOG.md
    git add CHANGELOG.md
    git commit -m "docs(changelog): 📝 update for $VERSION"
    ```
@@ -167,7 +165,7 @@ A release goes through a candidate: skill `cut-release` has the steps and says w
 7. Refresh the local tap and verify the shipped binary:
 
    ```bash
-   git -C /Users/est9/EstProjects/homebrew-tap pull --ff-only
+   git -C "$(brew --repository est7/tap)" pull --ff-only
    brew upgrade est7/tap/skills-switch
    brew test est7/tap/skills-switch
    skills-switch version
@@ -180,7 +178,7 @@ A release goes through a candidate: skill `cut-release` has the steps and says w
    skills-switch source list --json | \
      jq '.[] | select(.id == "vendor-shared/est7/skills-switch-tui")'
    skills-switch \
-     --project /Users/est9/EstProjects/skills-switch-tui \
+     --project "$PWD" \
      skills list --json | \
      jq '.skills[] | select(.id == "vendor-shared/est7/skills-switch-tui/skills/skills-switch")'
    ```
