@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.23.0] - 2026-12-27
+
+### Features
+
+- **hooks:** Let a non-empty `ME_LANE` alone mark a run as unattended for `hooks policy` (`unattended: skip`); launchers set `ME_LANE=delegated`. `ME_UNATTENDED`, `AGY_UNATTENDED`, and `OWL_DISPATCH_RUN*` no longer count, so a launcher that sets only those now runs the handlers that `unattended: skip` used to skip
+
+### Bug Fixes
+
+- **hooks:** Judge Codex hooks in `hooks audit` as Codex 0.180.0 does. An approved hook with `onFailure` or `includeWorkspaceRoots`, or an MCP hook with `additionalContextLimit` or the integer `-0` in its input, is no longer called `modified`; a hook that Codex skips because its `onFailure: "block"` cannot block is reported as skipped; and a file that Codex refuses for a wrong value of the first two is an error. With an older Codex, these hooks can show a status that Codex does not
+
+### Documentation
+
+- **docs:** Describe `make check`, `make gate`, and release candidates, and record what the release pipeline was seen to do
+- **docs:** Correct the paths in `CLAUDE.md`, and give a changelog command that keeps the older sections
+
+### Testing
+
+- **hooks:** Compare every pinned Codex hash, number, matcher, and refused handler with the installed Codex, now 0.180.0
+- Run the full suite without the result cache of `go test`, and print why each test was skipped
+
+### Build
+
+- **release:** Publish only the files that a green release candidate built. The archives keep their names, and a release also contains `SHA256SUMS`
+
 ## [v0.22.0] - 2026-12-04
 
 ### Features
