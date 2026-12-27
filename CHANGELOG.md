@@ -10,7 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Bug Fixes
 
-- **hooks:** Judge Codex hooks in `hooks audit` as Codex 0.180.0 does. An approved hook with `onFailure` or `includeWorkspaceRoots`, or an MCP hook with `additionalContextLimit` or the integer `-0` in its input, is no longer called `modified`; a hook that Codex skips because its `onFailure: "block"` cannot block is reported as skipped; and a file that Codex refuses for a wrong value of the first two is an error. With an older Codex, these hooks can show a status that Codex does not
+- **hooks:** Judge Codex hooks in `hooks audit` as Codex 0.180.0 does. An approved hook with `onFailure` or `includeWorkspaceRoots`, or an MCP hook with `additionalContextLimit` or the integer `-0` in its input, is no longer called `modified`; a hook that Codex skips because its `onFailure: "block"` cannot block is reported as skipped; and a file that Codex refuses for a wrong value of the first two is an error, and `hooks bundle enable` and `disable` do not write to it. With an older Codex, these hooks can show a status that Codex does not
 
 ### Documentation
 
@@ -19,7 +19,7 @@ All notable changes to this project will be documented in this file.
 
 ### Testing
 
-- **hooks:** Compare every pinned Codex hash, number, matcher, and refused handler with the installed Codex, now 0.180.0
+- **hooks:** Move the comparison with an installed Codex to 0.180.0, and let it cover the pinned declaration hashes, TOML numbers, and matchers, and the handlers that Codex 0.180.0 refuses for `onFailure`, `includeWorkspaceRoots`, `additionalContextLimit`, or MCP input
 - Run the full suite without the result cache of `go test`, and print why each test was skipped
 
 ### Build

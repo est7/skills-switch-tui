@@ -123,7 +123,7 @@ A release goes through a candidate: skill `cut-release` has the steps and says w
 1. Before the candidate, land the changelog of the new version on `main`. The final tag goes on the same commit, and the archives contain the file. The command adds a draft of the new section and leaves the older ones, which were edited by hand, as they are; rewrite the draft for the people who use the tool:
 
    ```bash
-   VERSION=v0.4.0
+   VERSION=vX.Y.Z   # the version to release, not one that has a section
    npx -y git-cliff --unreleased --tag "$VERSION" --prepend CHANGELOG.md
    git add CHANGELOG.md
    git commit -m "docs(changelog): 📝 update for $VERSION"
