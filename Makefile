@@ -15,10 +15,12 @@ vet:
 	go vet ./...
 
 # The linter and the Go release it is built with are pinned, so every machine
-# reports the same issues. .golangci.yml also makes it check the format.
-GOLANGCI_LINT := github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.6.2
+# reports the same issues. .golangci.yml also makes it check the format. A key
+# it does not know it ignores, so config verify (needs the network) comes first.
+GOLANGCI_LINT = GOTOOLCHAIN="go$$(go list -m -f '{{.GoVersion}}')" go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.6.2
 lint:
-	GOTOOLCHAIN="go$$(go list -m -f '{{.GoVersion}}')" go run $(GOLANGCI_LINT) run
+	$(GOLANGCI_LINT) config verify
+	$(GOLANGCI_LINT) run
 
 # cli-docs compares docs/cli with what the commands say now and changes nothing.
 cli-docs:
