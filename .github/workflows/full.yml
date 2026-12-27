@@ -1,0 +1,123 @@
+# The full suite: release candidates, nightly, and by hand. A candidate also
+# builds the files that release.yml later publishes unchanged. This workflow
+# stays read-only and uses no secret, so a candidate cannot publish anything.
+name: full
+
+on:
+  push:
+    tags: ["v*-*"]
+  schedule:
+    - cron: "43 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - id: plan
+        name: check the tag, or skip a commit that is already green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = tag ]; then
+            re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$'
+            if ! [[ $REF_NAME =~ $re ]]; then
+              echo "::error::$REF_NAME is not a candidate tag (vX.Y.Z-rc.N)"
+              exit 1
+            fi
+            echo "version=${REF_NAME%-rc.*}" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT" = schedule ]; then
+            green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/full.yml/runs?head_sha=$SHA&status=success&per_page=1" --jq .total_count)
+            if [ "$green" -gt 0 ]; then
+              echo "::notice::$SHA is already green"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+  gate:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: make gate
+
+  # Most tests make symlinks, which a Windows runner may not without elevated
+  # rights. So this job compiles and vets every package, the Windows-only
+  # implementations included, and runs the tests of file locking, which need none.
+  windows:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go build ./cmd/skills-switch
+      - run: scripts/test.sh -race ./internal/filelock/...
+
+  # Runs beside the suite, so the files can be tried early.
+  candidate:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: v2.17.0
+          install-only: true
+      # The files carry the final version number, vX.Y.Z without -rc.N.
+      - name: build
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          make dist VERSION="$VERSION"
+          cd dist && sha256sum -c SHA256SUMS
+      # goreleaser leaves its build directories in dist/ too.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: candidate
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+            dist/checksums.txt
+          if-no-files-found: error
+          overwrite: true # a rerun of this job replaces its own upload
+          retention-days: 90
