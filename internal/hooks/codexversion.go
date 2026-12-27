@@ -11,7 +11,7 @@ import (
 const codexDefaultPluginVersion = "local"
 
 // codexActiveVersion picks the cached version directory Codex loads, as
-// pinned Codex rust-v0.172.0 core-plugin-common/src/installed.rs
+// pinned Codex rust-v0.180.0 core-plugin-common/src/installed.rs
 // active_plugin_version does: real directories (a `latest` symlink is not
 // one) with a valid version name, `local` when present, otherwise the
 // highest. It also returns the versions Codex leaves unused.

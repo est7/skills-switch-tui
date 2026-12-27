@@ -24,7 +24,7 @@ const (
 
 var codexPlainMatcher = regexp.MustCompile(`^[A-Za-z0-9_|]+$`)
 
-// codexMatcherVerdict decides whether Codex 0.172.0's HookMatcher::new
+// codexMatcherVerdict decides whether Codex 0.180.0's HookMatcher::new
 // accepts a matcher: "", "*", and plain name lists always; anything else
 // must compile with Rust's regex crate. Go's RE2 stands in for it only on
 // the syntax both read alike. The pattern is scanned first: a construct
@@ -33,7 +33,7 @@ var codexPlainMatcher = regexp.MustCompile(`^[A-Za-z0-9_|]+$`)
 // syntax the scan does not model leaves it unsure. The returned reason
 // explains a verdict other than matcherLoads.
 //
-// The verdicts are pinned against codex-cli 0.172.0 hooks/list in
+// The verdicts are pinned against codex-cli 0.180.0 hooks/list in
 // TestCodexMatcherVerdictMatchesCodex.
 func codexMatcherVerdict(matcher string) (matcherVerdict, string) {
 	if matcher == "" || matcher == "*" || codexPlainMatcher.MatchString(matcher) {

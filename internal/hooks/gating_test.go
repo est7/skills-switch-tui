@@ -165,7 +165,7 @@ func TestAuditCodexProjectTrustLookup(t *testing.T) {
 }
 
 // TestAuditCodexLinkedWorktreeTakesHooksFromTheMainCheckout pins how
-// Codex 0.172.0 loads a linked worktree's project layer: trust and
+// Codex 0.180.0 loads a linked worktree's project layer: trust and
 // [features] from the worktree's own .codex, hook declarations (hooks.json
 // and inline config.toml hooks) from the main checkout's matching folder.
 func TestAuditCodexLinkedWorktreeTakesHooksFromTheMainCheckout(t *testing.T) {
