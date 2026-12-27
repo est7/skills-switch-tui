@@ -123,9 +123,16 @@ skills-switch init
 For local development, Go 1.25 or newer is required:
 
 ```sh
-go test ./...
-go build -o dist/skills-switch ./cmd/skills-switch
+make build # dist/skills-switch
+make check # what a change must pass before it lands
 ```
+
+| Command | What it runs | When |
+| --- | --- | --- |
+| `make check` | build, vet, lint, the generated `docs/cli`, and the tests under the race detector | before every land; `ci.yml` on every pull request and push to `main` (Linux) |
+| `make gate` | the same, with the comparison against an installed Codex | `full.yml` on Linux and macOS, for a release candidate and every night that `main` has a new commit |
+
+`full.yml` also compiles and vets every package on Windows and runs the tests of file locking there. Outside CI, `make gate` needs the exact codex-cli version that the comparison is pinned to and fails without it. The tests need `jq`.
 
 ## Usage
 
@@ -416,9 +423,8 @@ Accepted values are `auto`, `en`, and `zh`. JSON field names, client IDs, skill 
 
 ## Release
 
-Tags matching `v*` run the test suite and publish macOS, Linux, and Windows archives with GoReleaser. The `est7/homebrew-tap` repository independently follows the latest stable release and regenerates its Formula without a cross-repository token. Local release validation can be run with:
+A release goes through a candidate. The tag `vX.Y.Z-rc.N` makes `full.yml` run the full suite on Linux, macOS, and Windows and build the archives, which already carry the version `X.Y.Z`. It has no permission to publish them. The tag `vX.Y.Z` goes on the commit of the highest candidate, once that is green; its message becomes the release notes. `release.yml` checks this with `scripts/verify-promote.sh` and publishes the candidate's files unchanged.
 
-```sh
-goreleaser check
-goreleaser release --snapshot --clean
-```
+A release holds six archives, `SHA256SUMS`, and `checksums.txt`, a copy of `SHA256SUMS` under the name that `est7/homebrew-tap` reads. The tap follows the latest stable release by itself, without a cross-repository token.
+
+With GoReleaser v2.17.0 on `PATH`, `make dist VERSION=vX.Y.Z` builds the same files into `dist/`.
