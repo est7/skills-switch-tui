@@ -101,12 +101,15 @@ jobs:
           distribution: goreleaser
           version: v2.17.0
           install-only: true
-      # The files carry the final version number, vX.Y.Z without -rc.N.
+      # The files carry the final version number, vX.Y.Z without -rc.N. Go puts
+      # the tag of the commit into the binary, so the final tag exists here, and
+      # only here.
       - name: build
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
+          git tag "$VERSION"
           make dist VERSION="$VERSION"
           cd dist && sha256sum -c SHA256SUMS
       # goreleaser leaves its build directories in dist/ too.
