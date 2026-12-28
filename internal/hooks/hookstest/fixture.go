@@ -63,11 +63,12 @@ func Build(t testing.TB, malformed bool) Fixture {
 		Resources: filepath.Join(root, "resources"),
 		tripwire:  filepath.Join(root, "tripwire-fired"),
 	}
-	for _, dir := range []string{f.Home, filepath.Join(f.Project, ".git"), f.Resources} {
+	for _, dir := range []string{f.Home, f.Resources} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	f.write(t, "project/.git/HEAD", "ref: refs/heads/main\n")
 	tripwire := f.write(t, "home/bin/tripwire", "#!/bin/sh\ntouch '"+f.tripwire+"'\n")
 	if err := os.Chmod(tripwire, 0o755); err != nil {
 		t.Fatal(err)
