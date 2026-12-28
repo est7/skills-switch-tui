@@ -6,14 +6,13 @@ import (
 	"strings"
 )
 
-// markerRoot returns the nearest ancestor of dir, dir included, that holds
-// any of markers as a file or directory.
-func markerRoot(dir string, markers []string) (string, bool) {
+// gitCheckoutRoot returns the root of the Git checkout holding dir: the
+// nearest ancestor, dir included, with a .git directory or a linked
+// worktree's .git file. Codex has a rule of its own, codexMarkerRoot.
+func gitCheckoutRoot(dir string) (string, bool) {
 	for current := filepath.Clean(dir); ; current = filepath.Dir(current) {
-		for _, marker := range markers {
-			if _, err := os.Lstat(filepath.Join(current, marker)); err == nil {
-				return current, true
-			}
+		if _, err := os.Lstat(filepath.Join(current, ".git")); err == nil {
+			return current, true
 		}
 		if parent := filepath.Dir(current); parent == current {
 			return "", false
@@ -21,14 +20,8 @@ func markerRoot(dir string, markers []string) (string, bool) {
 	}
 }
 
-// gitCheckoutRoot returns the root of the Git checkout holding dir: the
-// nearest ancestor with a .git directory or a linked worktree's .git file.
-func gitCheckoutRoot(dir string) (string, bool) {
-	return markerRoot(dir, []string{".git"})
-}
-
 // mainRepoRoot returns the main checkout of a linked worktree, which is
-// where Codex and Antigravity look up trust for it; any other checkout is
+// where Antigravity looks up trust for it; any other checkout is
 // its own main checkout. A .git file that does not lead to a readable
 // commondir leaves the checkout as its own root.
 func mainRepoRoot(checkout string) string {
