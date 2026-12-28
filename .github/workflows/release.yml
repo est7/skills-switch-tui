@@ -86,7 +86,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          hil=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG/status?per_page=100" --jq '.statuses[] | select(.context == "hil") | "\(.state) \(.description)"')
+          hil=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG/status?per_page=100" --jq '[.statuses[] | select(.context == "hil")] | max_by(.id) | select(. != null) | "\(.state) \(.description)"')
           these="sha256:$(sha256sum dist/SHA256SUMS | cut -c1-12)"
           if [ -n "$hil" ] && [[ $hil != "success "*"$these"* ]] && ! [[ $hil =~ ^success\ rc\.[0-9]+\ skipped: ]]; then
             echo "the hil status is not of these files ($these): $hil" >&2
