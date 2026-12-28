@@ -1,28 +1,31 @@
 #!/usr/bin/env bash
-# The promotion check of skill cut-release, version 2.
+# The promotion check of skill cut-release, version 3.
 # The skill's file is the source. A repository carries a byte-identical copy at
 # scripts/verify-promote.sh, and --rc refuses a commit whose copy differs.
 #
 # verify-promote.sh --rc vX.Y.Z-rc.N [COMMIT]        may COMMIT (default HEAD) be tagged and pushed as this candidate?
 # verify-promote.sh --rc-local vX.Y.Z-rc.N [COMMIT]  the same for a repository whose Actions cannot run
 # verify-promote.sh --fallback vX.Y.Z-rc.N           may this pushed candidate's full suite run on this machine?
+# verify-promote.sh --no-machine vX.Y.Z-rc.N         which jobs of its full.yml run got no machine, and what may be done?
 # verify-promote.sh vX.Y.Z                           may the local annotated tag be pushed?
 # verify-promote.sh --local DIR vX.Y.Z               the same, to publish the files full-local.sh left in DIR
 # verify-promote.sh --ci vX.Y.Z                      the same inside release.yml, where the tag is already on origin
 #
 # Exit 0 allows, 1 refuses with the reason on stderr, 2 is a usage error. On
 # stdout, an allowed promotion prints rc=<tag> and, unless --local, run_id=<full.yml
-# run>, in $GITHUB_OUTPUT form; --fallback prints the candidate's commit.
+# run> and run_attempt=<n>, in $GITHUB_OUTPUT form; --fallback prints the
+# candidate's commit; --no-machine prints "rerun RUN ATTEMPT", or "here RUN COMMIT"
+# and a line "LABEL<tab>JOB" for each job that may run on this machine instead.
 # Needs git, gh, ruby, and shasum; runs on Bash 3.2.
 set -euo pipefail
 
 die() { echo "refused: $*" >&2; exit 1; }
-usage() { sed -n '6,11s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '6,12s/^# //p' "$0" >&2; exit 2; }
 
 mode=final max=1 files=
 case "${1:-}" in
   --rc | --rc-local) mode=${1#--} max=2; shift ;;
-  --fallback | --ci) mode=${1#--}; shift ;;
+  --fallback | --no-machine | --ci) mode=${1#--}; shift ;;
   --local) mode=local files=${2:-}; shift; [ $# -eq 0 ] || shift ;;
   -*) usage ;;
 esac
@@ -54,9 +57,10 @@ read_origin() {
 # Pushing the candidate must start full.yml alone, pushing the final tag
 # release.yml alone; no job of release.yml may run when this check refuses, and
 # full.yml must be unable to publish. Where Actions cannot run, the two may be
-# missing, but nothing else may start either. Prints full.yml when the
+# missing, but nothing else may start either. "current" also wants a release.yml
+# that can publish a run in which a job was replaced. Prints full.yml when the
 # candidate's tag starts it.
-check_workflows() { # required|optional COMMIT FINAL RC
+check_workflows() { # current|required|optional COMMIT FINAL RC
   ruby - "$@" <<'RUBY'
 require "yaml"
 need, commit, final, rc = ARGV
@@ -113,12 +117,14 @@ end
   started = flows.select { |_, row| row[column] }.keys
   extra = started - [want]
   refuse "pushing #{tag} would also start #{extra.join(", ")} #{at}; its tag trigger is too wide" if extra.any?
-  refuse "pushing #{tag} would not start #{want} #{at}" if started.empty? && need == "required"
+  refuse "pushing #{tag} would not start #{want} #{at}" if started.empty? && need != "optional"
 end
 
 # What release.yml's verify job is made of. Only a job of exactly this shape
 # counts as the check: any other key or step could let it pass without checking.
 CHECK_KEYS = %w[name runs-on timeout-minutes permissions outputs steps]
+CHECK_PERMISSIONS = %w[contents actions checks statuses].to_h { |scope| [scope, "read"] }
+CHECK_OUTPUTS = %w[run_id run_attempt].to_h { |name| [name, "${{ steps.verify.outputs.#{name} }}"] }
 CHECK_STEPS = YAML.safe_load(<<'STEPS')
 - uses: actions/checkout
   with:
@@ -142,6 +148,7 @@ if release && release[2]
   jobs = release[0]["jobs"] || {}
   held = jobs.keys.select { |name| check?(jobs[name]) }
   refuse "release.yml #{at} publishes even when verify-promote.sh --ci refuses: it needs the template's verify job, unchanged" if held.empty?
+  checks = jobs.values_at(*held)
   # GitHub skips a job when one it needs failed or was skipped, unless the job's
   # condition calls a status function.
   waiting = jobs.reject { |_, job| job["if"].to_s.match?(/\b(always|cancelled|failure|success)\s*\(/i) }
@@ -149,6 +156,11 @@ if release && release[2]
     more = waiting.keys.select { |name| (Array(waiting[name]["needs"]) & held).any? } - held
     break if more.empty?
     held += more
+  end
+  # The check has to read why a job got no machine, and has to tell the next job
+  # which attempt it read.
+  if need == "current" && checks.any? { |job| job["permissions"] != CHECK_PERMISSIONS || job["outputs"] != CHECK_OUTPUTS }
+    refuse "the verify job of release.yml #{at} has other permissions or outputs than the template's; take release.yml from the template again, publish included"
   end
   loose = jobs.keys - held
   refuse "job #{loose.join(", ")} of release.yml #{at} can run when verify-promote.sh --ci refuses" if loose.any?
@@ -213,6 +225,104 @@ check_never_started() { # COMMIT RC STARTED(what the candidate's tag starts)
   [ -n "$seen" ] || [ -z "$3" ] || die "full.yml has no run for $2 yet"
 }
 
+# Sets run_id, run_attempt, and result of the newest run that the candidate's tag
+# started. For such a run, GitHub stores the tag name in head_branch.
+read_run() { # COMMIT RC
+  local run
+  run=$(gh api "repos/{owner}/{repo}/actions/workflows/full.yml/runs?event=push&head_sha=$1&per_page=100" --jq "
+    [.workflow_runs[] | select(.event == \"push\" and .head_branch == \"$2\" and .head_sha == \"$1\")]
+    | max_by(.run_number) | select(. != null) | \"\(.id) \(.run_attempt) \(.conclusion // .status)\"") || die "cannot read the runs of full.yml"
+  [ -n "$run" ] || die "full.yml has no run for $2"
+  read -r run_id run_attempt result <<<"$run"
+}
+
+# A job that no machine took ends as cancelled, without a step or a runner, as
+# one does that somebody cancelled in the queue. Only GitHub's own annotation
+# tells them apart.
+no_machine='The job was not acquired by Runner of type hosted even after multiple attempts'
+# Before a job may run elsewhere, GitHub was asked this often: once by the tag
+# and three times by rerun-no-machine.sh.
+starts_needed=4
+
+# For a failed run: refuses unless every job of the newest attempt is green, or
+# got no machine and never ran red on this commit. Sets lost (a line
+# "LABEL<tab>JOB" for each that got none), starts (how often GitHub tried the
+# one it tried least), and skipped (jobs that waited for them).
+read_lost() { # COMMIT RC
+  local red="full.yml run $run_id for $2 is failure" rows latest bad job label name_re='^[A-Za-z0-9 ._,/()-]+$'
+  local attempt id begun verdict said tried other names
+  rows=$(gh api "repos/{owner}/{repo}/actions/runs/$run_id/jobs?filter=all&per_page=100" --jq '
+    .jobs[] | [.run_attempt, .id, (.started_at // "-"), (.labels | join(",") | if . == "" then "-" else . end),
+      (if .conclusion == "cancelled" and .steps == [] and (.runner_id // 0) == 0 then "idle" else .conclusion // .status end),
+      .name] | @tsv' --paginate) || die "$red, and its jobs cannot be read"
+  latest=$(awk -F'\t' -v n="$run_attempt" '$1 == n' <<<"$rows")
+  bad=$(awk -F'\t' '$5 !~ /^(success|skipped|idle)$/ { printf "%s%s is %s", sep, $6, $5; sep = ", " }' <<<"$latest")
+  [ -z "$bad" ] || die "$red: $bad"
+  skipped=$(awk -F'\t' '$5 == "skipped" { printf "%s%s", sep, $6; sep = ", " }' <<<"$latest")
+  lost=$(awk -F'\t' '$5 == "idle" { print $4 "\t" $6 }' <<<"$latest")
+  [ -n "$lost" ] || die "$red, and no job says why"
+  [ -z "$(cut -f2 <<<"$lost" | sort | uniq -d)" ] || die "$red, and two of its jobs have the same name"
+  names=$(cut -f2 <<<"$lost")
+
+  starts=
+  while IFS=$'\t' read -r label job; do
+    [[ $job =~ $name_re ]] || die "$red, and the name of its job $job cannot be used"
+    tried=
+    while IFS=$'\t' read -r attempt id begun _ verdict _; do
+      case "$verdict" in
+        success | skipped) continue ;;
+        idle) ;;
+        *) die "$red: $job was $verdict in attempt $attempt" ;;
+      esac
+      said=$(gh api "repos/{owner}/{repo}/check-runs/$id/annotations?per_page=100" --jq '
+        [.[] | select(.annotation_level == "failure") | .message] | unique | join("; ")') ||
+        die "$red, and GitHub's reason for $job cannot be read"
+      [ "$said" = "$no_machine" ] || die "$red: $job was cancelled in attempt $attempt (${said:-GitHub gives no reason})"
+      tried+=$begun$'\n' # an attempt that did not start the job again repeats its entry
+    done < <(awk -F'\t' -v job="$job" '$6 == job' <<<"$rows")
+    tried=$(($(sort -u <<<"${tried%$'\n'}" | wc -l)))
+    if [ -z "$starts" ] || [ "$tried" -lt "$starts" ]; then starts=$tried; fi
+  done <<<"$lost"
+
+  other=$(gh api "repos/{owner}/{repo}/actions/workflows/full.yml/runs?head_sha=$1&per_page=100" --jq "
+    .workflow_runs[] | select(.head_sha == \"$1\" and .id != $run_id) | .id" --paginate) || die "cannot read the runs of full.yml"
+  for id in $other; do
+    rows=$(gh api "repos/{owner}/{repo}/actions/runs/$id/jobs?filter=all&per_page=100" --jq '
+      .jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+      | select(.conclusion == null or .steps != [] or (.runner_id // 0) != 0)
+      | [.name, .conclusion // .status] | @tsv' --paginate) || die "cannot read the jobs of run $id"
+    while IFS=$'\t' read -r job verdict; do
+      ! grep -Fxq -- "$job" <<<"$names" || die "$red, and $job is $verdict in run $id of the same commit"
+    done <<<"$rows"
+  done
+}
+
+# Refuses unless this machine may stand in for every job in $lost.
+check_replaceable() {
+  local label job
+  [ "$starts" -ge "$starts_needed" ] ||
+    die "$(cut -f2 <<<"$lost" | paste -sd, -) got no machine in $starts of $starts_needed starts; rerun-no-machine.sh starts it again"
+  [ -z "$skipped" ] || die "$skipped never ran, because a job it needs got no machine"
+  while IFS=$'\t' read -r label job; do
+    [[ $label =~ ^macos-(latest|[0-9]+)$ ]] || die "$job got no machine, and only GitHub can run a job for $label"
+  done <<<"$lost"
+}
+
+# Refuses unless each job in $lost passed on this machine for this run, and the
+# release notes say so.
+check_replaced() { # COMMIT RC NOTES
+  local job status line
+  while IFS=$'\t' read -r _ job; do
+    status=$(status_of "$1" "full-local: $job")
+    [[ $status == "success $2 run $run_id: "* ]] ||
+      die "$job got no machine and needs a successful status \"full-local: $job\" for $2 run $run_id; has: ${status:-none}"
+    line="GitHub had no machine for $job. Run elsewhere: ${status#success }"
+    line=${line%"${line##*[![:space:]]}"}
+    grep -Fxq -- "$line" <<<"$3" || die "the release notes must have this line: $line"
+    echo "replaced: $line" >&2
+  done <<<"$lost"
+}
+
 if [ "$mode" = rc ] || [ "$mode" = rc-local ]; then
   [[ $tag =~ $rc_re ]] || die "$tag is not a candidate tag (vX.Y.Z-rc.N)"
   commit=$(git rev-parse --verify --quiet "${2:-HEAD}^{commit}") || die "no commit ${2:-HEAD}"
@@ -223,7 +333,7 @@ if [ "$mode" = rc ] || [ "$mode" = rc-local ]; then
   if [ "$mode" = rc-local ]; then
     check_workflows optional "$commit" "$final" "$tag" >/dev/null
   else
-    check_workflows required "$commit" "$final" "$tag" >/dev/null
+    check_workflows current "$commit" "$final" "$tag" >/dev/null
     git show "$commit:scripts/verify-promote.sh" 2>/dev/null | cmp -s - "$0" ||
       die "scripts/verify-promote.sh at ${commit:0:12} is missing or differs from $0"
   fi
@@ -242,6 +352,29 @@ if [ "$mode" = fallback ]; then
   check_never_started "$top_sha" "$tag" "$started"
   echo "ok: the full suite of $tag may run on this machine" >&2
   echo "$top_sha"
+  exit 0
+fi
+
+if [ "$mode" = no-machine ]; then
+  [[ $tag =~ $rc_re ]] || die "$tag is not a candidate tag (vX.Y.Z-rc.N)"
+  final=${tag%-rc.*}
+  read_origin
+  [ -z "$published" ] || die "$final is already on origin"
+  [ "$final-rc.$top_n" = "$tag" ] || die "$tag is not the highest candidate on origin (${top_n:+$final-rc.}${top_n:-none})"
+  git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag" || die "the local tag $tag is not the one on origin"
+  read_run "$top_sha" "$tag"
+  [ "$result" != success ] || die "full.yml run $run_id for $tag is green; promote that one"
+  [ "$result" = failure ] || die "full.yml run $run_id for $tag is $result"
+  read_lost "$top_sha" "$tag"
+  if [ "$starts" -lt "$starts_needed" ]; then
+    echo "ok: run $run_id may start its jobs without a machine again ($starts of $starts_needed starts): $(cut -f2 <<<"$lost" | paste -sd, -)" >&2
+    echo "rerun $run_id $run_attempt"
+  else
+    check_replaceable
+    check_workflows current "$top_sha" "$final" "$tag" >/dev/null
+    echo "ok: this machine may run instead: $(cut -f2 <<<"$lost" | paste -sd, -)" >&2
+    printf '%s\n' "here $run_id $top_sha" "$lost"
+  fi
   exit 0
 fi
 
@@ -275,13 +408,15 @@ if [ "$mode" = local ]; then
   [ "$listed" = "$(cd "$files" && find . -mindepth 1 ! -name SHA256SUMS | sed 's,^\./,,' | sort)" ] || die "$files holds something SHA256SUMS does not list"
 else
   check_workflows required "$commit" "$final" "$rc" >/dev/null
-  # For a run started by a tag, GitHub stores the tag name in head_branch.
-  run=$(gh api "repos/{owner}/{repo}/actions/workflows/full.yml/runs?event=push&head_sha=$commit&per_page=100" --jq "
-    [.workflow_runs[] | select(.event == \"push\" and .head_branch == \"$rc\" and .head_sha == \"$commit\")]
-    | max_by(.run_number) | select(. != null) | \"\\(.id) \\(.conclusion // .status)\"") || die "cannot read the runs of full.yml"
-  [ -n "$run" ] || die "full.yml has no run for $rc"
-  run_id=${run%% *}
-  [ "${run#* }" = success ] || die "full.yml run $run_id for $rc is ${run#* }"
+  read_run "$commit" "$rc"
+  if [ "$result" = failure ]; then
+    read_lost "$commit" "$rc"
+    check_replaceable
+    check_workflows current "$commit" "$final" "$rc" >/dev/null
+    check_replaced "$commit" "$rc" "$notes"
+  elif [ "$result" != success ]; then
+    die "full.yml run $run_id for $rc is $result"
+  fi
 
   live=$(gh api "repos/{owner}/{repo}/actions/runs/$run_id/artifacts?name=candidate&per_page=100" \
     --jq '[.artifacts[] | select(.name == "candidate" and .expired == false)] | length') || die "cannot read the artifacts of run $run_id"
@@ -296,4 +431,4 @@ fi
 
 echo "ok: $tag may publish the files of $rc (${run_id:+run $run_id}${files:+built here, in $files})" >&2
 echo "rc=$rc"
-[ "$mode" = local ] || echo "run_id=$run_id"
+[ "$mode" = local ] || printf '%s\n' "run_id=$run_id" "run_attempt=$run_attempt"
