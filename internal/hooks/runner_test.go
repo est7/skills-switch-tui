@@ -20,13 +20,14 @@ import (
 // childScript is every runner test's bundle handler. Each mode is one
 // behavior a real hook has: echo its stdin and cwd, block with exit 2,
 // print a decision, hang while a grandchild waits to write a marker, or
-// die by a signal.
+// die by a signal. The one that hangs writes all the time, so it also ends
+// when the test is killed.
 const childScript = `#!/bin/sh
 case "$1" in
 echo) cat; pwd -P >&2 ;;
 exit2) cat >/dev/null; printf 'blocked by child\n' >&2; exit 2 ;;
 print) cat >/dev/null; printf '%s' "$2" ;;
-sleep) printf 'partial'; (sleep 1 && : > "$2") & sleep 30 ;;
+sleep) printf 'partial'; (sleep 1 && : > "$2") & while echo; do sleep 1; done ;;
 crash) kill -9 $$ ;;
 esac
 `
