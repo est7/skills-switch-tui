@@ -960,10 +960,10 @@ func (m Manager) collectTransactionSlots(
 		appendSlot(rawPath, canonPath, category, kind, id, cid)
 	}
 
-	checkConfigRootSSOT := func(candidatePath, canonCandidate string, kind ResourceKind) bool {
-		insideSSOT, err := pathInsideSSOTRoot(candidatePath, canonCandidate, resourcesRootInfo, canonResourcesRoot)
+	checkConfigRootSSOT := func(candidate configCandidate, kind ResourceKind) bool {
+		insideSSOT, err := candidate.inside(resourcesRootInfo, canonResourcesRoot)
 		if err != nil {
-			resolveErrs = append(resolveErrs, fmt.Errorf("check %s target path %s against SSOT root %s: %w", kind, candidatePath, m.resourcesRoot, err))
+			resolveErrs = append(resolveErrs, fmt.Errorf("check %s target path %s against SSOT root %s: %w", kind, candidate.rawPath, m.resourcesRoot, err))
 			return true
 		}
 		if insideSSOT {
@@ -973,24 +973,24 @@ func (m Manager) collectTransactionSlots(
 			}
 			resolveErrs = append(resolveErrs, fmt.Errorf(
 				"cross-resource target slot conflict: %s config target %s resolves inside SSOT root %s",
-				kind, candidatePath, displayRoot,
+				kind, candidate.rawPath, displayRoot,
 			))
 			return true
 		}
 		return false
 	}
 
-	checkConfigTargetSSOT := func(candidatePath, canonCandidate string, kind ResourceKind) bool {
+	checkConfigTargetSSOT := func(candidate configCandidate, kind ResourceKind) bool {
 		for _, ssot := range ssotTargets {
-			insideTarget, err := pathInsideSSOTRoot(candidatePath, canonCandidate, ssot.info, ssot.canonPath)
+			insideTarget, err := candidate.inside(ssot.info, ssot.canonPath)
 			if err != nil {
-				resolveErrs = append(resolveErrs, fmt.Errorf("check %s target path %s against SSOT %s: %w", kind, candidatePath, ssot.rawPath, err))
+				resolveErrs = append(resolveErrs, fmt.Errorf("check %s target path %s against SSOT %s: %w", kind, candidate.rawPath, ssot.rawPath, err))
 				return true
 			}
 			if insideTarget {
 				resolveErrs = append(resolveErrs, fmt.Errorf(
 					"cross-resource target slot conflict: %s config target %s resolves inside SSOT %s",
-					kind, candidatePath, ssot.rawPath,
+					kind, candidate.rawPath, ssot.rawPath,
 				))
 				return true
 			}
@@ -1007,11 +1007,7 @@ func (m Manager) collectTransactionSlots(
 			resolveErrs = append(resolveErrs, fmt.Errorf("resolve %s target path %s: %w", kind, rawPath, err))
 			return
 		}
-		type hopEntry struct {
-			raw   string
-			canon string
-		}
-		canonHops := make([]hopEntry, 0, len(trace.Hops))
+		hops := make([]configCandidate, 0, len(trace.Hops))
 		seenDirHops := make(map[string]struct{}, len(trace.Hops)+len(trace.TraversedDirs))
 		for _, hop := range trace.Hops {
 			canonHop, hopErr := canonicalSlotPath(hop)
@@ -1019,59 +1015,62 @@ func (m Manager) collectTransactionSlots(
 				resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s symlink hop %s: %w", kind, hop, hopErr))
 				return
 			}
-			if checkConfigRootSSOT(hop, canonHop, kind) {
+			candidate := newConfigCandidate(hop, canonHop)
+			if checkConfigRootSSOT(candidate, kind) {
 				return
 			}
-			canonHops = append(canonHops, hopEntry{raw: hop, canon: canonHop})
+			hops = append(hops, candidate)
 		}
-		canonTraversed := make([]hopEntry, 0, len(trace.TraversedDirs))
+		traversed := make([]configCandidate, 0, len(trace.TraversedDirs))
 		for _, dir := range trace.TraversedDirs {
 			canonDir, dirErr := canonicalSlotPath(dir)
 			if dirErr != nil {
 				resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s traversed directory %s: %w", kind, dir, dirErr))
 				return
 			}
-			if checkConfigRootSSOT(dir, canonDir, kind) {
+			candidate := newConfigCandidate(dir, canonDir)
+			if checkConfigRootSSOT(candidate, kind) {
 				return
 			}
-			canonTraversed = append(canonTraversed, hopEntry{raw: dir, canon: canonDir})
+			traversed = append(traversed, candidate)
 		}
 		canonResolved, err := atomicfile.CanonicalPath(trace.Resolved)
 		if err != nil {
 			resolveErrs = append(resolveErrs, fmt.Errorf("canonicalize %s target path %s: %w", kind, trace.Resolved, err))
 			return
 		}
-		if checkConfigRootSSOT(trace.Resolved, canonResolved, kind) {
+		resolved := newConfigCandidate(trace.Resolved, canonResolved)
+		if checkConfigRootSSOT(resolved, kind) {
 			return
 		}
-		for _, h := range canonHops {
-			if checkConfigTargetSSOT(h.raw, h.canon, kind) {
+		for _, h := range hops {
+			if checkConfigTargetSSOT(h, kind) {
 				return
 			}
-			if statInfo, statErr := os.Stat(h.raw); statErr == nil && statInfo.IsDir() {
+			if statInfo, statErr := os.Stat(h.rawPath); statErr == nil && statInfo.IsDir() {
 				// Directory symlink hops (for example macOS /var -> /private/var or
 				// a skill-dir symlink inside the workspace) are checked against
 				// SSOT roots above and as slotConfigDirHop below so OS parent links
 				// like /var are never treated as ancestors of unrelated project slots.
-				if _, seen := seenDirHops[h.canon]; !seen {
-					seenDirHops[h.canon] = struct{}{}
-					appendSlot(h.raw, h.canon, slotConfigDirHop, kind, "", cid)
+				if _, seen := seenDirHops[h.canonPath]; !seen {
+					seenDirHops[h.canonPath] = struct{}{}
+					appendSlot(h.rawPath, h.canonPath, slotConfigDirHop, kind, "", cid)
 				}
 				continue
 			}
-			appendSlot(h.raw, h.canon, category, kind, "", cid)
+			appendSlot(h.rawPath, h.canonPath, category, kind, "", cid)
 		}
-		for _, d := range canonTraversed {
-			if _, seen := seenDirHops[d.canon]; seen {
+		for _, d := range traversed {
+			if _, seen := seenDirHops[d.canonPath]; seen {
 				continue
 			}
-			if checkConfigTargetSSOT(d.raw, d.canon, kind) {
+			if checkConfigTargetSSOT(d, kind) {
 				return
 			}
-			seenDirHops[d.canon] = struct{}{}
-			appendSlot(d.raw, d.canon, slotConfigDirHop, kind, "", cid)
+			seenDirHops[d.canonPath] = struct{}{}
+			appendSlot(d.rawPath, d.canonPath, slotConfigDirHop, kind, "", cid)
 		}
-		if checkConfigTargetSSOT(trace.Resolved, canonResolved, kind) {
+		if checkConfigTargetSSOT(resolved, kind) {
 			return
 		}
 		appendSlot(trace.Resolved, canonResolved, category, kind, "", cid)
@@ -1331,36 +1330,58 @@ func isSameOrAncestorPath(root, path string) bool {
 	return path == root || isStrictAncestorPath(root, path)
 }
 
-func pathInsideSSOTRoot(resolvedPath, canonResolved string, resourcesRootInfo os.FileInfo, canonResourcesRoot string) (bool, error) {
-	if resourcesRootInfo != nil {
-		cur := filepath.Clean(resolvedPath)
-		if !filepath.IsAbs(cur) {
-			abs, err := filepath.Abs(cur)
-			if err != nil {
-				return false, err
-			}
-			cur = abs
+// configCandidate is a path that a config write goes through or ends at,
+// with the identity of every folder on its way up. One preflight compares it
+// with each SSOT path there is, hundreds in a real catalog, so its folders
+// are looked up once per preflight and not once per comparison. It must not
+// outlive that preflight: the next one has to see the disk anew.
+type configCandidate struct {
+	rawPath   string
+	canonPath string
+	// chain is the path itself and its parents, nearest first, as far as
+	// they exist. chainErr is what stopped the walk before the top.
+	chain    []os.FileInfo
+	chainErr error
+}
+
+func newConfigCandidate(rawPath, canonPath string) configCandidate {
+	candidate := configCandidate{rawPath: rawPath, canonPath: canonPath}
+	cur, err := filepath.Abs(rawPath)
+	if err != nil {
+		candidate.chainErr = err
+		return candidate
+	}
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			candidate.chain = append(candidate.chain, info)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			candidate.chainErr = err
+			return candidate
 		}
-		for cur != "" {
-			info, err := os.Stat(cur)
-			if err == nil {
-				if os.SameFile(resourcesRootInfo, info) {
-					return true, nil
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return false, err
+		next := filepath.Dir(cur)
+		if next == cur {
+			return candidate
+		}
+		cur = next
+	}
+}
+
+// inside reports whether the candidate is an SSOT path or lies below it, by
+// the identity of the folders above it (rootInfo, nil when the SSOT path does
+// not exist) or by canonical path.
+func (c configCandidate) inside(rootInfo os.FileInfo, canonRoot string) (bool, error) {
+	if rootInfo != nil {
+		for _, info := range c.chain {
+			if os.SameFile(rootInfo, info) {
+				return true, nil
 			}
-			next := filepath.Dir(cur)
-			if next == cur {
-				break
-			}
-			cur = next
+		}
+		if c.chainErr != nil {
+			return false, c.chainErr
 		}
 	}
-	if canonResourcesRoot != "" && isSameOrAncestorPath(canonResourcesRoot, canonResolved) {
-		return true, nil
-	}
-	return false, nil
+	return canonRoot != "" && isSameOrAncestorPath(canonRoot, c.canonPath), nil
 }
 
 // canonicalSlotPath canonicalizes a projection slot by resolving only its parent

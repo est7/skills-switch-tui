@@ -10,7 +10,7 @@
 #
 # -count=1 does more than force a fresh run. For its result cache, go test goes
 # through every path a test looked at, and the tests of internal/plugin look at
-# 26 million: that took longer than the tests.
+# millions.
 set -euo pipefail
 
 [ $# -ge 1 ] || { sed -n '5s/^# *//p' "$0" >&2; exit 2; }
