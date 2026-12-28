@@ -16,18 +16,19 @@ import (
 func TestRunChildLeavesNoProcessOfABusyHandler(t *testing.T) {
 	dir := t.TempDir()
 	survivors := filepath.Join(dir, "survivors")
+	// It writes all the time, so it also ends when this test is killed.
 	script := `#!/bin/sh
 i=0
-while [ $i -lt 400 ]; do
+while [ $i -lt 400 ] && echo; do
   (sleep 2 && echo left >> survivors) &
   i=$((i + 1))
 done
-sleep 30
+while echo; do sleep 1; done
 `
 	if err := os.WriteFile(filepath.Join(dir, "busy.sh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	const runs = 15
+	const runs = 30
 	for range runs {
 		_, why, err := runChild(context.Background(), dir, Handler{Argv: []string{"./busy.sh"}}, nil, os.Environ(), 60*time.Millisecond)
 		if err != nil || !strings.HasPrefix(why, "timed out") {
