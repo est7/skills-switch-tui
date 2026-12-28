@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.23.1] - 2026-12-28
+
+### Bug Fixes
+
+- **hooks:** List in `hooks audit` the hooks that Codex 0.180.0 loads, and no others:
+  - A Codex plugin may keep its manifest in `.claude-plugin/` or `.cursor-plugin/`, or be an Agent Plugins `plugin.json` in the plugin's root. The audit now reads these too, and lists the hooks they name
+  - Codex loads nothing of a plugin whose manifest is missing or not valid. The audit no longer lists hooks for it: it reports a missing manifest as `plugin-not-loaded`, and one that Codex refuses as an error, with exit code `6`
+  - A `.git` folder without a `HEAD` is no repository to Codex, so the audit now also finds the project hooks of the repository above it. A Git worktree that was moved without `git worktree move` no longer counts as part of its main checkout
+- **hooks:** Stop everything that a managed hook started when it runs into its timeout. Now and then one process was missed and kept running. This does not change on Windows, where only the hook itself is stopped
+
+### Performance
+
+- **plugin:** Make `plugin enable` and `plugin disable` several times faster with a large catalog. With 258 skills, enabling a plugin of nine resources took 10 seconds or more and now takes about 1.5. The check that no config file leads into the catalog is as strict as before
+
+### Testing
+
+- **hooks:** Compare `hooks audit` with an installed Codex 0.180.0 on 47 layouts of plugins and projects
+
+### Build
+
+- **release:** Tell a release candidate's job that got no machine from GitHub apart from one that failed, and publish only the archives that `SHA256SUMS` lists, with `SHA256SUMS` and `checksums.txt`
+
 ## [v0.23.0] - 2026-12-27
 
 ### Features
