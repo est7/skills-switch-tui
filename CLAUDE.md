@@ -77,7 +77,7 @@ scripts/test.sh -race ./internal/<package>   # one package, with the reason of e
 
 - `make gate` is the full suite. `full.yml` runs it on Linux and macOS, with a Windows job beside it, on a release candidate and every night that `main` has a new commit. Do not wait for it before a land; when a change touches something only another system shows, start `full.yml` by hand on the branch.
 - Outside CI, `make gate` fails unless the codex-cli version pinned in `internal/hooks/codextrust_test.go` is on `PATH`.
-- Run `go test` with `-count=1`. With its result cache on, `go test` spends minutes on the paths that `internal/plugin` looked at.
+- Run `go test` with `-count=1`. With its result cache on, `go test` goes through every path that a test looked at, and `internal/plugin` looks at millions.
 - When a command or flag changes, regenerate its reference: `rm -rf docs/cli && go run ./cmd/gendoc`.
 
 Run against the real catalog without mutating it:

@@ -20,13 +20,14 @@ import (
 // childScript is every runner test's bundle handler. Each mode is one
 // behavior a real hook has: echo its stdin and cwd, block with exit 2,
 // print a decision, hang while a grandchild waits to write a marker, or
-// die by a signal.
+// die by a signal. The one that hangs writes all the time, so it also ends
+// when the test is killed.
 const childScript = `#!/bin/sh
 case "$1" in
 echo) cat; pwd -P >&2 ;;
 exit2) cat >/dev/null; printf 'blocked by child\n' >&2; exit 2 ;;
 print) cat >/dev/null; printf '%s' "$2" ;;
-sleep) printf 'partial'; (sleep 1; : > "$2") & sleep 30 ;;
+sleep) printf 'partial'; (sleep 1 && : > "$2") & while echo; do sleep 1; done ;;
 crash) kill -9 $$ ;;
 esac
 `
@@ -279,12 +280,15 @@ func matrixCases(pair runnerPair, bundleDir, repo, marker string) []runnerCase {
 			}
 		}},
 	}
+	// Only the slow one has a short timeout. The others get the longest that the
+	// client allows, since a busy machine takes a while to start a process.
 	failures := []struct {
-		name string
-		argv []string
-		why  string
+		name    string
+		argv    []string
+		timeout string
+		why     string
 	}{
-		{name: "slow", argv: []string{"./child.sh", "sleep", marker}, why: "timed out after 300ms"},
+		{name: "slow", argv: []string{"./child.sh", "sleep", marker}, timeout: "timeout: 300ms, ", why: "timed out after 300ms"},
 		{name: "crash", argv: []string{"./child.sh", "crash"}, why: "killed by a signal"},
 		{name: "missing", argv: []string{"./missing.sh"}, why: "cannot start ./missing.sh"},
 	}
@@ -295,7 +299,7 @@ func matrixCases(pair runnerPair, bundleDir, repo, marker string) []runnerCase {
 			}
 		}})
 		for _, failure := range failures {
-			cases = append(cases, runnerCase{handler: failure.name + "-open", argv: append(failure.argv, "open"), policy: "{timeout: 300ms, failMode: open}", check: func(t *testing.T, outcome Outcome) {
+			cases = append(cases, runnerCase{handler: failure.name + "-open", argv: append(failure.argv, "open"), policy: "{" + failure.timeout + "failMode: open}", check: func(t *testing.T, outcome Outcome) {
 				if !bytes.Equal(outcome.Stdout, pair.abstention) || outcome.Code != 0 || !strings.Contains(string(outcome.Stderr), failure.why) {
 					t.Fatalf("fail-open %s = stdout %q stderr %q exit %d", failure.name, outcome.Stdout, outcome.Stderr, outcome.Code)
 				}
@@ -304,7 +308,7 @@ func matrixCases(pair runnerPair, bundleDir, repo, marker string) []runnerCase {
 	}
 	if pair.enforcing {
 		for _, failure := range failures {
-			cases = append(cases, runnerCase{handler: failure.name + "-closed", argv: append(failure.argv, "closed"), policy: "{timeout: 300ms, failMode: closed}", check: func(t *testing.T, outcome Outcome) {
+			cases = append(cases, runnerCase{handler: failure.name + "-closed", argv: append(failure.argv, "closed"), policy: "{" + failure.timeout + "failMode: closed}", check: func(t *testing.T, outcome Outcome) {
 				if message := pair.denialMessage(t, outcome); !strings.Contains(message, failure.why) || strings.Contains(string(outcome.Stdout), "partial") {
 					t.Fatalf("fail-closed %s message = %q", failure.name, message)
 				}

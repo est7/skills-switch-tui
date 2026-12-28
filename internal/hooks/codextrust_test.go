@@ -484,16 +484,27 @@ func codexCurrentHash(item Item) string {
 }
 
 type listedHook struct {
+	Command     string      `json:"command"`
 	TrustStatus TrustStatus `json:"trustStatus"`
 	CurrentHash string      `json:"currentHash"`
 }
 
-// codexHooksList runs `codex app-server` hooks/list for project against a
-// scratch home and returns each listed hook by key.
+// codexHooksList is codexHooksLists for one project.
 func codexHooksList(t *testing.T, codex, home, project string) map[string]listedHook {
 	t.Helper()
+	return codexHooksLists(t, codex, home, []string{project})[project]
+}
+
+// codexHooksLists runs `codex app-server` hooks/list for projects against a
+// scratch home and returns each project's listed hooks by key.
+func codexHooksLists(t *testing.T, codex, home string, projects []string) map[string]map[string]listedHook {
+	t.Helper()
+	cwds, err := json.Marshal(projects)
+	if err != nil {
+		t.Fatal(err)
+	}
 	command := exec.Command(codex, "app-server")
-	command.Dir = project
+	command.Dir = projects[0]
 	// Codex resolves $HOME/.codex as the audit's UserHome does: without
 	// CODEX_HOME, which Codex would canonicalize.
 	var env []string
@@ -522,7 +533,7 @@ func codexHooksList(t *testing.T, codex, home, project string) map[string]listed
 	for _, message := range []string{
 		`{"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "skills-switch-test", "version": "0"}}}`,
 		`{"method": "initialized"}`,
-		fmt.Sprintf(`{"id": 2, "method": "hooks/list", "params": {"cwds": [%q]}}`, project),
+		fmt.Sprintf(`{"id": 2, "method": "hooks/list", "params": {"cwds": %s}}`, cwds),
 	} {
 		if _, err := fmt.Fprintln(stdin, message); err != nil {
 			t.Fatal(err)
@@ -532,6 +543,7 @@ func codexHooksList(t *testing.T, codex, home, project string) map[string]listed
 		ID     int `json:"id"`
 		Result struct {
 			Data []struct {
+				Cwd   string `json:"cwd"`
 				Hooks []struct {
 					Key string `json:"key"`
 					listedHook
@@ -565,19 +577,22 @@ func codexHooksList(t *testing.T, codex, home, project string) map[string]listed
 	case <-time.After(60 * time.Second):
 		t.Fatal("codex app-server did not answer hooks/list within 60s")
 	}
-	if message.Error != nil || len(message.Result.Data) != 1 {
+	if message.Error != nil || len(message.Result.Data) != len(projects) {
 		t.Fatalf("hooks/list = %+v", message)
 	}
-	entry := message.Result.Data[0]
-	if len(entry.Errors) > 0 {
-		t.Fatalf("hooks/list errors: %v", entry.Errors)
+	lists := map[string]map[string]listedHook{}
+	for _, entry := range message.Result.Data {
+		if len(entry.Errors) > 0 {
+			t.Fatalf("hooks/list errors for %s: %v", entry.Cwd, entry.Errors)
+		}
+		t.Logf("hooks/list warnings for %s: %s", entry.Cwd, strings.Join(entry.Warnings, "; "))
+		list := map[string]listedHook{}
+		for _, hook := range entry.Hooks {
+			list[hook.Key] = hook.listedHook
+		}
+		lists[entry.Cwd] = list
 	}
-	t.Logf("hooks/list warnings: %s", strings.Join(entry.Warnings, "; "))
-	out := map[string]listedHook{}
-	for _, hook := range entry.Hooks {
-		out[hook.Key] = hook.listedHook
-	}
-	return out
+	return lists
 }
 
 func TestAuditCodexTrustDiagnosesSkippedAndStaleState(t *testing.T) {

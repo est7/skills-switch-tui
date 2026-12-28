@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,11 +67,17 @@ func readCodex(a *audit, definition client.Definition) {
 	configs := []codexConfig{user}
 	var layerItems [][]Item
 	var layerTrust []codexProjectTrust
-	for _, dir := range codexProjectDirs(a.options.ProjectRoot, user, codexHome) {
-		trust := codexTrustFor(dir, user)
+	var project codexProject
+	var layers []string
+	if a.options.ProjectRoot != "" {
+		project = newCodexProject(a.options.ProjectRoot, user)
+		layers = project.layers(codexHome)
+	}
+	for _, dir := range layers {
+		trust := project.trust(dir, user)
 		dotCodex := filepath.Join(dir, ".codex")
 		config := a.readCodexConfig(definition.ID, filepath.Join(dotCodex, "config.toml"))
-		hooksDir, mapped := codexHooksFolder(dir)
+		hooksDir, mapped := project.hooksFolder(dir)
 		layer := a.readCodexHooksFile(definition, scan, ScopeProject, filepath.Join(hooksDir, "hooks.json"))
 		declared := config
 		if mapped {
@@ -105,116 +112,6 @@ func readCodex(a *audit, definition client.Definition) {
 	}
 	a.add(resolve(plugins, nil)...)
 	a.diagnoseStaleCodexState(definition.ID, user, scan)
-}
-
-// codexProjectDirs lists the directories whose .codex folder Codex 0.180.0
-// reads as project layers: from the project root (the nearest ancestor of
-// the project holding a project_root_markers entry, .git by default) down
-// to the project itself, lowest precedence first (config/src/loader/mod.rs
-// discover_project_layers). Without a marker only the project counts. A
-// .codex folder that is CODEX_HOME is the user layer, not a project one.
-func codexProjectDirs(project string, user codexConfig, codexHome string) []string {
-	if project == "" {
-		return nil
-	}
-	markers := user.markers
-	if markers == nil {
-		markers = []string{".git"}
-	}
-	stop := project
-	if root, ok := markerRoot(project, markers); ok {
-		stop = root
-	}
-	var dirs []string
-	for _, dir := range ancestors(project, stop) {
-		dotCodex := filepath.Join(dir, ".codex")
-		if !isDir(dotCodex) || canonical(dotCodex) == canonical(codexHome) {
-			continue
-		}
-		dirs = append([]string{dir}, dirs...)
-	}
-	return dirs
-}
-
-// codexHooksFolder is the .codex folder a project layer at dir takes its
-// hook declarations from. In a linked Git worktree Codex 0.180.0 keeps the
-// worktree layer's other settings, [features] and trust included, but reads
-// both hooks.json and inline config.toml hooks from the same relative
-// folder of the main checkout (config/src/loader/mod.rs
-// root_checkout_hooks_folder_for_dir, merge_root_checkout_project_hooks).
-// It reports whether the folder was mapped.
-func codexHooksFolder(dir string) (string, bool) {
-	own := filepath.Join(dir, ".codex")
-	checkout, ok := gitCheckoutRoot(dir)
-	if !ok {
-		return own, false
-	}
-	main := mainRepoRoot(checkout)
-	if main == checkout {
-		return own, false
-	}
-	relative, err := filepath.Rel(checkout, dir)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-		return own, false
-	}
-	return filepath.Join(main, relative, ".codex"), true
-}
-
-// codexProjectTrust is whether Codex loads a project .codex layer: its
-// hooks.json, inline hooks, and [features]. Codex 0.180.0 loads a project
-// layer only when its directory's [projects."<dir>"].trust_level in the user
-// config is "trusted" (codex-rs config/src/loader/mod.rs decision_for_dir).
-type codexProjectTrust struct {
-	known   bool
-	trusted bool
-	cause   Cause
-}
-
-func (t codexProjectTrust) apply(item *Item) {
-	switch {
-	case t.trusted:
-	case !t.known:
-		item.markUnknown()
-	default:
-		item.gate(t.cause)
-	}
-}
-
-// codexTrustFor looks up a layer directory's trust as Codex's
-// decision_for_dir does: the directory's key, then its project root's (the
-// nearest ancestor holding a project_root_markers entry, .git by default),
-// then the repository root's, which for a linked worktree is the main
-// checkout. Each key is tried as the canonical path, then as given.
-// Unreadable user config leaves trust unknown.
-func codexTrustFor(dir string, user codexConfig) codexProjectTrust {
-	if !user.read && !user.absent {
-		return codexProjectTrust{}
-	}
-	markers := user.markers
-	if markers == nil {
-		markers = []string{".git"}
-	}
-	dirs := []string{dir}
-	if root, ok := markerRoot(dir, markers); ok {
-		dirs = append(dirs, root)
-	}
-	if checkout, ok := gitCheckoutRoot(dir); ok {
-		dirs = append(dirs, mainRepoRoot(checkout))
-	}
-	for _, candidate := range dirs {
-		for _, key := range []string{canonical(candidate), filepath.Clean(candidate)} {
-			level, ok := user.projects[key]
-			if !ok {
-				continue
-			}
-			if level == "trusted" {
-				return codexProjectTrust{known: true, trusted: true}
-			}
-			return codexProjectTrust{known: true, cause: Cause{Setting: fmt.Sprintf("projects.%q.trust_level", key), Value: level, Path: user.path}}
-		}
-	}
-	key := canonical(dirs[len(dirs)-1])
-	return codexProjectTrust{known: true, cause: Cause{Setting: fmt.Sprintf("projects.%q.trust_level", key), Value: "unset", Path: user.path}}
 }
 
 // codexItems expands Codex hook events into items, each carrying the
@@ -797,10 +694,11 @@ func (a *audit) codexPluginRoot(clientID client.ID, codexHome, name string) (str
 // readCodexPlugin reads a plugin's hooks as pinned Codex
 // core-plugins/src/loader.rs load_plugin_hooks does: the manifest's hooks
 // (a path, paths, an inline HooksFile, or a list of them) when it declares
-// a usable value, otherwise the optional hooks/hooks.json.
+// a usable value, otherwise the optional hooks/hooks.json, which an Agent
+// Plugins manifest does without. Codex loads nothing of a plugin whose
+// manifest is missing or refused.
 func (a *audit) readCodexPlugin(clientID client.ID, scan *codexScan, name, root, version string) []Item {
 	plugin := &codexPlugin{id: name, root: root}
-	clean := true
 	base := Item{
 		Client: clientID,
 		Scope:  ScopePlugin,
@@ -808,15 +706,20 @@ func (a *audit) readCodexPlugin(clientID client.ID, scan *codexScan, name, root,
 		State:  StateEnabled,
 		Source: ItemSource{Plugin: name, Version: version},
 	}
-	manifestPath := filepath.Join(root, ".codex-plugin", "plugin.json")
-	declaration := codexPluginHooks{}
-	if raw, ok := a.readManifest(clientID, manifestPath); ok {
-		declaration = decodeCodexManifestHooks(root, raw)
-		a.recordManifest(clientID, manifestPath, declaration.problems)
-		clean = len(declaration.problems) == 0
-	} else if sourceErrored(a.report.Sources, manifestPath) {
-		clean = false
+	manifestPath, agent, err := findCodexManifest(root)
+	if err != nil {
+		a.diagnose(clientID, "plugin-not-loaded", root, fmt.Sprintf("Codex loads nothing of plugin %s: %v", name, err))
+		scan.plugins[name] = true
+		return nil
 	}
+	raw, ok := a.readCodexManifest(clientID, manifestPath, agent)
+	if !ok {
+		scan.plugins[name] = false
+		return nil
+	}
+	declaration := decodeCodexManifestHooks(root, raw)
+	a.recordManifest(clientID, manifestPath, declaration.problems)
+	clean := len(declaration.problems) == 0
 	var items []Item
 	switch {
 	case declaration.inline != nil:
@@ -832,7 +735,7 @@ func (a *audit) readCodexPlugin(clientID client.ID, scan *codexScan, name, root,
 			fileItems, ok := a.readCodexPluginFile(clientID, scan, plugin, root, relative, true, base)
 			items, clean = append(items, fileItems...), clean && ok
 		}
-	default:
+	case !agent:
 		fileItems, ok := a.readCodexPluginFile(clientID, scan, plugin, root, "hooks/hooks.json", false, base)
 		items, clean = append(items, fileItems...), clean && ok
 	}
@@ -853,13 +756,24 @@ func (a *audit) readCodexPluginFile(clientID client.ID, scan *codexScan, plugin 
 	return a.codexItems(clientID, scan, events, base, plugin.id+":"+relative, plugin), true
 }
 
-func sourceErrored(sources []Source, path string) bool {
-	for _, source := range sources {
-		if source.Path == path && source.State == SourceError {
-			return true
-		}
+// readCodexManifest returns the hooks value of the manifest Codex takes a
+// plugin from. It reports false, and records the error, for a manifest that
+// cannot be read or that Codex refuses.
+func (a *audit) readCodexManifest(clientID client.ID, path string, agent bool) (json.RawMessage, bool) {
+	data, state := a.readFile(clientID, "plugin-manifest", path, true)
+	if state != SourceRead {
+		return nil, false
 	}
-	return false
+	decode := decodeCodexManifest
+	if agent {
+		decode = decodeCodexAgentManifest
+	}
+	raw, err := decode(data)
+	if err != nil {
+		a.source(clientID, "plugin-manifest", path, SourceError, fmt.Errorf("parse plugin-manifest: %w", err))
+		return nil, false
+	}
+	return raw, true
 }
 
 type codexInlineBlock struct {
@@ -868,8 +782,8 @@ type codexInlineBlock struct {
 }
 
 // codexPluginHooks is a decoded manifest "hooks" value: hook file paths
-// relative to the plugin root, or inline blocks. Neither set means Codex
-// falls back to hooks/hooks.json.
+// relative to the plugin root, or inline blocks. Neither set means that the
+// manifest declares no hooks Codex can use.
 type codexPluginHooks struct {
 	paths    []string
 	inline   []codexInlineBlock
@@ -877,9 +791,9 @@ type codexPluginHooks struct {
 }
 
 // decodeCodexManifestHooks follows pinned Codex
-// core-plugins/src/manifest.rs RawPluginManifestHooks: a path, a list of
+// plugin-materialization/src/manifest.rs RawPluginManifestHooks: a path, a list of
 // paths, an inline HooksFile, or a list of them. Paths must start with
-// `./` and stay inside the plugin root. A value of any other shape is
+// `./`, hold no `..`, and stay inside the plugin root. A value of any other shape is
 // ignored, as Codex ignores it, and reported as a problem.
 func decodeCodexManifestHooks(root string, raw json.RawMessage) codexPluginHooks {
 	var declaration codexPluginHooks
@@ -926,6 +840,10 @@ func (d *codexPluginHooks) addPath(root, path string) {
 	relative, ok := strings.CutPrefix(path, "./")
 	if !ok {
 		d.problems = append(d.problems, fmt.Errorf("hooks path %q must start with ./; Codex ignores it", path))
+		return
+	}
+	if slices.Contains(strings.Split(relative, "/"), "..") {
+		d.problems = append(d.problems, fmt.Errorf("hooks path %q must not contain ..; Codex ignores it", path))
 		return
 	}
 	if _, cleaned, valid := pluginRef(root, relative); valid {

@@ -20,9 +20,11 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read # why a job got no machine
       statuses: read
     outputs:
       run_id: ${{ steps.verify.outputs.run_id }}
+      run_attempt: ${{ steps.verify.outputs.run_attempt }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -35,8 +37,8 @@ jobs:
         run: scripts/verify-promote.sh --ci "$TAG" >> "$GITHUB_OUTPUT"
 
   # A rerun of full.yml keeps the run's id and replaces its files. So name the
-  # upload itself, and only then see that its run is still green: files
-  # replaced after that are gone, and publish fails.
+  # upload itself, and only then see that no attempt came after the one that
+  # verify read: files replaced after that are gone, and publish fails.
   files:
     needs: verify
     runs-on: ubuntu-latest
@@ -50,13 +52,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ needs.verify.outputs.run_id }}
+          RUN_ATTEMPT: ${{ needs.verify.outputs.run_attempt }}
         run: |
           set -euo pipefail
           run="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
           id=$(gh api "$run/artifacts?name=candidate&per_page=100" --jq '[.artifacts[] | select(.expired | not)] | max_by(.created_at) | .id // empty')
           [ -n "$id" ] || { echo "run $RUN_ID has no candidate files left" >&2; exit 1; }
-          said=$(gh api "$run" --jq '"\(.status) \(.conclusion)"')
-          [ "$said" = "completed success" ] || { echo "run $RUN_ID is now: $said" >&2; exit 1; }
+          said=$(gh api "$run" --jq '"\(.status) \(.run_attempt)"')
+          [ "$said" = "completed $RUN_ATTEMPT" ] || { echo "verify read attempt $RUN_ATTEMPT of run $RUN_ID, which is now: $said" >&2; exit 1; }
           echo "artifact_id=$id" >> "$GITHUB_OUTPUT"
 
   publish:
@@ -66,6 +69,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      statuses: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -76,6 +80,18 @@ jobs:
           path: dist
           run-id: ${{ needs.verify.outputs.run_id }}
           github-token: ${{ github.token }}
+      - name: check that the device tests, if any, ran on these files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          hil=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG/status?per_page=100" --jq '.statuses[] | select(.context == "hil") | "\(.state) \(.description)"')
+          these="sha256:$(sha256sum dist/SHA256SUMS | cut -c1-12)"
+          if [ -n "$hil" ] && [[ $hil != "success "*"$these"* ]] && ! [[ $hil =~ ^success\ rc\.[0-9]+\ skipped: ]]; then
+            echo "the hil status is not of these files ($these): $hil" >&2
+            exit 1
+          fi
       - name: check the checksums and the version
         env:
           TAG: ${{ github.ref_name }}
@@ -98,4 +114,8 @@ jobs:
           # checkout can leave the tag lightweight, without its message
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           git tag -l "$TAG" --format='%(contents:body)' > notes.md
-          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-file notes.md
+          # Only what SHA256SUMS lists and matches, and checksums.txt, which the tap reads.
+          names=$(cd dist && sha256sum --strict -c SHA256SUMS | sed -n 's/: OK$//p')
+          files=(dist/SHA256SUMS dist/checksums.txt)
+          while IFS= read -r name; do files+=("dist/$name"); done <<<"$names"
+          gh release create "$TAG" "${files[@]}" --verify-tag --title "$TAG" --notes-file notes.md

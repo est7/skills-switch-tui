@@ -258,7 +258,7 @@ func runChild(parent context.Context, dir string, handler Handler, input []byte,
 	errTimeout := errors.New("timeout")
 	ctx, cancel := context.WithTimeoutCause(parent, timeout, errTimeout)
 	defer cancel()
-	var timedOut atomic.Bool
+	var killed, timedOut atomic.Bool
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, handler.Argv[0], handler.Argv[1:]...)
 	cmd.Dir = dir
@@ -270,6 +270,7 @@ func runChild(parent context.Context, dir string, handler Handler, input []byte,
 		if errors.Is(context.Cause(ctx), errTimeout) {
 			timedOut.Store(true)
 		}
+		killed.Store(true)
 		return killProcessGroup(cmd)
 	}
 	inOwnProcessGroup(cmd)
@@ -277,6 +278,9 @@ func runChild(parent context.Context, dir string, handler Handler, input []byte,
 		return Outcome{}, "cannot start " + handler.Argv[0] + ": " + err.Error(), nil
 	}
 	waitErr := cmd.Wait()
+	if killed.Load() {
+		killRestOfProcessGroup(cmd)
+	}
 	switch {
 	case timedOut.Load():
 		return Outcome{}, "timed out after " + timeout.String(), nil

@@ -283,8 +283,12 @@ func TestAuditCodexMalformedHooksJSONKeepsSurvivingRows(t *testing.T) {
 func TestAuditCodexSelectsActivePluginVersionLikeCodex(t *testing.T) {
 	f := newCodexFixture(t)
 	demo := filepath.Join(f.home, ".codex", "plugins", "cache", "market", "demo")
-	f.write(filepath.Join(demo, "1.9.0", "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "demo-1.9.0"}]}]}}`)
-	f.write(filepath.Join(demo, "1.10.0", "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "demo-1.10.0"}]}]}}`)
+	version := func(name string) {
+		f.write(filepath.Join(demo, name, ".codex-plugin", "plugin.json"), `{"name": "demo"}`)
+		f.write(filepath.Join(demo, name, "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "demo-`+name+`"}]}]}}`)
+	}
+	version("1.9.0")
+	version("1.10.0")
 	f.link(filepath.Join(demo, "1.9.0"), filepath.Join(demo, "latest"))
 	f.write(f.userConfig, "[plugins.\"demo@market\"]\nenabled = true\n")
 	report := f.audit(client.Codex)
@@ -307,11 +311,11 @@ func TestAuditCodexSelectsActivePluginVersionLikeCodex(t *testing.T) {
 		t.Fatalf("complete=%v diagnostics=%+v, want cache-only-version for 1.9.0", report.Complete, report.Diagnostics)
 	}
 
-	f.write(filepath.Join(demo, "nightly", "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "demo-nightly"}]}]}}`)
+	version("nightly")
 	report = f.audit(client.Codex)
 	find(t, report, byCommand("demo-nightly"), "non-SemVer name that sorts last by bytes")
 
-	f.write(filepath.Join(demo, "local", "hooks", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "demo-local"}]}]}}`)
+	version("local")
 	report = f.audit(client.Codex)
 	if local := find(t, report, byCommand("demo-local"), "hook from the local version"); local.Source.Version != "local" {
 		t.Fatalf("local version = %q", local.Source.Version)

@@ -133,9 +133,7 @@ command = "project-inline"
 
 func TestAuditCodexProjectTrustLookup(t *testing.T) {
 	f := newCodexFixture(t)
-	if err := os.MkdirAll(filepath.Join(f.project, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	f.write(filepath.Join(f.project, ".git", "HEAD"), "ref: refs/heads/main\n")
 	sub := filepath.Join(f.project, "app")
 	f.write(filepath.Join(sub, ".codex", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "sub-stop"}]}]}}`)
 	auditSub := func() Report {
@@ -176,6 +174,7 @@ func TestAuditCodexLinkedWorktreeTakesHooksFromTheMainCheckout(t *testing.T) {
 	mainConfig := f.write(filepath.Join(main, ".codex", "config.toml"), "[features]\nhooks = false\n\n[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = \"command\"\ncommand = \"main-inline-start\"\n")
 	worktree := filepath.Join(f.home, "repo-lane")
 	f.write(filepath.Join(worktree, ".git"), "gitdir: "+filepath.Join(main, ".git", "worktrees", "lane")+"\n")
+	f.write(filepath.Join(main, ".git", "worktrees", "lane", "gitdir"), filepath.Join(worktree, ".git")+"\n")
 	f.write(filepath.Join(worktree, ".codex", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "worktree-stop"}]}]}}`)
 	worktreeConfig := f.write(filepath.Join(worktree, ".codex", "config.toml"), "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"worktree-inline\"\n")
 	auditWorktree := func() Report {
@@ -248,9 +247,7 @@ func TestAuditUntrustedProjectGatesProjectSourcesAcrossClients(t *testing.T) {
 
 func TestAuditCodexReadsEveryProjectLayerFromTheProjectRoot(t *testing.T) {
 	f := newCodexFixture(t)
-	if err := os.MkdirAll(filepath.Join(f.project, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	f.write(filepath.Join(f.project, ".git", "HEAD"), "ref: refs/heads/main\n")
 	sub := filepath.Join(f.project, "app")
 	rootConfig := f.write(filepath.Join(f.project, ".codex", "config.toml"), "[features]\nhooks = false\n")
 	f.write(filepath.Join(filepath.Dir(f.project), ".codex", "hooks.json"), `{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "above-root"}]}]}}`)

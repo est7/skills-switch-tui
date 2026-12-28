@@ -3340,9 +3340,9 @@ func TestSSOTConfigTargetSameFileGuard(t *testing.T) {
 		nonExistentLeaf := filepath.Join(aliasRoot, "Sensitive", "nested", "config.json")
 		divergedCanonLeaf := filepath.Join(root, "Resources", "Sensitive", "nested", "config.json")
 
-		inside, err := pathInsideSSOTRoot(nonExistentLeaf, divergedCanonLeaf, resourcesRootInfo, divergedCanonRoot)
+		inside, err := newConfigCandidate(nonExistentLeaf, divergedCanonLeaf).inside(resourcesRootInfo, divergedCanonRoot)
 		if err != nil {
-			t.Fatalf("pathInsideSSOTRoot failed: %v", err)
+			t.Fatalf("inside failed: %v", err)
 		}
 		if !inside {
 			t.Fatalf("expected os.SameFile ancestor containment for non-existent leaf %s inside %s", nonExistentLeaf, resourcesRoot)
@@ -3352,18 +3352,18 @@ func TestSSOTConfigTargetSameFileGuard(t *testing.T) {
 		if err := os.WriteFile(existingLeaf, []byte("{}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		inside, err = pathInsideSSOTRoot(existingLeaf, filepath.Join(root, "Resources", "Sensitive", "existing.json"), resourcesRootInfo, divergedCanonRoot)
+		inside, err = newConfigCandidate(existingLeaf, filepath.Join(root, "Resources", "Sensitive", "existing.json")).inside(resourcesRootInfo, divergedCanonRoot)
 		if err != nil {
-			t.Fatalf("pathInsideSSOTRoot failed on existing leaf: %v", err)
+			t.Fatalf("inside failed on existing leaf: %v", err)
 		}
 		if !inside {
 			t.Fatalf("expected os.SameFile ancestor containment for existing leaf %s inside %s", existingLeaf, resourcesRoot)
 		}
 
 		sibling := filepath.Join(root, "Resources-other", "config.json")
-		inside, err = pathInsideSSOTRoot(sibling, sibling, resourcesRootInfo, divergedCanonRoot)
+		inside, err = newConfigCandidate(sibling, sibling).inside(resourcesRootInfo, divergedCanonRoot)
 		if err != nil {
-			t.Fatalf("pathInsideSSOTRoot failed on sibling: %v", err)
+			t.Fatalf("inside failed on sibling: %v", err)
 		}
 		if inside {
 			t.Fatalf("did not expect sibling %s to be inside %s", sibling, resourcesRoot)
@@ -3382,9 +3382,9 @@ func TestSSOTConfigTargetSameFileGuard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inside, err := pathInsideSSOTRoot(targetInside, canonInside, nil, canonMissingRoot)
+		inside, err := newConfigCandidate(targetInside, canonInside).inside(nil, canonMissingRoot)
 		if err != nil {
-			t.Fatalf("pathInsideSSOTRoot failed: %v", err)
+			t.Fatalf("inside failed: %v", err)
 		}
 		if !inside {
 			t.Fatalf("expected lexical fallback to catch %s inside %s", canonInside, canonMissingRoot)
@@ -3395,9 +3395,9 @@ func TestSSOTConfigTargetSameFileGuard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inside, err = pathInsideSSOTRoot(sibling, canonSibling, nil, canonMissingRoot)
+		inside, err = newConfigCandidate(sibling, canonSibling).inside(nil, canonMissingRoot)
 		if err != nil {
-			t.Fatalf("pathInsideSSOTRoot failed: %v", err)
+			t.Fatalf("inside failed: %v", err)
 		}
 		if inside {
 			t.Fatalf("did not expect sibling %s inside %s", canonSibling, canonMissingRoot)
