@@ -26,7 +26,7 @@ case "$1" in
 echo) cat; pwd -P >&2 ;;
 exit2) cat >/dev/null; printf 'blocked by child\n' >&2; exit 2 ;;
 print) cat >/dev/null; printf '%s' "$2" ;;
-sleep) printf 'partial'; (sleep 1; : > "$2") & sleep 30 ;;
+sleep) printf 'partial'; (sleep 1 && : > "$2") & sleep 30 ;;
 crash) kill -9 $$ ;;
 esac
 `

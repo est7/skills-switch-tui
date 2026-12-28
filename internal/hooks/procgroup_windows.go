@@ -18,3 +18,6 @@ func inOwnProcessGroup(cmd *exec.Cmd) {
 func killProcessGroup(cmd *exec.Cmd) error {
 	return cmd.Process.Kill()
 }
+
+// killRestOfProcessGroup does nothing, since Windows has no group kill.
+func killRestOfProcessGroup(*exec.Cmd) {}
