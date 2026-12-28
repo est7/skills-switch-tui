@@ -90,6 +90,10 @@ var codexPluginCases = []codexPluginCase{
 	{name: "agent-unknown-field", files: map[string]string{
 		"plugin.json": agentManifest(`, "x": 1, "extensions": {"com.openai": {"hooks": "./hooks/named.json"}}`),
 	}, want: []string{namedFileKey}},
+	{name: "agent-path-is-a-link", files: map[string]string{
+		"plugin.json":       agentManifest(`, "extensions": {"com.openai": {"hooks": "./hooks/linked.json"}}`),
+		"hooks/linked.json": "-> named.json",
+	}},
 	{name: "other-root-manifest", files: map[string]string{
 		"plugin.json":               `{"name": "demo", "version": "1.0.0"}`,
 		".codex-plugin/plugin.json": `{"name": "demo"}`,
@@ -104,6 +108,13 @@ var codexPluginCases = []codexPluginCase{
 	{name: "mistyped-interface", files: map[string]string{".codex-plugin/plugin.json": `{"name": "demo", "interface": {"logo": 1}}`}},
 	{name: "mistyped-skills", files: map[string]string{".codex-plugin/plugin.json": `{"name": "demo", "skills": 1, "mcpServers": 1, "interface": {"defaultPrompt": 1}}`}, want: []string{defaultFileKey}},
 	{name: "other-case-key", files: map[string]string{".codex-plugin/plugin.json": `{"name": "demo", "Hooks": "./hooks/named.json", "Version": 1}`}, want: []string{defaultFileKey}},
+	{name: "path-with-dot", files: map[string]string{".codex-plugin/plugin.json": `{"name": "demo", "hooks": "./hooks/./named.json"}`}, want: []string{namedFileKey}},
+	{name: "path-with-empty-part", files: map[string]string{".codex-plugin/plugin.json": `{"name": "demo", "hooks": "./hooks//named.json"}`}, want: []string{namedFileKey}},
+	// Codex cannot fingerprint a plugin that holds a link, and skips its hooks.
+	{name: "path-is-a-link", files: map[string]string{
+		".codex-plugin/plugin.json": `{"name": "demo", "hooks": "./hooks/linked.json"}`,
+		"hooks/linked.json":         "-> named.json",
+	}},
 	{name: "path-with-parent", files: map[string]string{".codex-plugin/plugin.json": `{"name": "demo", "hooks": "./hooks/../hooks/named.json"}`}, want: []string{defaultFileKey}},
 }
 
