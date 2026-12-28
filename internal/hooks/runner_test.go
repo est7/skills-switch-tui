@@ -279,12 +279,15 @@ func matrixCases(pair runnerPair, bundleDir, repo, marker string) []runnerCase {
 			}
 		}},
 	}
+	// Only the slow one has a short timeout. The others get the longest that the
+	// client allows, since a busy machine takes a while to start a process.
 	failures := []struct {
-		name string
-		argv []string
-		why  string
+		name    string
+		argv    []string
+		timeout string
+		why     string
 	}{
-		{name: "slow", argv: []string{"./child.sh", "sleep", marker}, why: "timed out after 300ms"},
+		{name: "slow", argv: []string{"./child.sh", "sleep", marker}, timeout: "timeout: 300ms, ", why: "timed out after 300ms"},
 		{name: "crash", argv: []string{"./child.sh", "crash"}, why: "killed by a signal"},
 		{name: "missing", argv: []string{"./missing.sh"}, why: "cannot start ./missing.sh"},
 	}
@@ -295,7 +298,7 @@ func matrixCases(pair runnerPair, bundleDir, repo, marker string) []runnerCase {
 			}
 		}})
 		for _, failure := range failures {
-			cases = append(cases, runnerCase{handler: failure.name + "-open", argv: append(failure.argv, "open"), policy: "{timeout: 300ms, failMode: open}", check: func(t *testing.T, outcome Outcome) {
+			cases = append(cases, runnerCase{handler: failure.name + "-open", argv: append(failure.argv, "open"), policy: "{" + failure.timeout + "failMode: open}", check: func(t *testing.T, outcome Outcome) {
 				if !bytes.Equal(outcome.Stdout, pair.abstention) || outcome.Code != 0 || !strings.Contains(string(outcome.Stderr), failure.why) {
 					t.Fatalf("fail-open %s = stdout %q stderr %q exit %d", failure.name, outcome.Stdout, outcome.Stderr, outcome.Code)
 				}
@@ -304,7 +307,7 @@ func matrixCases(pair runnerPair, bundleDir, repo, marker string) []runnerCase {
 	}
 	if pair.enforcing {
 		for _, failure := range failures {
-			cases = append(cases, runnerCase{handler: failure.name + "-closed", argv: append(failure.argv, "closed"), policy: "{timeout: 300ms, failMode: closed}", check: func(t *testing.T, outcome Outcome) {
+			cases = append(cases, runnerCase{handler: failure.name + "-closed", argv: append(failure.argv, "closed"), policy: "{" + failure.timeout + "failMode: closed}", check: func(t *testing.T, outcome Outcome) {
 				if message := pair.denialMessage(t, outcome); !strings.Contains(message, failure.why) || strings.Contains(string(outcome.Stdout), "partial") {
 					t.Fatalf("fail-closed %s message = %q", failure.name, message)
 				}
