@@ -402,6 +402,7 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 		{"overrides: {g/check: {unattended: skip}}\n", `unknown field "overrides.g/check.unattended"; supported fields are enabled, repos, timeout, failMode`},
 		{"overrides: {123: {unattended: skip}}\n", `unknown field "overrides.123.unattended"; supported fields are enabled, repos, timeout, failMode`},
 		{"overrides: {123: {<<: {unattended: skip}}}\n", `unknown field "overrides.123.unattended"`},
+		{"overrides:\n  123: {enabled: false}\n  <<: {123: {unattended: skip}}\n", `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode`},
 		{"repos: {inculde: [/example]}\n", `unknown field "repos.inculde"; supported fields are include, exclude`},
 		{"overrides: {g/check: {repos: {inculde: [/example]}}}\n", `unknown field "overrides.g/check.repos.inculde"`},
 		{"<<: {unattended: skip}\n", `unknown field "unattended"`},
@@ -442,6 +443,10 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 	big, err := ParsePolicy([]byte(manyPolicyOverrides(5000)))
 	if err != nil || len(big.Overrides) != 5000 {
 		t.Fatalf("large policy = %d overrides, err = %v", len(big.Overrides), err)
+	}
+	quoted, err := ParsePolicy([]byte("overrides:\n  \"123\": {enabled: false}\n  <<: {123: {unattended: skip}}\n"))
+	if err != nil || quoted.Overrides["123"].Enabled == nil || *quoted.Overrides["123"].Enabled {
+		t.Fatalf("quoted numeric scope over merged = %+v, err = %v", quoted, err)
 	}
 }
 
@@ -508,6 +513,35 @@ func TestRunnerRefusesAnUnknownPolicyField(t *testing.T) {
 				t.Fatalf("handler ran and created %s (%v)", marker, statErr)
 			}
 		})
+	}
+}
+
+// TestRunnerRefusesAMergedScopeUnknownPolicyField proves the decoder's own
+// unknown-field diagnostic is a hard stop too: an unquoted numeric override
+// scope in a merge source wins over the mapping's same-named scope in the
+// strict decoder, which the pre-scan resolves the other way, so the file
+// must still stop the call instead of running the fallback handler.
+func TestRunnerRefusesAMergedScopeUnknownPolicyField(t *testing.T) {
+	f := newRunnerFixture(t)
+	stop := runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "Stop", abstention: []byte{}}
+	marker := filepath.Join(f.resources, "child-ran")
+	f.addBundle(t, "123", stop, FallbackRun, []runnerCase{{handler: "check", argv: []string{"./child.sh", "mark", marker}}})
+	writeFile(t, PolicyPath(f.resources), "overrides:\n  123: {enabled: false}\n  <<: {123: {unattended: skip}}\n")
+	outcome, err := Run(context.Background(), RunOptions{
+		ResourcesRoot: f.resources,
+		Clients:       f.clients,
+		Client:        client.Claude,
+		Target:        "123/check",
+		Stdin:         strings.NewReader(`{"hook_event_name":"Stop"}`),
+	})
+	if err == nil || !strings.Contains(err.Error(), `policy.yaml: unknown field "unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`) {
+		t.Fatalf("Run = (%+v, %v), want the unknown-field refusal", outcome, err)
+	}
+	if len(outcome.Stdout) != 0 || len(outcome.Stderr) != 0 || outcome.Code != 0 {
+		t.Fatalf("outcome = %+v, want no handler run", outcome)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("handler ran and created %s (%v)", marker, statErr)
 	}
 }
 

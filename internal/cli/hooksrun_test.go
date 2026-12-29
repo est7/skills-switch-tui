@@ -130,6 +130,11 @@ func TestHooksRunRejectsAnUnknownPolicyField(t *testing.T) {
 			policy: "unattended: skip\n" + manyPolicyOverrides(5000),
 			want:   "policy.yaml: unknown field \"unattended\"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name\n",
 		},
+		{
+			name:   "merged numeric scope shadows explicit scope",
+			policy: "overrides:\n  123: {enabled: false}\n  <<: {123: {unattended: skip}}\n",
+			want:   "policy.yaml: unknown field \"unattended\"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name\n",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resources := writeRunBundle(t)

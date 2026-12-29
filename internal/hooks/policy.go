@@ -158,6 +158,9 @@ func ParsePolicy(data []byte) (Policy, error) {
 	decoder.KnownFields(true)
 	var policy Policy
 	if err := decoder.Decode(&policy); err != nil && !errors.Is(err, io.EOF) {
+		if unknown := decoderUnknownFieldError(err); unknown != nil {
+			return Policy{}, unknown
+		}
 		return Policy{}, fmt.Errorf("decode %s: %w", PolicyFile, err)
 	}
 	var trailing any
@@ -204,8 +207,76 @@ type unknownPolicyFieldError struct {
 }
 
 func (e *unknownPolicyFieldError) Error() string {
+	if len(e.allowed) == 0 {
+		return fmt.Sprintf("%s: unknown field %q; delete the field or fix its name", PolicyFile, e.field)
+	}
 	return fmt.Sprintf("%s: unknown field %q; supported fields are %s; delete the field or fix its name",
 		PolicyFile, e.field, strings.Join(e.allowed, ", "))
+}
+
+// decoderUnknownFieldError turns the strict decoder's unknown-field
+// diagnostics into actionable errors naming the field and the keys that
+// exist. The schema pre-scan resolves the effective mapping itself and can
+// miss a key the decoder reaches through YAML merge's own key rules, so the
+// decoder's diagnostic is the backstop that keeps such a file from falling
+// back to a handler.
+func decoderUnknownFieldError(err error) error {
+	var typeErr *yaml.TypeError
+	if !errors.As(err, &typeErr) {
+		return nil
+	}
+	var problems []error
+	var other []string
+	for _, message := range typeErr.Errors {
+		field, typeName, ok := decoderUnknownField(message)
+		if !ok {
+			other = append(other, message)
+			continue
+		}
+		problems = append(problems, &unknownPolicyFieldError{field: field, allowed: unknownFieldAllowed(typeName)})
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	if len(other) > 0 {
+		problems = append(problems, fmt.Errorf("decode %s: %s", PolicyFile, strings.Join(other, "; ")))
+	}
+	return errors.Join(problems...)
+}
+
+// decoderUnknownField reads one strict decoder diagnostic of the form
+// "line N: field <name> not found in type <type>".
+func decoderUnknownField(message string) (field, typeName string, ok bool) {
+	const fieldPrefix = "field "
+	const typeMarker = " not found in type "
+	start := strings.Index(message, fieldPrefix)
+	if start < 0 {
+		return "", "", false
+	}
+	rest := message[start+len(fieldPrefix):]
+	middle := strings.Index(rest, typeMarker)
+	if middle < 0 {
+		return "", "", false
+	}
+	field = rest[:middle]
+	typeName = rest[middle+len(typeMarker):]
+	if field == "" || typeName == "" {
+		return "", "", false
+	}
+	return field, typeName, true
+}
+
+func unknownFieldAllowed(typeName string) []string {
+	switch {
+	case strings.HasSuffix(typeName, ".Policy"):
+		return policySchemaKeys(reflect.TypeOf(Policy{}))
+	case strings.HasSuffix(typeName, ".Rules"):
+		return policySchemaKeys(reflect.TypeOf(Rules{}))
+	case strings.HasSuffix(typeName, ".RepoScope"):
+		return policySchemaKeys(reflect.TypeOf(RepoScope{}))
+	default:
+		return nil
+	}
 }
 
 // policyMappingEntry is one key of a YAML mapping node with its value.
