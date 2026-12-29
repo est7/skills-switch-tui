@@ -305,6 +305,27 @@ func TestHooksPolicyAcceptsANumericOverrideScope(t *testing.T) {
 	}
 }
 
+func TestHooksPolicyAcceptsAnExplicitRepoScopeOverAMergedOne(t *testing.T) {
+	f := newHooksCLIFixture(t)
+	writeTestFile(t, hooks.PolicyPath(f.resources), "<<: {repos: {inculde: [/other]}}\nrepos: {include: [/example]}\n")
+	stdout, stderr, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--json")...)
+	if err != nil || stderr != "" {
+		t.Fatalf("hooks policy show --json: err=%v stderr=%q", err, stderr)
+	}
+	shown := decodeJSON[hooksPolicyShowOutput](t, []byte(stdout))
+	if shown.Rules.Repos == nil || !reflect.DeepEqual(shown.Rules.Repos.Include, []string{"/example"}) {
+		t.Fatalf("explicit repo scope over a merged one = %+v, want include [/example]", shown.Rules.Repos)
+	}
+}
+
+func TestHooksPolicyReportsACyclicMergeAsAMalformedPolicy(t *testing.T) {
+	f := newHooksCLIFixture(t)
+	writeTestFile(t, hooks.PolicyPath(f.resources), "repos: &r {<<: *r}\n")
+	if _, _, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--json")...); err == nil || !strings.Contains(err.Error(), "contains itself") {
+		t.Fatalf("cyclic policy show error = %v, want the decoder's anchor error", err)
+	}
+}
+
 func TestHooksPolicyHelpIsLocalized(t *testing.T) {
 	for _, args := range [][]string{
 		{"--lang", "zh", "hooks", "policy", "--help"},

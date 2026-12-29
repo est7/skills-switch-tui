@@ -431,6 +431,23 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 		!strings.Contains(err.Error(), `unknown field "aaa"`) || !strings.Contains(err.Error(), `unknown field "unattended"`) {
 		t.Fatalf("ParsePolicy with two unknown fields = %v, want both named", err)
 	}
+	shadowed, err := ParsePolicy([]byte("<<: {repos: {inculde: [/other]}}\nrepos: {include: [/example]}\n"))
+	if err != nil || shadowed.Repos == nil || len(shadowed.Repos.Include) != 1 || shadowed.Repos.Include[0] != "/example" {
+		t.Fatalf("explicit repos over merged source = %+v, err = %v", shadowed, err)
+	}
+	sequence, err := ParsePolicy([]byte("<<: [{repos: {include: [/a]}}, {repos: {inculde: [/b]}}]\n"))
+	if err != nil || sequence.Repos == nil || len(sequence.Repos.Include) != 1 || sequence.Repos.Include[0] != "/a" {
+		t.Fatalf("first merge source over later one = %+v, err = %v", sequence, err)
+	}
+}
+
+// TestParsePolicyRejectsACyclicMerge proves the schema pre-scan leaves a
+// malformed alias graph to the decoder instead of walking itself into a
+// stack overflow.
+func TestParsePolicyRejectsACyclicMerge(t *testing.T) {
+	if _, err := ParsePolicy([]byte("repos: &r {<<: *r}\n")); err == nil || !strings.Contains(err.Error(), "anchor 'r' value contains itself") {
+		t.Fatalf("ParsePolicy(cyclic merge) = %v, want the decoder's anchor error", err)
+	}
 }
 
 // TestRunnerRefusesAnUnknownPolicyField proves a policy.yaml field outside
@@ -532,6 +549,7 @@ func TestRunnerPolicyScopesTheCall(t *testing.T) {
 		{name: "relative cwd falls back to skip", pair: stop, fallback: FallbackSkip, policy: "repos: {include: [" + inScope + "]}", payload: "relative/dir", check: func(t *testing.T, o Outcome) { abstained(t, o, "no usable cwd") }},
 		{name: "missing cwd without a repo scope runs", pair: stop, fallback: FallbackSkip, policy: "enabled: true", payload: "", check: ran},
 		{name: "corrupt policy falls back to run", pair: stop, fallback: FallbackRun, policy: "enabled: [", payload: inScope, check: ranVerbatim},
+		{name: "cyclic merge policy falls back to run", pair: stop, fallback: FallbackRun, policy: "repos: &r {<<: *r}", payload: inScope, check: ranVerbatim},
 		{name: "corrupt policy falls back to skip", pair: stop, fallback: FallbackSkip, policy: "failMode: sideways", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "policy.yaml cannot be used") }},
 		{name: "policy that fails plan time falls back", pair: stop, fallback: FallbackSkip, policy: "failMode: closed", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "does not fit this hook") }},
 		{name: "unreadable policy falls back", pair: guard, fallback: FallbackSkip, policy: "", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "policy.yaml cannot be used") }},
