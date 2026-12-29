@@ -208,10 +208,6 @@ func (e *unknownPolicyFieldError) Error() string {
 		PolicyFile, e.field, strings.Join(e.allowed, ", "))
 }
 
-// policyKeyScanBudget bounds how far the schema pre-scan follows merge
-// expansion; a document past it is left to the decoder, which reports it.
-const policyKeyScanBudget = 10000
-
 // policyMappingEntry is one key of a YAML mapping node with its value.
 type policyMappingEntry struct {
 	key   string
@@ -222,30 +218,25 @@ type policyMappingEntry struct {
 // resolved, `<<` merge keys expanded in their declared precedence (the
 // mapping's own keys win, then earlier merge sources over later ones), keyed
 // by the scalar text the typed decoder reads, so numeric scalar keys match
-// the decoder. A cyclic alias graph, or one past the scan budget, aborts the
-// walk and leaves the document to the decoder, which reports it.
+// the decoder. Effective entries are memoized per node, so a merge DAG is
+// expanded once. A cyclic alias graph is left to the decoder: a reference
+// back into the mapping being walked contributes no entries.
 type policyKeyWalker struct {
-	path      map[*yaml.Node]bool
-	remaining int
-	aborted   bool
+	path  map[*yaml.Node]bool
+	cache map[*yaml.Node][]policyMappingEntry
 }
 
 func newPolicyKeyWalker() *policyKeyWalker {
-	return &policyKeyWalker{path: map[*yaml.Node]bool{}, remaining: policyKeyScanBudget}
+	return &policyKeyWalker{path: map[*yaml.Node]bool{}, cache: map[*yaml.Node][]policyMappingEntry{}}
 }
 
 func (w *policyKeyWalker) mappingEntries(node *yaml.Node) []policyMappingEntry {
 	node = resolveAlias(node)
-	if node == nil || node.Kind != yaml.MappingNode {
+	if node == nil || node.Kind != yaml.MappingNode || w.path[node] {
 		return nil
 	}
-	if w.path[node] {
-		w.aborted = true // a cyclic alias graph: the decoder reports it
-		return nil
-	}
-	if w.remaining <= 0 {
-		w.aborted = true
-		return nil
+	if entries, ok := w.cache[node]; ok {
+		return entries
 	}
 	w.path[node] = true
 	defer delete(w.path, node)
@@ -255,12 +246,7 @@ func (w *policyKeyWalker) mappingEntries(node *yaml.Node) []policyMappingEntry {
 		if seen[entry.key] {
 			return
 		}
-		if w.remaining <= 0 {
-			w.aborted = true
-			return
-		}
 		seen[entry.key] = true
-		w.remaining--
 		entries = append(entries, entry)
 	}
 	var merges []*yaml.Node
@@ -290,13 +276,8 @@ func (w *policyKeyWalker) mappingEntries(node *yaml.Node) []policyMappingEntry {
 		for _, entry := range w.mappingEntries(source) {
 			add(entry)
 		}
-		if w.aborted {
-			return nil
-		}
 	}
-	if w.aborted {
-		return nil
-	}
+	w.cache[node] = entries
 	return entries
 }
 
@@ -309,10 +290,15 @@ func (w *policyKeyWalker) checkRepoScopeKeys(node *yaml.Node, prefix string, all
 }
 
 func resolveAlias(node *yaml.Node) *yaml.Node {
-	for steps := 0; node != nil && node.Kind == yaml.AliasNode; steps++ {
-		if steps >= policyKeyScanBudget {
+	if node == nil || node.Kind != yaml.AliasNode {
+		return node
+	}
+	seen := map[*yaml.Node]bool{}
+	for node != nil && node.Kind == yaml.AliasNode {
+		if seen[node] {
 			return nil
 		}
+		seen[node] = true
 		node = node.Alias
 	}
 	return node
@@ -367,12 +353,6 @@ func checkPolicyKeys(data []byte) error {
 				}
 			}
 		}
-		if walker.aborted {
-			return nil
-		}
-	}
-	if walker.aborted {
-		return nil // malformed alias graph or oversized merge: the decoder reports it
 	}
 	return errors.Join(problems...)
 }

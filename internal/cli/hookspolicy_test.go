@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -271,6 +272,11 @@ func TestHooksPolicyRejectsRemovedUnattendedField(t *testing.T) {
 			policy: "repos:\n  inculde: [/example]\n",
 			want:   `unknown field "repos.inculde"; supported fields are include, exclude; delete the field or fix its name`,
 		},
+		{
+			name:   "legacy key with many overrides",
+			policy: "unattended: skip\n" + manyPolicyOverrides(5000),
+			want:   `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeTestFile(t, hooks.PolicyPath(f.resources), tc.policy)
@@ -316,6 +322,16 @@ func TestHooksPolicyAcceptsAnExplicitRepoScopeOverAMergedOne(t *testing.T) {
 	if shown.Rules.Repos == nil || !reflect.DeepEqual(shown.Rules.Repos.Include, []string{"/example"}) {
 		t.Fatalf("explicit repo scope over a merged one = %+v, want include [/example]", shown.Rules.Repos)
 	}
+}
+
+// manyPolicyOverrides builds a valid policy body with count plain overrides.
+func manyPolicyOverrides(count int) string {
+	var builder strings.Builder
+	builder.WriteString("overrides:\n")
+	for index := 1; index <= count; index++ {
+		fmt.Fprintf(&builder, "  k%d: {enabled: true}\n", index)
+	}
+	return builder.String()
 }
 
 func TestHooksPolicyReportsACyclicMergeAsAMalformedPolicy(t *testing.T) {

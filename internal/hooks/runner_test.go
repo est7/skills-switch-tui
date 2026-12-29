@@ -439,6 +439,20 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 	if err != nil || sequence.Repos == nil || len(sequence.Repos.Include) != 1 || sequence.Repos.Include[0] != "/a" {
 		t.Fatalf("first merge source over later one = %+v, err = %v", sequence, err)
 	}
+	big, err := ParsePolicy([]byte(manyPolicyOverrides(5000)))
+	if err != nil || len(big.Overrides) != 5000 {
+		t.Fatalf("large policy = %d overrides, err = %v", len(big.Overrides), err)
+	}
+}
+
+// manyPolicyOverrides builds a valid policy body with count plain overrides.
+func manyPolicyOverrides(count int) string {
+	var builder strings.Builder
+	builder.WriteString("overrides:\n")
+	for index := 1; index <= count; index++ {
+		fmt.Fprintf(&builder, "  k%d: {enabled: true}\n", index)
+	}
+	return builder.String()
 }
 
 // TestParsePolicyRejectsACyclicMerge proves the schema pre-scan leaves a
@@ -467,6 +481,7 @@ func TestRunnerRefusesAnUnknownPolicyField(t *testing.T) {
 		{"numeric override scope", "overrides: {123: {unattended: skip}}\n", []string{`unknown field "overrides.123.unattended"`}},
 		{"numeric override scope merge", "overrides: {123: {<<: {unattended: skip}}}\n", []string{`unknown field "overrides.123.unattended"`}},
 		{"misspelled repo key", "repos: {inculde: [/example]}\n", []string{`unknown field "repos.inculde"; supported fields are include, exclude`}},
+		{"legacy key with many overrides", "unattended: skip\n" + manyPolicyOverrides(5000), []string{`unknown field "unattended"`}},
 		{"every unknown field", "aaa: true\nunattended: skip\n", []string{`unknown field "aaa"`, `unknown field "unattended"`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
