@@ -208,47 +208,113 @@ func (e *unknownPolicyFieldError) Error() string {
 		PolicyFile, e.field, strings.Join(e.allowed, ", "))
 }
 
+// policyMappingEntry is one key of a YAML mapping node with its value.
+type policyMappingEntry struct {
+	key   string
+	value *yaml.Node
+}
+
+// mappingEntries lists the key/value pairs of a YAML mapping node, with
+// aliases resolved and `<<` merge keys expanded, keyed by the scalar text
+// the typed decoder reads, so keys reached only through a merge or a numeric
+// scalar key are still checked against the schema.
+func mappingEntries(node *yaml.Node) []policyMappingEntry {
+	node = resolveAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	var entries []policyMappingEntry
+	for index := 0; index+1 < len(node.Content); index += 2 {
+		key, value := resolveAlias(node.Content[index]), node.Content[index+1]
+		if key == nil {
+			continue
+		}
+		if key.Tag == "!!merge" {
+			merged := resolveAlias(value)
+			if merged == nil {
+				continue
+			}
+			sources := []*yaml.Node{merged}
+			if merged.Kind == yaml.SequenceNode {
+				sources = merged.Content
+			}
+			for _, source := range sources {
+				entries = append(entries, mappingEntries(source)...)
+			}
+			continue
+		}
+		if key.Kind != yaml.ScalarNode {
+			continue // the decoder reports a key that is not a scalar
+		}
+		entries = append(entries, policyMappingEntry{key: key.Value, value: value})
+	}
+	return entries
+}
+
+func resolveAlias(node *yaml.Node) *yaml.Node {
+	for node != nil && node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	return node
+}
+
 // checkPolicyKeys rejects every policy.yaml key outside the strict schema,
-// including keys brought in by YAML merges and aliases, so a file written
-// for a field this version does not have fails loudly with the field's name
-// and the keys that exist instead of a generic decoder error.
+// including nested repo-scope keys and keys brought in by YAML merges,
+// aliases, and numeric scalar keys, so a file written for a field this
+// version does not have fails loudly with the field's name and the keys that
+// exist instead of a generic decoder error.
 func checkPolicyKeys(data []byte) error {
-	var document any
-	if err := yaml.Unmarshal(data, &document); err != nil {
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil || len(document.Content) == 0 {
 		return nil // ParsePolicy's decoder reports malformed YAML
 	}
-	root, ok := document.(map[string]any)
-	if !ok {
+	root := resolveAlias(document.Content[0])
+	if root == nil || root.Kind != yaml.MappingNode {
 		return nil // ParsePolicy's decoder reports a non-mapping policy
 	}
 	allowedPolicy := policySchemaKeys(reflect.TypeOf(Policy{}))
 	allowedOverride := policySchemaKeys(reflect.TypeOf(Rules{}))
+	allowedRepos := policySchemaKeys(reflect.TypeOf(RepoScope{}))
 	var problems []error
-	for _, key := range sortedKeys(root) {
-		if !slices.Contains(allowedPolicy, key) {
-			problems = append(problems, &unknownPolicyFieldError{field: key, allowed: allowedPolicy})
+	seen := map[string]bool{}
+	unknown := func(field string, allowed []string) {
+		if seen[field] {
+			return
+		}
+		seen[field] = true
+		problems = append(problems, &unknownPolicyFieldError{field: field, allowed: allowed})
+	}
+	for _, top := range mappingEntries(root) {
+		if !slices.Contains(allowedPolicy, top.key) {
+			unknown(top.key, allowedPolicy)
 			continue
 		}
-		if key != "overrides" {
-			continue
-		}
-		overrides, ok := root[key].(map[string]any)
-		if !ok {
-			continue
-		}
-		for _, scope := range sortedKeys(overrides) {
-			rules, ok := overrides[scope].(map[string]any)
-			if !ok {
-				continue
-			}
-			for _, field := range sortedKeys(rules) {
-				if !slices.Contains(allowedOverride, field) {
-					problems = append(problems, &unknownPolicyFieldError{field: "overrides." + scope + "." + field, allowed: allowedOverride})
+		switch top.key {
+		case "repos":
+			checkRepoScopeKeys(top.value, "repos.", allowedRepos, unknown)
+		case "overrides":
+			for _, scope := range mappingEntries(top.value) {
+				for _, field := range mappingEntries(scope.value) {
+					if !slices.Contains(allowedOverride, field.key) {
+						unknown("overrides."+scope.key+"."+field.key, allowedOverride)
+						continue
+					}
+					if field.key == "repos" {
+						checkRepoScopeKeys(field.value, "overrides."+scope.key+".repos.", allowedRepos, unknown)
+					}
 				}
 			}
 		}
 	}
 	return errors.Join(problems...)
+}
+
+func checkRepoScopeKeys(node *yaml.Node, prefix string, allowed []string, unknown func(string, []string)) {
+	for _, field := range mappingEntries(node) {
+		if !slices.Contains(allowed, field.key) {
+			unknown(prefix+field.key, allowed)
+		}
+	}
 }
 
 func (r Rules) check(prefix string) error {

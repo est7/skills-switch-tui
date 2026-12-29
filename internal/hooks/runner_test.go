@@ -27,6 +27,7 @@ case "$1" in
 echo) cat; pwd -P >&2 ;;
 exit2) cat >/dev/null; printf 'blocked by child\n' >&2; exit 2 ;;
 print) cat >/dev/null; printf '%s' "$2" ;;
+mark) cat >/dev/null; : > "$2" ;;
 sleep) printf 'partial'; (sleep 1 && : > "$2") & while echo; do sleep 1; done ;;
 crash) kill -9 $$ ;;
 esac
@@ -399,6 +400,10 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 		{"failMode: maybe\n", `failMode must be "open" or "closed"`},
 		{"unattended: skip\n", `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides`},
 		{"overrides: {g/check: {unattended: skip}}\n", `unknown field "overrides.g/check.unattended"; supported fields are enabled, repos, timeout, failMode`},
+		{"overrides: {123: {unattended: skip}}\n", `unknown field "overrides.123.unattended"; supported fields are enabled, repos, timeout, failMode`},
+		{"overrides: {123: {<<: {unattended: skip}}}\n", `unknown field "overrides.123.unattended"`},
+		{"repos: {inculde: [/example]}\n", `unknown field "repos.inculde"; supported fields are include, exclude`},
+		{"overrides: {g/check: {repos: {inculde: [/example]}}}\n", `unknown field "overrides.g/check.repos.inculde"`},
 		{"<<: {unattended: skip}\n", `unknown field "unattended"`},
 		{"overrides: {g/check: {<<: {unattended: skip}}}\n", `unknown field "overrides.g/check.unattended"`},
 		{"repos: {include: [src/*]}\n", "must be an absolute path"},
@@ -418,6 +423,14 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 	if err != nil || merged.Overrides["g/check"].Enabled == nil || !*merged.Overrides["g/check"].Enabled {
 		t.Fatalf("merged policy = %+v, err = %v", merged, err)
 	}
+	numeric, err := ParsePolicy([]byte("overrides: {123: {enabled: true}}\n"))
+	if err != nil || numeric.Overrides["123"].Enabled == nil || !*numeric.Overrides["123"].Enabled {
+		t.Fatalf("numeric-scope policy = %+v, err = %v", numeric, err)
+	}
+	if _, err := ParsePolicy([]byte("aaa: true\nunattended: skip\n")); err == nil ||
+		!strings.Contains(err.Error(), `unknown field "aaa"`) || !strings.Contains(err.Error(), `unknown field "unattended"`) {
+		t.Fatalf("ParsePolicy with two unknown fields = %v, want both named", err)
+	}
 }
 
 // TestRunnerRefusesAnUnknownPolicyField proves a policy.yaml field outside
@@ -426,20 +439,43 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 func TestRunnerRefusesAnUnknownPolicyField(t *testing.T) {
 	f := newRunnerFixture(t)
 	stop := runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "Stop", abstention: []byte{}}
-	f.addBundle(t, "gate", stop, FallbackRun, []runnerCase{{handler: "check", argv: []string{"./child.sh", "echo"}}})
-	writeFile(t, PolicyPath(f.resources), "unattended: skip\n")
-	outcome, err := Run(context.Background(), RunOptions{
-		ResourcesRoot: f.resources,
-		Clients:       f.clients,
-		Client:        client.Claude,
-		Target:        "gate/check",
-		Stdin:         strings.NewReader(`{"hook_event_name":"Stop"}`),
-	})
-	if err == nil || !strings.Contains(err.Error(), `policy.yaml: unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name`) {
-		t.Fatalf("Run = (%+v, %v), want the unknown-field refusal", outcome, err)
-	}
-	if len(outcome.Stdout) != 0 || len(outcome.Stderr) != 0 || outcome.Code != 0 {
-		t.Fatalf("outcome = %+v, want no handler run", outcome)
+	marker := filepath.Join(f.resources, "child-ran")
+	f.addBundle(t, "gate", stop, FallbackRun, []runnerCase{{handler: "check", argv: []string{"./child.sh", "mark", marker}}})
+	for _, tc := range []struct {
+		name   string
+		policy string
+		want   []string
+	}{
+		{"top level legacy key", "unattended: skip\n", []string{`policy.yaml: unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name`}},
+		{"numeric override scope", "overrides: {123: {unattended: skip}}\n", []string{`unknown field "overrides.123.unattended"`}},
+		{"numeric override scope merge", "overrides: {123: {<<: {unattended: skip}}}\n", []string{`unknown field "overrides.123.unattended"`}},
+		{"misspelled repo key", "repos: {inculde: [/example]}\n", []string{`unknown field "repos.inculde"; supported fields are include, exclude`}},
+		{"every unknown field", "aaa: true\nunattended: skip\n", []string{`unknown field "aaa"`, `unknown field "unattended"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFile(t, PolicyPath(f.resources), tc.policy)
+			outcome, err := Run(context.Background(), RunOptions{
+				ResourcesRoot: f.resources,
+				Clients:       f.clients,
+				Client:        client.Claude,
+				Target:        "gate/check",
+				Stdin:         strings.NewReader(`{"hook_event_name":"Stop"}`),
+			})
+			if err == nil {
+				t.Fatalf("Run = (%+v, nil), want the unknown-field refusal", outcome)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("Run error = %v, want %q", err, want)
+				}
+			}
+			if len(outcome.Stdout) != 0 || len(outcome.Stderr) != 0 || outcome.Code != 0 {
+				t.Fatalf("outcome = %+v, want no handler run", outcome)
+			}
+			if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+				t.Fatalf("handler ran and created %s (%v)", marker, statErr)
+			}
+		})
 	}
 }
 

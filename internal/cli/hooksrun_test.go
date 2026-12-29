@@ -110,24 +110,51 @@ func TestHooksRunRejectsAnUnknownPolicyField(t *testing.T) {
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
 	}
-	resources := writeRunBundle(t)
-	policy := filepath.Join(resources, "hooks", ".bundles", "policy.yaml")
-	if err := os.WriteFile(policy, []byte("unattended: skip\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	command := exec.Command(binary, "--resources", resources, "hooks", "run", "--client", "claude", "guard/block")
-	command.Env = append(os.Environ(), "HOME="+t.TempDir(), "SKILLS_SWITCH_LANG=en")
-	command.Stdin = strings.NewReader(`{"hook_event_name":"PreToolUse","cwd":"/","tool_name":"Bash"}`)
-	var stdout, stderr bytes.Buffer
-	command.Stdout, command.Stderr = &stdout, &stderr
-	err := command.Run()
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-		t.Fatalf("err = %v, want exit 1", err)
-	}
-	want := "policy.yaml: unknown field \"unattended\"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name\n"
-	if stdout.Len() != 0 || stderr.String() != want {
-		t.Fatalf("stdout %q stderr %q, want empty stdout and %q", stdout.String(), stderr.String(), want)
+	for _, tc := range []struct {
+		name   string
+		policy string
+		want   string
+	}{
+		{
+			name:   "legacy top-level key",
+			policy: "unattended: skip\n",
+			want:   "policy.yaml: unknown field \"unattended\"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name\n",
+		},
+		{
+			name:   "legacy key under a numeric scope",
+			policy: "overrides: {123: {unattended: skip}}\n",
+			want:   "policy.yaml: unknown field \"overrides.123.unattended\"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resources := writeRunBundle(t)
+			marker := filepath.Join(t.TempDir(), "child-ran")
+			hook := filepath.Join(resources, "hooks", ".bundles", "guard", "hook.sh")
+			script := "#!/bin/sh\n: > '" + marker + "'\nprintf 'blocked: rm is not allowed' >&2\nexit 2\n"
+			if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			policy := filepath.Join(resources, "hooks", ".bundles", "policy.yaml")
+			if err := os.WriteFile(policy, []byte(tc.policy), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			command := exec.Command(binary, "--resources", resources, "hooks", "run", "--client", "claude", "guard/block")
+			command.Env = append(os.Environ(), "HOME="+t.TempDir(), "SKILLS_SWITCH_LANG=en")
+			command.Stdin = strings.NewReader(`{"hook_event_name":"PreToolUse","cwd":"/","tool_name":"Bash"}`)
+			var stdout, stderr bytes.Buffer
+			command.Stdout, command.Stderr = &stdout, &stderr
+			err := command.Run()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("err = %v, want exit 1", err)
+			}
+			if stdout.Len() != 0 || stderr.String() != tc.want {
+				t.Fatalf("stdout %q stderr %q, want empty stdout and %q", stdout.String(), stderr.String(), tc.want)
+			}
+			if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+				t.Fatalf("handler ran and created %s (%v)", marker, statErr)
+			}
+		})
 	}
 }
 

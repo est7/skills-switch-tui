@@ -256,6 +256,21 @@ func TestHooksPolicyRejectsRemovedUnattendedField(t *testing.T) {
 			policy: "overrides:\n  guard/notify: {<<: {unattended: skip}}\n",
 			want:   `unknown field "overrides.guard/notify.unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`,
 		},
+		{
+			name:   "numeric override scope",
+			policy: "overrides:\n  123: {unattended: skip}\n",
+			want:   `unknown field "overrides.123.unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`,
+		},
+		{
+			name:   "merged numeric override scope",
+			policy: "overrides:\n  123: {<<: {unattended: skip}}\n",
+			want:   `unknown field "overrides.123.unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`,
+		},
+		{
+			name:   "misspelled repo key",
+			policy: "repos:\n  inculde: [/example]\n",
+			want:   `unknown field "repos.inculde"; supported fields are include, exclude; delete the field or fix its name`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeTestFile(t, hooks.PolicyPath(f.resources), tc.policy)
@@ -273,6 +288,20 @@ func TestHooksPolicyRejectsRemovedUnattendedField(t *testing.T) {
 				t.Fatalf("rejected policy.yaml changed to %q (%v)", got, err)
 			}
 		})
+	}
+}
+
+func TestHooksPolicyAcceptsANumericOverrideScope(t *testing.T) {
+	f := newHooksCLIFixture(t)
+	writeTestFile(t, hooks.PolicyPath(f.resources), "overrides:\n  123: {enabled: false}\n")
+	stdout, stderr, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--json")...)
+	if err != nil || stderr != "" {
+		t.Fatalf("hooks policy show --json: err=%v stderr=%q", err, stderr)
+	}
+	shown := decodeJSON[hooksPolicyShowOutput](t, []byte(stdout))
+	rules, ok := shown.Overrides["123"]
+	if !ok || rules.Enabled == nil || *rules.Enabled {
+		t.Fatalf("numeric override scope = %+v, want enabled=false under \"123\"", shown.Overrides)
 	}
 }
 

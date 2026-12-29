@@ -85,7 +85,7 @@ func Run(ctx context.Context, options RunOptions) (Outcome, error) {
 	// does not describe. Other policy problems keep the fallback.
 	var unknownField *unknownPolicyFieldError
 	if errors.As(policyErr, &unknownField) {
-		return Outcome{}, unknownField
+		return Outcome{}, policyErr
 	}
 	verdict := Evaluate(policy, policyErr, Invocation{
 		Bundle:            bundleID,
