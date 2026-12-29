@@ -8,6 +8,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,7 +26,6 @@ import (
 // handler key over the bundle key over the top level, field by field.
 //
 //	enabled: true            # default true
-//	unattended: run          # run (default) | skip
 //	repos:                   # absolute path globs matched against the
 //	  include: [/src/*]      # payload cwd and its ancestors; exclude wins
 //	  exclude: [/src/vendor]
@@ -32,14 +33,6 @@ import (
 //	failMode: open           # open | closed
 //	overrides:
 //	  guard/pre-bash: {failMode: closed}
-
-// UnattendedMode is what a handler does in an unattended run.
-type UnattendedMode string
-
-const (
-	UnattendedRun  UnattendedMode = "run"
-	UnattendedSkip UnattendedMode = "skip"
-)
 
 // FailMode is what the runner emits when the handler cannot complete: a
 // spawn error, a timeout, or a crash.
@@ -60,11 +53,10 @@ type Policy struct {
 
 // Rules is one layer of policy; an unset field inherits.
 type Rules struct {
-	Enabled    *bool          `yaml:"enabled,omitempty"`
-	Unattended UnattendedMode `yaml:"unattended,omitempty"`
-	Repos      *RepoScope     `yaml:"repos,omitempty"`
-	Timeout    *Timeout       `yaml:"timeout,omitempty"`
-	FailMode   FailMode       `yaml:"failMode,omitempty"`
+	Enabled  *bool      `yaml:"enabled,omitempty"`
+	Repos    *RepoScope `yaml:"repos,omitempty"`
+	Timeout  *Timeout   `yaml:"timeout,omitempty"`
+	FailMode FailMode   `yaml:"failMode,omitempty"`
 }
 
 // RepoScope limits a handler to the repositories whose payload cwd matches.
@@ -159,10 +151,16 @@ func loadPolicyFromSlot(slot confinedPolicySlot) (Policy, error) {
 // ParsePolicy parses and checks a policy.yaml document on its own; how it
 // fits each bundle is ValidatePolicy's job.
 func ParsePolicy(data []byte) (Policy, error) {
+	if err := checkPolicyKeys(data); err != nil {
+		return Policy{}, err
+	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	var policy Policy
 	if err := decoder.Decode(&policy); err != nil && !errors.Is(err, io.EOF) {
+		if unknown := decoderUnknownFieldError(err); unknown != nil {
+			return Policy{}, unknown
+		}
 		return Policy{}, fmt.Errorf("decode %s: %w", PolicyFile, err)
 	}
 	var trailing any
@@ -183,13 +181,264 @@ func ParsePolicy(data []byte) (Policy, error) {
 	return policy, nil
 }
 
+// policySchemaKeys lists the YAML keys the policy struct type t accepts,
+// following inline embedded structs, so the strict schema has one source.
+func policySchemaKeys(t reflect.Type) []string {
+	var keys []string
+	for index := 0; index < t.NumField(); index++ {
+		field := t.Field(index)
+		name, options, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if strings.Contains(options, "inline") {
+			keys = append(keys, policySchemaKeys(field.Type)...)
+			continue
+		}
+		if name != "" && name != "-" {
+			keys = append(keys, name)
+		}
+	}
+	return keys
+}
+
+// unknownPolicyFieldError names a policy.yaml key outside the schema with
+// the keys there are, so an old file fails loudly with a way to fix it.
+type unknownPolicyFieldError struct {
+	field   string
+	allowed []string
+}
+
+func (e *unknownPolicyFieldError) Error() string {
+	if len(e.allowed) == 0 {
+		return fmt.Sprintf("%s: unknown field %q; delete the field or fix its name", PolicyFile, e.field)
+	}
+	return fmt.Sprintf("%s: unknown field %q; supported fields are %s; delete the field or fix its name",
+		PolicyFile, e.field, strings.Join(e.allowed, ", "))
+}
+
+// decoderUnknownFieldError turns the strict decoder's unknown-field
+// diagnostics into actionable errors naming the field and the keys that
+// exist. The schema pre-scan resolves the effective mapping itself and can
+// miss a key the decoder reaches through YAML merge's own key rules, so the
+// decoder's diagnostic is the backstop that keeps such a file from falling
+// back to a handler.
+func decoderUnknownFieldError(err error) error {
+	var typeErr *yaml.TypeError
+	if !errors.As(err, &typeErr) {
+		return nil
+	}
+	var problems []error
+	var other []string
+	for _, message := range typeErr.Errors {
+		field, typeName, ok := decoderUnknownField(message)
+		if !ok {
+			other = append(other, message)
+			continue
+		}
+		problems = append(problems, &unknownPolicyFieldError{field: field, allowed: unknownFieldAllowed(typeName)})
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	if len(other) > 0 {
+		problems = append(problems, fmt.Errorf("decode %s: %s", PolicyFile, strings.Join(other, "; ")))
+	}
+	return errors.Join(problems...)
+}
+
+// decoderUnknownField reads one strict decoder diagnostic of the form
+// "line N: field <name> not found in type <type>". A diagnostic must start
+// with that form (after its line prefix), so a phrase embedded in another
+// error, such as a duplicate mapping key, is not misread as an unknown field.
+func decoderUnknownField(message string) (field, typeName string, ok bool) {
+	rest := message
+	if strings.HasPrefix(rest, "line ") {
+		colon := strings.Index(rest, ": ")
+		if colon < 0 {
+			return "", "", false
+		}
+		rest = rest[colon+2:]
+	}
+	const fieldPrefix = "field "
+	const typeMarker = " not found in type "
+	if !strings.HasPrefix(rest, fieldPrefix) {
+		return "", "", false
+	}
+	rest = rest[len(fieldPrefix):]
+	middle := strings.LastIndex(rest, typeMarker)
+	if middle < 0 {
+		return "", "", false
+	}
+	field = rest[:middle]
+	typeName = rest[middle+len(typeMarker):]
+	if field == "" || typeName == "" {
+		return "", "", false
+	}
+	return field, typeName, true
+}
+
+func unknownFieldAllowed(typeName string) []string {
+	switch {
+	case strings.HasSuffix(typeName, ".Policy"):
+		return policySchemaKeys(reflect.TypeOf(Policy{}))
+	case strings.HasSuffix(typeName, ".Rules"):
+		return policySchemaKeys(reflect.TypeOf(Rules{}))
+	case strings.HasSuffix(typeName, ".RepoScope"):
+		return policySchemaKeys(reflect.TypeOf(RepoScope{}))
+	default:
+		return nil
+	}
+}
+
+// policyMappingEntry is one key of a YAML mapping node with its value.
+type policyMappingEntry struct {
+	key   string
+	value *yaml.Node
+}
+
+// policyKeyWalker lists the effective YAML entries of mapping nodes: aliases
+// resolved, `<<` merge keys expanded in their declared precedence (the
+// mapping's own keys win, then earlier merge sources over later ones), keyed
+// by the scalar text the typed decoder reads, so numeric scalar keys match
+// the decoder. Effective entries are memoized per node, so a merge DAG is
+// expanded once. A cyclic alias graph is left to the decoder: a reference
+// back into the mapping being walked contributes no entries.
+type policyKeyWalker struct {
+	path  map[*yaml.Node]bool
+	cache map[*yaml.Node][]policyMappingEntry
+}
+
+func newPolicyKeyWalker() *policyKeyWalker {
+	return &policyKeyWalker{path: map[*yaml.Node]bool{}, cache: map[*yaml.Node][]policyMappingEntry{}}
+}
+
+func (w *policyKeyWalker) mappingEntries(node *yaml.Node) []policyMappingEntry {
+	node = resolveAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode || w.path[node] {
+		return nil
+	}
+	if entries, ok := w.cache[node]; ok {
+		return entries
+	}
+	w.path[node] = true
+	defer delete(w.path, node)
+	var entries []policyMappingEntry
+	seen := map[string]bool{}
+	add := func(entry policyMappingEntry) {
+		if seen[entry.key] {
+			return
+		}
+		seen[entry.key] = true
+		entries = append(entries, entry)
+	}
+	var merges []*yaml.Node
+	for index := 0; index+1 < len(node.Content); index += 2 {
+		key, value := resolveAlias(node.Content[index]), node.Content[index+1]
+		if key == nil {
+			continue
+		}
+		if key.Tag == "!!merge" {
+			merged := resolveAlias(value)
+			if merged == nil {
+				continue
+			}
+			if merged.Kind == yaml.SequenceNode {
+				merges = append(merges, merged.Content...)
+			} else {
+				merges = append(merges, merged)
+			}
+			continue
+		}
+		if key.Kind != yaml.ScalarNode {
+			continue // the decoder reports a key that is not a scalar
+		}
+		add(policyMappingEntry{key: key.Value, value: value})
+	}
+	for _, source := range merges {
+		for _, entry := range w.mappingEntries(source) {
+			add(entry)
+		}
+	}
+	w.cache[node] = entries
+	return entries
+}
+
+func (w *policyKeyWalker) checkRepoScopeKeys(node *yaml.Node, prefix string, allowed []string, unknown func(string, []string)) {
+	for _, field := range w.mappingEntries(node) {
+		if !slices.Contains(allowed, field.key) {
+			unknown(prefix+field.key, allowed)
+		}
+	}
+}
+
+func resolveAlias(node *yaml.Node) *yaml.Node {
+	if node == nil || node.Kind != yaml.AliasNode {
+		return node
+	}
+	seen := map[*yaml.Node]bool{}
+	for node != nil && node.Kind == yaml.AliasNode {
+		if seen[node] {
+			return nil
+		}
+		seen[node] = true
+		node = node.Alias
+	}
+	return node
+}
+
+// checkPolicyKeys rejects every effective policy.yaml key outside the strict
+// schema, including nested repo-scope keys and keys brought in by YAML
+// merges, aliases, and numeric scalar keys, so a file written for a field
+// this version does not have fails loudly with the field's name and the keys
+// that exist instead of a generic decoder error. A malformed alias graph is
+// left to ParsePolicy's decoder.
+func checkPolicyKeys(data []byte) error {
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil || len(document.Content) == 0 {
+		return nil // ParsePolicy's decoder reports malformed YAML
+	}
+	root := resolveAlias(document.Content[0])
+	if root == nil || root.Kind != yaml.MappingNode {
+		return nil // ParsePolicy's decoder reports a non-mapping policy
+	}
+	allowedPolicy := policySchemaKeys(reflect.TypeOf(Policy{}))
+	allowedOverride := policySchemaKeys(reflect.TypeOf(Rules{}))
+	allowedRepos := policySchemaKeys(reflect.TypeOf(RepoScope{}))
+	walker := newPolicyKeyWalker()
+	var problems []error
+	seen := map[string]bool{}
+	unknown := func(field string, allowed []string) {
+		if seen[field] {
+			return
+		}
+		seen[field] = true
+		problems = append(problems, &unknownPolicyFieldError{field: field, allowed: allowed})
+	}
+	for _, top := range walker.mappingEntries(root) {
+		if !slices.Contains(allowedPolicy, top.key) {
+			unknown(top.key, allowedPolicy)
+			continue
+		}
+		switch top.key {
+		case "repos":
+			walker.checkRepoScopeKeys(top.value, "repos.", allowedRepos, unknown)
+		case "overrides":
+			for _, scope := range walker.mappingEntries(top.value) {
+				for _, field := range walker.mappingEntries(scope.value) {
+					if !slices.Contains(allowedOverride, field.key) {
+						unknown("overrides."+scope.key+"."+field.key, allowedOverride)
+						continue
+					}
+					if field.key == "repos" {
+						walker.checkRepoScopeKeys(field.value, "overrides."+scope.key+".repos.", allowedRepos, unknown)
+					}
+				}
+			}
+		}
+	}
+	return errors.Join(problems...)
+}
+
 func (r Rules) check(prefix string) error {
 	var problems []error
-	switch r.Unattended {
-	case "", UnattendedRun, UnattendedSkip:
-	default:
-		problems = append(problems, fmt.Errorf("%sunattended must be %q or %q, not %q", prefix, UnattendedRun, UnattendedSkip, r.Unattended))
-	}
 	switch r.FailMode {
 	case "", FailOpen, FailClosed:
 	default:
@@ -234,27 +483,23 @@ func parseOverrideKey(key string) (string, string, error) {
 
 // Effective is the policy in effect for one handler on one pair.
 type Effective struct {
-	Enabled    bool
-	Unattended UnattendedMode
-	Repos      RepoScope
-	Timeout    time.Duration
-	FailMode   FailMode
+	Enabled  bool
+	Repos    RepoScope
+	Timeout  time.Duration
+	FailMode FailMode
 }
 
 // Resolve layers the defaults, the top-level rules, the bundle override,
 // and the handler override. failMode defaults to open, except on a pair
 // with no native abstention, where it defaults to closed.
 func (p Policy) Resolve(bundle, handler string, pair Pair) Effective {
-	effective := Effective{Enabled: true, Unattended: UnattendedRun, Timeout: pair.DefaultTimeout(), FailMode: FailOpen}
+	effective := Effective{Enabled: true, Timeout: pair.DefaultTimeout(), FailMode: FailOpen}
 	if !pair.Abstains() {
 		effective.FailMode = FailClosed
 	}
 	for _, layer := range []Rules{p.Rules, p.Overrides[bundle], p.Overrides[bundle+"/"+handler]} {
 		if layer.Enabled != nil {
 			effective.Enabled = *layer.Enabled
-		}
-		if layer.Unattended != "" {
-			effective.Unattended = layer.Unattended
 		}
 		if layer.Repos != nil {
 			effective.Repos = *layer.Repos
@@ -277,9 +522,6 @@ func (e Effective) Check(pair Pair) error {
 	if !pair.Abstains() {
 		if !e.Enabled {
 			problems = append(problems, errors.New("enabled: false would skip, and the pair has no native abstention"))
-		}
-		if e.Unattended == UnattendedSkip {
-			problems = append(problems, errors.New("unattended: skip would skip, and the pair has no native abstention"))
 		}
 		if e.Repos.scoped() {
 			problems = append(problems, errors.New("repos would skip outside its scope, and the pair has no native abstention"))
@@ -356,10 +598,9 @@ func (p Policy) ResolveForBinding(bundle string, handler Handler, binding Bindin
 		verdict := fallbackVerdict(Invocation{Bundle: bundle, Handler: handler, Pair: pair}, "")
 		return ResolvedBinding{
 			Effective: Effective{
-				Enabled:    verdict.Run,
-				Unattended: UnattendedRun,
-				Timeout:    verdict.Timeout,
-				FailMode:   verdict.FailMode,
+				Enabled:  verdict.Run,
+				Timeout:  verdict.Timeout,
+				FailMode: verdict.FailMode,
 			},
 			Fallback: handler.Fallback,
 			Invalid:  err,
@@ -595,8 +836,7 @@ func normalizePolicy(policy Policy) Policy {
 
 func normalizeRules(rules Rules, topLevel bool) Rules {
 	clean := Rules{
-		Unattended: rules.Unattended,
-		FailMode:   rules.FailMode,
+		FailMode: rules.FailMode,
 	}
 	if rules.Enabled != nil {
 		v := *rules.Enabled
@@ -623,7 +863,6 @@ func normalizeRules(rules Rules, topLevel bool) Rules {
 
 func isEmptyRules(rules Rules) bool {
 	return rules.Enabled == nil &&
-		rules.Unattended == "" &&
 		rules.Repos == nil &&
 		rules.Timeout == nil &&
 		rules.FailMode == ""
@@ -729,8 +968,6 @@ type Invocation struct {
 	// Cwd is the payload's canonical cwd, or "" when it is missing or
 	// ambiguous.
 	Cwd string
-	// Unattended reports an unattended run.
-	Unattended bool
 	// PayloadUnreadable reports a payload that could not be read whole, so
 	// its cwd is unknown rather than missing.
 	PayloadUnreadable bool
@@ -753,8 +990,6 @@ func Evaluate(policy Policy, policyErr error, call Invocation) Verdict {
 	switch {
 	case !effective.Enabled:
 		verdict.Run, verdict.Reason = false, "disabled"
-	case call.Unattended && effective.Unattended == UnattendedSkip:
-		verdict.Run, verdict.Reason = false, "unattended"
 	case call.PayloadUnreadable:
 	case effective.Repos.scoped() && call.Cwd == "":
 		verdict.Run = call.Handler.Fallback == FallbackRun
@@ -775,17 +1010,4 @@ func fallbackVerdict(call Invocation, reason string) Verdict {
 		verdict.FailMode = FailClosed
 	}
 	return verdict
-}
-
-// Unattended reports whether environ marks a delegated-lane run, which the
-// `unattended` policy axis governs: any non-empty ME_LANE. ME_LANE=delegated
-// is the only value emitted; any other non-empty value, a typo included,
-// still counts as delegated, so a variable can never claim the personal lane.
-func Unattended(environ []string) bool {
-	for _, entry := range environ {
-		if name, value, _ := strings.Cut(entry, "="); name == "ME_LANE" && value != "" {
-			return true
-		}
-	}
-	return false
 }

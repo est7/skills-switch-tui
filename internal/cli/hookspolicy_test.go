@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -80,11 +81,10 @@ func TestHooksPolicyShowSetUnsetHumanAndJSON(t *testing.T) {
 		t.Fatalf("repeat set changed = true: %+v", repeat)
 	}
 
-	// Set all 5 fields on guard/notify (including space-separated `--enabled false`).
+	// Set all 4 fields on guard/notify (including space-separated `--enabled false`).
 	stdout, stderr, err = runSplit(t, append(f.base, "hooks", "policy", "set",
 		"--scope", "guard/notify",
 		"--enabled", "false",
-		"--unattended", "skip",
 		"--include", "/work/app",
 		"--include", "/work/lib/*",
 		"--exclude", "/work/app/vendor",
@@ -96,7 +96,6 @@ func TestHooksPolicyShowSetUnsetHumanAndJSON(t *testing.T) {
 	}
 	notifySet := decodeJSON[hooksPolicyMutationOutput](t, []byte(stdout))
 	if !notifySet.Changed || notifySet.Policy.Enabled == nil || *notifySet.Policy.Enabled ||
-		notifySet.Policy.Unattended != hooks.UnattendedSkip ||
 		notifySet.Policy.Timeout != "2s" ||
 		notifySet.Policy.FailMode != hooks.FailOpen ||
 		notifySet.Policy.Repos == nil ||
@@ -135,7 +134,7 @@ func TestHooksPolicyShowSetUnsetHumanAndJSON(t *testing.T) {
 	}
 
 	// Unset selected fields on guard/notify and --all on guard/pre-bash.
-	stdout, stderr, err = runSplit(t, append(f.base, "hooks", "policy", "unset", "--scope", "guard/notify", "--enabled", "--unattended", "--repos", "--timeout", "--fail-mode", "--json")...)
+	stdout, stderr, err = runSplit(t, append(f.base, "hooks", "policy", "unset", "--scope", "guard/notify", "--enabled", "--repos", "--timeout", "--fail-mode", "--json")...)
 	if err != nil || stderr != "" {
 		t.Fatalf("policy unset notify: err=%v stderr=%q", err, stderr)
 	}
@@ -186,11 +185,10 @@ func TestHooksPolicySetAndUnsetRejectInvalidPlans(t *testing.T) {
 		{"unset without fields", []string{"hooks", "policy", "unset"}, "at least one policy field"},
 		{"clear-repos with include", []string{"hooks", "policy", "set", "--clear-repos", "--include", "/a"}, "cannot be combined"},
 		{"invalid enabled", []string{"hooks", "policy", "set", "--enabled", "maybe"}, "expected true or false"},
-		{"invalid unattended", []string{"hooks", "policy", "set", "--unattended", "later"}, `expected "run" or "skip"`},
 		{"invalid fail-mode", []string{"hooks", "policy", "set", "--fail-mode", "drop"}, `expected "open" or "closed"`},
 		{"invalid timeout", []string{"hooks", "policy", "set", "--timeout", "0s"}, "timeout must be positive"},
 		{"hostile scope", []string{"hooks", "policy", "set", "--scope", "../bad", "--enabled", "false"}, "must be <bundle> or <bundle>/<handler>"},
-		{"agy PreToolUse skip", []string{"hooks", "policy", "set", "--scope", "guard/pre-bash", "--unattended", "skip"}, "no native abstention"},
+		{"agy PreToolUse disabled", []string{"hooks", "policy", "set", "--scope", "guard/pre-bash", "--enabled", "false"}, "no native abstention"},
 		{"agy PreToolUse fail-open", []string{"hooks", "policy", "set", "--scope", "guard/pre-bash", "--fail-mode", "open"}, "native abstention"},
 		{"non-enforcing fail-closed", []string{"hooks", "policy", "set", "--scope", "guard/notify", "--fail-mode", "closed"}, "failMode: closed needs an enforcing pair"},
 		{"oversized Codex SessionEnd timeout", []string{"hooks", "policy", "set", "--scope", "guard/notify", "--timeout", "10s"}, "does not fit inside"},
@@ -210,17 +208,17 @@ func TestHooksPolicySetAndUnsetRejectInvalidPlans(t *testing.T) {
 	}
 
 	// Unset that would expose an invalid inherited setting is also rejected before writing.
-	if _, _, err := runSplit(t, append(f.base, "hooks", "policy", "set", "--scope", "guard/pre-bash", "--unattended", "run")...); err != nil {
+	if _, _, err := runSplit(t, append(f.base, "hooks", "policy", "set", "--scope", "guard/pre-bash", "--enabled", "true")...); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runSplit(t, append(f.base, "hooks", "policy", "set", "--unattended", "skip")...); err != nil {
+	if _, _, err := runSplit(t, append(f.base, "hooks", "policy", "set", "--enabled", "false")...); err != nil {
 		t.Fatal(err)
 	}
 	beforeUnset, err := os.ReadFile(hooks.PolicyPath(f.resources))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runSplit(t, append(f.base, "hooks", "policy", "unset", "--scope", "guard/pre-bash", "--unattended")...); err == nil || !strings.Contains(err.Error(), "no native abstention") {
+	if _, _, err := runSplit(t, append(f.base, "hooks", "policy", "unset", "--scope", "guard/pre-bash", "--enabled")...); err == nil || !strings.Contains(err.Error(), "no native abstention") {
 		t.Fatalf("invalid unset error = %v, want abstention error", err)
 	}
 	afterUnset, err := os.ReadFile(hooks.PolicyPath(f.resources))
@@ -229,6 +227,123 @@ func TestHooksPolicySetAndUnsetRejectInvalidPlans(t *testing.T) {
 	}
 	if !bytes.Equal(afterUnset, beforeUnset) {
 		t.Fatal("rejected unset mutated policy.yaml")
+	}
+}
+
+func TestHooksPolicyRejectsRemovedUnattendedField(t *testing.T) {
+	f := newHooksCLIFixture(t)
+	for _, tc := range []struct {
+		name   string
+		policy string
+		want   string
+	}{
+		{
+			name:   "top level skip",
+			policy: "unattended: skip\n",
+			want:   `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name`,
+		},
+		{
+			name:   "override skip",
+			policy: "overrides:\n  guard/notify: {unattended: skip}\n",
+			want:   `unknown field "overrides.guard/notify.unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`,
+		},
+		{
+			name:   "merged top level",
+			policy: "<<: {unattended: skip}\n",
+			want:   `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name`,
+		},
+		{
+			name:   "merged override",
+			policy: "overrides:\n  guard/notify: {<<: {unattended: skip}}\n",
+			want:   `unknown field "overrides.guard/notify.unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`,
+		},
+		{
+			name:   "numeric override scope",
+			policy: "overrides:\n  123: {unattended: skip}\n",
+			want:   `unknown field "overrides.123.unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`,
+		},
+		{
+			name:   "merged numeric override scope",
+			policy: "overrides:\n  123: {<<: {unattended: skip}}\n",
+			want:   `unknown field "overrides.123.unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`,
+		},
+		{
+			name:   "misspelled repo key",
+			policy: "repos:\n  inculde: [/example]\n",
+			want:   `unknown field "repos.inculde"; supported fields are include, exclude; delete the field or fix its name`,
+		},
+		{
+			name:   "legacy key with many overrides",
+			policy: "unattended: skip\n" + manyPolicyOverrides(5000),
+			want:   `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name`,
+		},
+		{
+			name:   "merged numeric scope shadows explicit scope",
+			policy: "overrides:\n  123: {enabled: false}\n  <<: {123: {unattended: skip}}\n",
+			want:   `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeTestFile(t, hooks.PolicyPath(f.resources), tc.policy)
+			for _, sub := range [][]string{
+				{"hooks", "policy", "--json"},
+				{"hooks", "policy", "show", "--json"},
+				{"hooks", "policy", "set", "--enabled", "true"},
+			} {
+				_, _, err := runSplit(t, append(f.base, sub...)...)
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("%v error = %v, want %q", sub, err, tc.want)
+				}
+			}
+			if got, err := os.ReadFile(hooks.PolicyPath(f.resources)); err != nil || string(got) != tc.policy {
+				t.Fatalf("rejected policy.yaml changed to %q (%v)", got, err)
+			}
+		})
+	}
+}
+
+func TestHooksPolicyAcceptsANumericOverrideScope(t *testing.T) {
+	f := newHooksCLIFixture(t)
+	writeTestFile(t, hooks.PolicyPath(f.resources), "overrides:\n  123: {enabled: false}\n")
+	stdout, stderr, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--json")...)
+	if err != nil || stderr != "" {
+		t.Fatalf("hooks policy show --json: err=%v stderr=%q", err, stderr)
+	}
+	shown := decodeJSON[hooksPolicyShowOutput](t, []byte(stdout))
+	rules, ok := shown.Overrides["123"]
+	if !ok || rules.Enabled == nil || *rules.Enabled {
+		t.Fatalf("numeric override scope = %+v, want enabled=false under \"123\"", shown.Overrides)
+	}
+}
+
+func TestHooksPolicyAcceptsAnExplicitRepoScopeOverAMergedOne(t *testing.T) {
+	f := newHooksCLIFixture(t)
+	writeTestFile(t, hooks.PolicyPath(f.resources), "<<: {repos: {inculde: [/other]}}\nrepos: {include: [/example]}\n")
+	stdout, stderr, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--json")...)
+	if err != nil || stderr != "" {
+		t.Fatalf("hooks policy show --json: err=%v stderr=%q", err, stderr)
+	}
+	shown := decodeJSON[hooksPolicyShowOutput](t, []byte(stdout))
+	if shown.Rules.Repos == nil || !reflect.DeepEqual(shown.Rules.Repos.Include, []string{"/example"}) {
+		t.Fatalf("explicit repo scope over a merged one = %+v, want include [/example]", shown.Rules.Repos)
+	}
+}
+
+// manyPolicyOverrides builds a valid policy body with count plain overrides.
+func manyPolicyOverrides(count int) string {
+	var builder strings.Builder
+	builder.WriteString("overrides:\n")
+	for index := 1; index <= count; index++ {
+		fmt.Fprintf(&builder, "  k%d: {enabled: true}\n", index)
+	}
+	return builder.String()
+}
+
+func TestHooksPolicyReportsACyclicMergeAsAMalformedPolicy(t *testing.T) {
+	f := newHooksCLIFixture(t)
+	writeTestFile(t, hooks.PolicyPath(f.resources), "repos: &r {<<: *r}\n")
+	if _, _, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--json")...); err == nil || !strings.Contains(err.Error(), "contains itself") {
+		t.Fatalf("cyclic policy show error = %v, want the decoder's anchor error", err)
 	}
 }
 

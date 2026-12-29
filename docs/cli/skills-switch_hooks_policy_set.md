@@ -18,7 +18,6 @@ skills-switch hooks policy set [flags]
       --json                  emit JSON
       --scope string          policy override scope: <bundle> or <bundle>/<handler> (default top-level)
       --timeout string        policy timeout as a duration (e.g. 20s) or integer seconds
-      --unattended string     behavior during unattended runs: run or skip
 ```
 
 ### Options inherited from parent commands

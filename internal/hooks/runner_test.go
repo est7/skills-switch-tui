@@ -27,6 +27,7 @@ case "$1" in
 echo) cat; pwd -P >&2 ;;
 exit2) cat >/dev/null; printf 'blocked by child\n' >&2; exit 2 ;;
 print) cat >/dev/null; printf '%s' "$2" ;;
+mark) cat >/dev/null; : > "$2" ;;
 sleep) printf 'partial'; (sleep 1 && : > "$2") & while echo; do sleep 1; done ;;
 crash) kill -9 $$ ;;
 esac
@@ -326,7 +327,6 @@ func TestRunnerRejectsUnsupportedPairsAtPlanTime(t *testing.T) {
 		want   string
 	}{
 		{name: "agy PreToolUse disabled", pair: runnerPair{client: client.Agy, adapter: client.UserHooksAgyPluginDir, event: "PreToolUse"}, policy: "enabled: false\n", want: "enabled: false would skip"},
-		{name: "agy PreToolUse unattended skip", pair: runnerPair{client: client.Agy, adapter: client.UserHooksAgyPluginDir, event: "PreToolUse"}, policy: "unattended: skip\n", want: "unattended: skip would skip"},
 		{name: "agy PreToolUse repo scope", pair: runnerPair{client: client.Agy, adapter: client.UserHooksAgyPluginDir, event: "PreToolUse"}, policy: "repos: {include: [/src/*]}\n", want: "repos would skip"},
 		{name: "agy PreToolUse fail-open", pair: runnerPair{client: client.Agy, adapter: client.UserHooksAgyPluginDir, event: "PreToolUse"}, policy: "failMode: open\n", want: "failMode: open needs a native abstention"},
 		{name: "fail-closed on Claude PostToolUse", pair: runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "PostToolUse"}, policy: "failMode: closed\n", want: "failMode: closed needs an enforcing pair"},
@@ -386,7 +386,7 @@ func TestRunnerPlanAcceptsTheDefaultPolicyForEveryPair(t *testing.T) {
 		if !pair.Abstains() {
 			want = FailClosed
 		}
-		if effective.FailMode != want || !effective.Enabled || effective.Unattended != UnattendedRun {
+		if effective.FailMode != want || !effective.Enabled {
 			t.Fatalf("%s %s default = %+v", pair.Adapter, pair.Event, effective)
 		}
 	}
@@ -398,11 +398,19 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 		{"timeout: -5s\n", "timeout must be positive"},
 		{"timeout: soon\n", "must be a duration"},
 		{"failMode: maybe\n", `failMode must be "open" or "closed"`},
-		{"unattended: pause\n", `unattended must be "run" or "skip"`},
+		{"unattended: skip\n", `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides`},
+		{"overrides: {g/check: {unattended: skip}}\n", `unknown field "overrides.g/check.unattended"; supported fields are enabled, repos, timeout, failMode`},
+		{"overrides: {123: {unattended: skip}}\n", `unknown field "overrides.123.unattended"; supported fields are enabled, repos, timeout, failMode`},
+		{"overrides: {123: {<<: {unattended: skip}}}\n", `unknown field "overrides.123.unattended"`},
+		{"overrides:\n  123: {enabled: false}\n  <<: {123: {unattended: skip}}\n", `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode`},
+		{"repos: {inculde: [/example]}\n", `unknown field "repos.inculde"; supported fields are include, exclude`},
+		{"overrides: {g/check: {repos: {inculde: [/example]}}}\n", `unknown field "overrides.g/check.repos.inculde"`},
+		{"<<: {unattended: skip}\n", `unknown field "unattended"`},
+		{"overrides: {g/check: {<<: {unattended: skip}}}\n", `unknown field "overrides.g/check.unattended"`},
 		{"repos: {include: [src/*]}\n", "must be an absolute path"},
 		{"overrides: {../x: {enabled: false}}\n", "must be <bundle> or <bundle>/<handler>"},
 		{"overrides: {g/check: {timeout: 0}}\n", "overrides.g/check.timeout must be positive"},
-		{"enable: true\n", "field enable not found"},
+		{"enable: true\n", `unknown field "enable"`},
 	} {
 		if _, err := ParsePolicy([]byte(tt.policy)); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Fatalf("ParsePolicy(%q) = %v, want %q", tt.policy, err, tt.want)
@@ -412,11 +420,145 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 	if err != nil || policy.Timeout.Duration != 45*time.Second || policy.Overrides["g"].Timeout.Duration != 90*time.Second {
 		t.Fatalf("policy = %+v, err = %v", policy, err)
 	}
+	merged, err := ParsePolicy([]byte("overrides: {g/check: {<<: {enabled: true}}}\n"))
+	if err != nil || merged.Overrides["g/check"].Enabled == nil || !*merged.Overrides["g/check"].Enabled {
+		t.Fatalf("merged policy = %+v, err = %v", merged, err)
+	}
+	numeric, err := ParsePolicy([]byte("overrides: {123: {enabled: true}}\n"))
+	if err != nil || numeric.Overrides["123"].Enabled == nil || !*numeric.Overrides["123"].Enabled {
+		t.Fatalf("numeric-scope policy = %+v, err = %v", numeric, err)
+	}
+	if _, err := ParsePolicy([]byte("aaa: true\nunattended: skip\n")); err == nil ||
+		!strings.Contains(err.Error(), `unknown field "aaa"`) || !strings.Contains(err.Error(), `unknown field "unattended"`) {
+		t.Fatalf("ParsePolicy with two unknown fields = %v, want both named", err)
+	}
+	shadowed, err := ParsePolicy([]byte("<<: {repos: {inculde: [/other]}}\nrepos: {include: [/example]}\n"))
+	if err != nil || shadowed.Repos == nil || len(shadowed.Repos.Include) != 1 || shadowed.Repos.Include[0] != "/example" {
+		t.Fatalf("explicit repos over merged source = %+v, err = %v", shadowed, err)
+	}
+	sequence, err := ParsePolicy([]byte("<<: [{repos: {include: [/a]}}, {repos: {inculde: [/b]}}]\n"))
+	if err != nil || sequence.Repos == nil || len(sequence.Repos.Include) != 1 || sequence.Repos.Include[0] != "/a" {
+		t.Fatalf("first merge source over later one = %+v, err = %v", sequence, err)
+	}
+	big, err := ParsePolicy([]byte(manyPolicyOverrides(5000)))
+	if err != nil || len(big.Overrides) != 5000 {
+		t.Fatalf("large policy = %d overrides, err = %v", len(big.Overrides), err)
+	}
+	quoted, err := ParsePolicy([]byte("overrides:\n  \"123\": {enabled: false}\n  <<: {123: {unattended: skip}}\n"))
+	if err != nil || quoted.Overrides["123"].Enabled == nil || *quoted.Overrides["123"].Enabled {
+		t.Fatalf("quoted numeric scope over merged = %+v, err = %v", quoted, err)
+	}
+}
+
+// manyPolicyOverrides builds a valid policy body with count plain overrides.
+func manyPolicyOverrides(count int) string {
+	var builder strings.Builder
+	builder.WriteString("overrides:\n")
+	for index := 1; index <= count; index++ {
+		fmt.Fprintf(&builder, "  k%d: {enabled: true}\n", index)
+	}
+	return builder.String()
+}
+
+// TestParsePolicyRejectsACyclicMerge proves the schema pre-scan leaves a
+// malformed alias graph to the decoder instead of walking itself into a
+// stack overflow.
+func TestParsePolicyRejectsACyclicMerge(t *testing.T) {
+	if _, err := ParsePolicy([]byte("repos: &r {<<: *r}\n")); err == nil || !strings.Contains(err.Error(), "anchor 'r' value contains itself") {
+		t.Fatalf("ParsePolicy(cyclic merge) = %v, want the decoder's anchor error", err)
+	}
+}
+
+// TestParsePolicyKeepsUnrelatedDecoderErrorsOnTheDecodePath proves a decoder
+// diagnostic that merely contains the unknown-field wording, such as a
+// duplicate key named like one, is not misread as an unknown field.
+func TestParsePolicyKeepsUnrelatedDecoderErrorsOnTheDecodePath(t *testing.T) {
+	duplicate := "overrides:\n  \"field x not found in type hooks.Rules\": {enabled: true}\n  \"field x not found in type hooks.Rules\": {enabled: true}\n"
+	_, err := ParsePolicy([]byte(duplicate))
+	if err == nil || strings.Contains(err.Error(), `unknown field "x"`) || !strings.Contains(err.Error(), "decode policy.yaml") {
+		t.Fatalf("ParsePolicy(duplicate key) = %v, want the decoder's own error path", err)
+	}
+}
+
+// TestRunnerRefusesAnUnknownPolicyField proves a policy.yaml field outside
+// the schema stops the call before the handler runs, even when the
+// handler's fallback would run it.
+func TestRunnerRefusesAnUnknownPolicyField(t *testing.T) {
+	f := newRunnerFixture(t)
+	stop := runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "Stop", abstention: []byte{}}
+	marker := filepath.Join(f.resources, "child-ran")
+	f.addBundle(t, "gate", stop, FallbackRun, []runnerCase{{handler: "check", argv: []string{"./child.sh", "mark", marker}}})
+	for _, tc := range []struct {
+		name   string
+		policy string
+		want   []string
+	}{
+		{"top level legacy key", "unattended: skip\n", []string{`policy.yaml: unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name`}},
+		{"numeric override scope", "overrides: {123: {unattended: skip}}\n", []string{`unknown field "overrides.123.unattended"`}},
+		{"numeric override scope merge", "overrides: {123: {<<: {unattended: skip}}}\n", []string{`unknown field "overrides.123.unattended"`}},
+		{"misspelled repo key", "repos: {inculde: [/example]}\n", []string{`unknown field "repos.inculde"; supported fields are include, exclude`}},
+		{"legacy key with many overrides", "unattended: skip\n" + manyPolicyOverrides(5000), []string{`unknown field "unattended"`}},
+		{"every unknown field", "aaa: true\nunattended: skip\n", []string{`unknown field "aaa"`, `unknown field "unattended"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFile(t, PolicyPath(f.resources), tc.policy)
+			outcome, err := Run(context.Background(), RunOptions{
+				ResourcesRoot: f.resources,
+				Clients:       f.clients,
+				Client:        client.Claude,
+				Target:        "gate/check",
+				Stdin:         strings.NewReader(`{"hook_event_name":"Stop"}`),
+			})
+			if err == nil {
+				t.Fatalf("Run = (%+v, nil), want the unknown-field refusal", outcome)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("Run error = %v, want %q", err, want)
+				}
+			}
+			if len(outcome.Stdout) != 0 || len(outcome.Stderr) != 0 || outcome.Code != 0 {
+				t.Fatalf("outcome = %+v, want no handler run", outcome)
+			}
+			if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+				t.Fatalf("handler ran and created %s (%v)", marker, statErr)
+			}
+		})
+	}
+}
+
+// TestRunnerRefusesAMergedScopeUnknownPolicyField proves the decoder's own
+// unknown-field diagnostic is a hard stop too: an unquoted numeric override
+// scope in a merge source wins over the mapping's same-named scope in the
+// strict decoder, which the pre-scan resolves the other way, so the file
+// must still stop the call instead of running the fallback handler.
+func TestRunnerRefusesAMergedScopeUnknownPolicyField(t *testing.T) {
+	f := newRunnerFixture(t)
+	stop := runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "Stop", abstention: []byte{}}
+	marker := filepath.Join(f.resources, "child-ran")
+	f.addBundle(t, "123", stop, FallbackRun, []runnerCase{{handler: "check", argv: []string{"./child.sh", "mark", marker}}})
+	writeFile(t, PolicyPath(f.resources), "overrides:\n  123: {enabled: false}\n  <<: {123: {unattended: skip}}\n")
+	outcome, err := Run(context.Background(), RunOptions{
+		ResourcesRoot: f.resources,
+		Clients:       f.clients,
+		Client:        client.Claude,
+		Target:        "123/check",
+		Stdin:         strings.NewReader(`{"hook_event_name":"Stop"}`),
+	})
+	if err == nil || !strings.Contains(err.Error(), `policy.yaml: unknown field "unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`) {
+		t.Fatalf("Run = (%+v, %v), want the unknown-field refusal", outcome, err)
+	}
+	if len(outcome.Stdout) != 0 || len(outcome.Stderr) != 0 || outcome.Code != 0 {
+		t.Fatalf("outcome = %+v, want no handler run", outcome)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("handler ran and created %s (%v)", marker, statErr)
+	}
 }
 
 // TestRunnerPolicyScopesTheCall drives policy decisions that depend on the
-// call: repo scope against the payload cwd, unattended markers, a missing
-// cwd, and a policy file that cannot be read.
+// call: repo scope against the payload cwd, a missing cwd, and a policy file
+// that cannot be read.
 func TestRunnerPolicyScopesTheCall(t *testing.T) {
 	stop := runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "Stop", abstention: []byte{}}
 	guard := runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "PreToolUse", enforcing: true, abstention: []byte{}}
@@ -455,7 +597,6 @@ func TestRunnerPolicyScopesTheCall(t *testing.T) {
 		fallback Fallback
 		policy   string
 		payload  string
-		environ  []string
 		check    func(t *testing.T, outcome Outcome)
 	}{
 		{name: "cwd inside include", pair: stop, policy: "repos: {include: [" + inScope + "]}", payload: nested, check: ran},
@@ -467,12 +608,9 @@ func TestRunnerPolicyScopesTheCall(t *testing.T) {
 		{name: "missing cwd falls back to run", pair: stop, fallback: FallbackRun, policy: "repos: {include: [" + inScope + "]}", payload: "", check: ranVerbatim},
 		{name: "relative cwd falls back to skip", pair: stop, fallback: FallbackSkip, policy: "repos: {include: [" + inScope + "]}", payload: "relative/dir", check: func(t *testing.T, o Outcome) { abstained(t, o, "no usable cwd") }},
 		{name: "missing cwd without a repo scope runs", pair: stop, fallback: FallbackSkip, policy: "enabled: true", payload: "", check: ran},
-		{name: "unattended skip", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"ME_LANE=delegated"}, check: func(t *testing.T, o Outcome) { abstained(t, o, "") }},
-		{name: "retired owl-dispatch marker no longer skips", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"OWL_DISPATCH_RUN_ID=r1"}, check: ran},
-		{name: "retired agy marker no longer skips", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"AGY_UNATTENDED=1"}, check: ran},
-		{name: "personal run under unattended skip", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"ME_LANE="}, check: ran},
-		{name: "unattended run by default", pair: stop, policy: "enabled: true", payload: inScope, environ: []string{"ME_LANE=delegated"}, check: ran},
 		{name: "corrupt policy falls back to run", pair: stop, fallback: FallbackRun, policy: "enabled: [", payload: inScope, check: ranVerbatim},
+		{name: "cyclic merge policy falls back to run", pair: stop, fallback: FallbackRun, policy: "repos: &r {<<: *r}", payload: inScope, check: ranVerbatim},
+		{name: "duplicate key policy falls back to run", pair: stop, fallback: FallbackRun, policy: "overrides:\n  gate/check: {enabled: true}\n  gate/check: {enabled: false}", payload: inScope, check: ranVerbatim},
 		{name: "corrupt policy falls back to skip", pair: stop, fallback: FallbackSkip, policy: "failMode: sideways", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "policy.yaml cannot be used") }},
 		{name: "policy that fails plan time falls back", pair: stop, fallback: FallbackSkip, policy: "failMode: closed", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "does not fit this hook") }},
 		{name: "unreadable policy falls back", pair: guard, fallback: FallbackSkip, policy: "", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "policy.yaml cannot be used") }},
@@ -496,7 +634,7 @@ func TestRunnerPolicyScopesTheCall(t *testing.T) {
 			if tt.payload != "" {
 				payload = tt.pair.payload(tt.payload)
 			}
-			tt.check(t, f.run(t, tt.pair, "gate/check", payload, tt.environ...))
+			tt.check(t, f.run(t, tt.pair, "gate/check", payload))
 		})
 	}
 }
@@ -579,31 +717,6 @@ func TestRunnerOversizedPayloadIsAnInfrastructureFailure(t *testing.T) {
 	outcome := f.run(t, pair, "gate/check", bytes.Repeat([]byte("x"), maxPayloadBytes+1))
 	if message := pair.denialMessage(t, outcome); !strings.Contains(message, "payload exceeds") {
 		t.Fatalf("message = %q", message)
-	}
-}
-
-func TestRunnerLaneMarker(t *testing.T) {
-	for _, tt := range []struct {
-		environ []string
-		want    bool
-	}{
-		{nil, false},
-		{[]string{"ME_LANE=delegated"}, true},
-		{[]string{"ME_LANE=1"}, true},
-		{[]string{"ME_LANE=0"}, true},
-		{[]string{"ME_LANE=personal"}, true},
-		{[]string{"ME_LANE= "}, true},
-		{[]string{"ME_LANE="}, false},
-		{[]string{"ME_LANE"}, false},
-		{[]string{"ME_LANES=delegated", "XME_LANE=delegated"}, false},
-		{[]string{"PATH=/bin", "ME_LANE=delegated"}, true},
-		{[]string{"AGY_UNATTENDED=yes"}, false},
-		{[]string{"OWL_DISPATCH_RUN=1"}, false},
-		{[]string{"OWL_DISPATCH_RUN_ID=abc"}, false},
-	} {
-		if got := Unattended(tt.environ); got != tt.want {
-			t.Fatalf("Unattended(%v) = %t, want %t", tt.environ, got, tt.want)
-		}
 	}
 }
 

@@ -344,14 +344,12 @@ const (
 	HooksPolicyUnsetShort          Key = "hooks_policy_unset_short"
 	HooksPolicyScopeFlag           Key = "hooks_policy_scope_flag"
 	HooksPolicyEnabledFlag         Key = "hooks_policy_enabled_flag"
-	HooksPolicyUnattendedFlag      Key = "hooks_policy_unattended_flag"
 	HooksPolicyIncludeFlag         Key = "hooks_policy_include_flag"
 	HooksPolicyExcludeFlag         Key = "hooks_policy_exclude_flag"
 	HooksPolicyClearReposFlag      Key = "hooks_policy_clear_repos_flag"
 	HooksPolicyTimeoutFlag         Key = "hooks_policy_timeout_flag"
 	HooksPolicyFailModeFlag        Key = "hooks_policy_fail_mode_flag"
 	HooksPolicyUnsetEnabledFlag    Key = "hooks_policy_unset_enabled_flag"
-	HooksPolicyUnsetUnattendedFlag Key = "hooks_policy_unset_unattended_flag"
 	HooksPolicyUnsetReposFlag      Key = "hooks_policy_unset_repos_flag"
 	HooksPolicyUnsetTimeoutFlag    Key = "hooks_policy_unset_timeout_flag"
 	HooksPolicyUnsetFailModeFlag   Key = "hooks_policy_unset_fail_mode_flag"
@@ -366,7 +364,6 @@ const (
 	HooksPolicyUnchanged           Key = "hooks_policy_unchanged"
 	HooksPolicyHandlerHeader       Key = "hooks_policy_handler_header"
 	HooksPolicyAdapterHeader       Key = "hooks_policy_adapter_header"
-	HooksPolicyUnattendedHeader    Key = "hooks_policy_unattended_header"
 	HooksPolicyReposHeader         Key = "hooks_policy_repos_header"
 	HooksPolicyTimeoutHeader       Key = "hooks_policy_timeout_header"
 	HooksPolicyFailModeHeader      Key = "hooks_policy_fail_mode_header"
@@ -739,14 +736,12 @@ var messages = map[Language]map[Key]string{
 		HooksPolicyUnsetShort:          "Unset runtime hook policy fields in policy.yaml",
 		HooksPolicyScopeFlag:           "policy override scope: <bundle> or <bundle>/<handler> (default top-level)",
 		HooksPolicyEnabledFlag:         "enable or disable handlers: true or false",
-		HooksPolicyUnattendedFlag:      "behavior during unattended runs: run or skip",
 		HooksPolicyIncludeFlag:         "absolute repository path or glob to include (repeatable)",
 		HooksPolicyExcludeFlag:         "absolute repository path or glob to exclude (repeatable)",
 		HooksPolicyClearReposFlag:      "clear repository scope (unscoped; overrides inherited repos when --scope is set)",
 		HooksPolicyTimeoutFlag:         "policy timeout as a duration (e.g. 20s) or integer seconds",
 		HooksPolicyFailModeFlag:        "infrastructure failure behavior: open or closed",
 		HooksPolicyUnsetEnabledFlag:    "unset enabled",
-		HooksPolicyUnsetUnattendedFlag: "unset unattended",
 		HooksPolicyUnsetReposFlag:      "unset repos",
 		HooksPolicyUnsetTimeoutFlag:    "unset timeout",
 		HooksPolicyUnsetFailModeFlag:   "unset failMode",
@@ -761,7 +756,6 @@ var messages = map[Language]map[Key]string{
 		HooksPolicyUnchanged:           "Hook policy unchanged at %s",
 		HooksPolicyHandlerHeader:       "HANDLER",
 		HooksPolicyAdapterHeader:       "ADAPTER",
-		HooksPolicyUnattendedHeader:    "UNATTENDED",
 		HooksPolicyReposHeader:         "REPOS",
 		HooksPolicyTimeoutHeader:       "TIMEOUT",
 		HooksPolicyFailModeHeader:      "FAIL MODE",
@@ -1128,14 +1122,12 @@ var messages = map[Language]map[Key]string{
 		HooksPolicyUnsetShort:          "在 policy.yaml 中清除运行时 Hook 策略字段",
 		HooksPolicyScopeFlag:           "策略覆盖作用域：<bundle> 或 <bundle>/<handler>（默认顶层）",
 		HooksPolicyEnabledFlag:         "启用或禁用处理程序：true 或 false",
-		HooksPolicyUnattendedFlag:      "无人值守运行时的行为：run 或 skip",
 		HooksPolicyIncludeFlag:         "包含的绝对仓库路径或 glob（可重复）",
 		HooksPolicyExcludeFlag:         "排除的绝对仓库路径或 glob（可重复）",
 		HooksPolicyClearReposFlag:      "清空仓库作用域（不限仓库；带 --scope 时覆盖继承的仓库限制）",
 		HooksPolicyTimeoutFlag:         "策略超时时间，如 20s 或整数秒",
 		HooksPolicyFailModeFlag:        "基础设施失败时的行为：open 或 closed",
 		HooksPolicyUnsetEnabledFlag:    "清除 enabled",
-		HooksPolicyUnsetUnattendedFlag: "清除 unattended",
 		HooksPolicyUnsetReposFlag:      "清除 repos",
 		HooksPolicyUnsetTimeoutFlag:    "清除 timeout",
 		HooksPolicyUnsetFailModeFlag:   "清除 failMode",
@@ -1150,7 +1142,6 @@ var messages = map[Language]map[Key]string{
 		HooksPolicyUnchanged:           "Hook 策略无变更：%s",
 		HooksPolicyHandlerHeader:       "处理程序",
 		HooksPolicyAdapterHeader:       "适配器",
-		HooksPolicyUnattendedHeader:    "无人值守",
 		HooksPolicyReposHeader:         "仓库范围",
 		HooksPolicyTimeoutHeader:       "超时",
 		HooksPolicyFailModeHeader:      "失败策略",

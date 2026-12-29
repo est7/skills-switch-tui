@@ -56,11 +56,10 @@ type hooksPolicyRepoView struct {
 }
 
 type hooksPolicyRulesView struct {
-	Enabled    *bool                `json:"enabled,omitempty"`
-	Unattended hooks.UnattendedMode `json:"unattended,omitempty"`
-	Repos      *hooksPolicyRepoView `json:"repos,omitempty"`
-	Timeout    string               `json:"timeout,omitempty"`
-	FailMode   hooks.FailMode       `json:"failMode,omitempty"`
+	Enabled  *bool                `json:"enabled,omitempty"`
+	Repos    *hooksPolicyRepoView `json:"repos,omitempty"`
+	Timeout  string               `json:"timeout,omitempty"`
+	FailMode hooks.FailMode       `json:"failMode,omitempty"`
 }
 
 type hooksPolicyEffectiveView struct {
@@ -69,7 +68,6 @@ type hooksPolicyEffectiveView struct {
 	Adapter       client.UserHooksAdapter `json:"adapter"`
 	Event         string                  `json:"event"`
 	Enabled       bool                    `json:"enabled"`
-	Unattended    hooks.UnattendedMode    `json:"unattended"`
 	Repos         hooksPolicyRepoView     `json:"repos"`
 	Timeout       string                  `json:"timeout"`
 	FailMode      hooks.FailMode          `json:"failMode"`
@@ -156,12 +154,11 @@ func runHooksPolicyShow(command *cobra.Command, options *rootOptions, scope stri
 				handler, _ := matched.Handler(binding.Handler)
 				resolved := policy.ResolveForBinding(matched.ID, handler, binding)
 				row := hooksPolicyEffectiveView{
-					Bundle:     matched.ID,
-					Handler:    binding.Handler,
-					Adapter:    binding.Adapter,
-					Event:      binding.Event,
-					Enabled:    resolved.Effective.Enabled,
-					Unattended: resolved.Effective.Unattended,
+					Bundle:  matched.ID,
+					Handler: binding.Handler,
+					Adapter: binding.Adapter,
+					Event:   binding.Event,
+					Enabled: resolved.Effective.Enabled,
 					Repos: hooksPolicyRepoView{
 						Include: append([]string(nil), resolved.Effective.Repos.Include...),
 						Exclude: append([]string(nil), resolved.Effective.Repos.Exclude...),
@@ -210,12 +207,11 @@ func renderHooksPolicyShow(command *cobra.Command, output hooksPolicyShowOutput,
 	}
 	fmt.Fprintf(out, "%s:\n", translator.Text(i18n.HooksPolicyEffectiveLabel))
 	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintf(writer, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+	fmt.Fprintf(writer, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 		translator.Text(i18n.HooksPolicyHandlerHeader),
 		translator.Text(i18n.HooksPolicyAdapterHeader),
 		translator.Text(i18n.HookEventHeader),
 		translator.Text(i18n.EnabledHeader),
-		translator.Text(i18n.HooksPolicyUnattendedHeader),
 		translator.Text(i18n.HooksPolicyReposHeader),
 		translator.Text(i18n.HooksPolicyTimeoutHeader),
 		translator.Text(i18n.HooksPolicyFailModeHeader),
@@ -226,7 +222,6 @@ func renderHooksPolicyShow(command *cobra.Command, output hooksPolicyShowOutput,
 			string(row.Adapter),
 			row.Event,
 			strconv.FormatBool(row.Enabled),
-			string(row.Unattended),
 			formatRepoView(row.Repos),
 			row.Timeout,
 			string(row.FailMode),
@@ -252,7 +247,6 @@ func renderHooksPolicyShow(command *cobra.Command, output hooksPolicyShowOutput,
 func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 	var scope string
 	var enabledRaw string
-	var unattendedRaw string
 	var includes []string
 	var excludes []string
 	var clearRepos bool
@@ -271,13 +265,12 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 			}
 			flags := command.Flags()
 			enabledSet := flags.Changed("enabled")
-			unattendedSet := flags.Changed("unattended")
 			includeSet := flags.Changed("include")
 			excludeSet := flags.Changed("exclude")
 			timeoutSet := flags.Changed("timeout")
 			failModeSet := flags.Changed("fail-mode")
 
-			if !enabledSet && !unattendedSet && !includeSet && !excludeSet && !clearRepos && !timeoutSet && !failModeSet {
+			if !enabledSet && !includeSet && !excludeSet && !clearRepos && !timeoutSet && !failModeSet {
 				return errors.New("specify at least one policy field to set")
 			}
 			if clearRepos && (includeSet || excludeSet) {
@@ -293,17 +286,6 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 				enabledVal, err = parseStrictBool(enabledRaw, "--enabled")
 				if err != nil {
 					return err
-				}
-			}
-			var unattendedVal hooks.UnattendedMode
-			if unattendedSet {
-				switch hooks.UnattendedMode(strings.TrimSpace(unattendedRaw)) {
-				case hooks.UnattendedRun:
-					unattendedVal = hooks.UnattendedRun
-				case hooks.UnattendedSkip:
-					unattendedVal = hooks.UnattendedSkip
-				default:
-					return fmt.Errorf("invalid --unattended %q: expected %q or %q", unattendedRaw, hooks.UnattendedRun, hooks.UnattendedSkip)
 				}
 			}
 			var timeoutVal hooks.Timeout
@@ -333,9 +315,6 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 				if enabledSet {
 					v := enabledVal
 					rules.Enabled = &v
-				}
-				if unattendedSet {
-					rules.Unattended = unattendedVal
 				}
 				if clearRepos {
 					if scope == "" {
@@ -382,7 +361,6 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 
 	command.Flags().StringVar(&scope, "scope", "", "policy override scope: <bundle> or <bundle>/<handler> (default top-level)")
 	command.Flags().StringVar(&enabledRaw, "enabled", "", "enable or disable handlers: true or false")
-	command.Flags().StringVar(&unattendedRaw, "unattended", "", "behavior during unattended runs: run or skip")
 	command.Flags().StringArrayVar(&includes, "include", nil, "absolute repository path or glob to include (repeatable)")
 	command.Flags().StringArrayVar(&excludes, "exclude", nil, "absolute repository path or glob to exclude (repeatable)")
 	command.Flags().BoolVar(&clearRepos, "clear-repos", false, "clear repository scope (unscoped; overrides inherited repos when --scope is set)")
@@ -395,7 +373,6 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 func newHooksPolicyUnsetCommand(options *rootOptions) *cobra.Command {
 	var scope string
 	var unsetEnabled bool
-	var unsetUnattended bool
 	var unsetRepos bool
 	var unsetTimeout bool
 	var unsetFailMode bool
@@ -411,7 +388,7 @@ func newHooksPolicyUnsetCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if !unsetEnabled && !unsetUnattended && !unsetRepos && !unsetTimeout && !unsetFailMode && !unsetAll {
+			if !unsetEnabled && !unsetRepos && !unsetTimeout && !unsetFailMode && !unsetAll {
 				return errors.New("specify at least one policy field to unset, or --all")
 			}
 			if scope != "" {
@@ -426,7 +403,7 @@ func newHooksPolicyUnsetCommand(options *rootOptions) *cobra.Command {
 						policy.Rules = hooks.Rules{}
 						return nil
 					}
-					clearSelectedRules(&policy.Rules, unsetEnabled, unsetUnattended, unsetRepos, unsetTimeout, unsetFailMode)
+					clearSelectedRules(&policy.Rules, unsetEnabled, unsetRepos, unsetTimeout, unsetFailMode)
 					return nil
 				}
 				rules, ok := policy.Overrides[scope]
@@ -437,7 +414,7 @@ func newHooksPolicyUnsetCommand(options *rootOptions) *cobra.Command {
 					delete(policy.Overrides, scope)
 					return nil
 				}
-				clearSelectedRules(&rules, unsetEnabled, unsetUnattended, unsetRepos, unsetTimeout, unsetFailMode)
+				clearSelectedRules(&rules, unsetEnabled, unsetRepos, unsetTimeout, unsetFailMode)
 				policy.Overrides[scope] = rules
 				return nil
 			})
@@ -450,7 +427,6 @@ func newHooksPolicyUnsetCommand(options *rootOptions) *cobra.Command {
 
 	command.Flags().StringVar(&scope, "scope", "", "policy override scope: <bundle> or <bundle>/<handler> (default top-level)")
 	command.Flags().BoolVar(&unsetEnabled, "enabled", false, "unset enabled")
-	command.Flags().BoolVar(&unsetUnattended, "unattended", false, "unset unattended")
 	command.Flags().BoolVar(&unsetRepos, "repos", false, "unset repos")
 	command.Flags().BoolVar(&unsetTimeout, "timeout", false, "unset timeout")
 	command.Flags().BoolVar(&unsetFailMode, "fail-mode", false, "unset failMode")
@@ -459,12 +435,9 @@ func newHooksPolicyUnsetCommand(options *rootOptions) *cobra.Command {
 	return command
 }
 
-func clearSelectedRules(rules *hooks.Rules, enabled, unattended, repos, timeout, failMode bool) {
+func clearSelectedRules(rules *hooks.Rules, enabled, repos, timeout, failMode bool) {
 	if enabled {
 		rules.Enabled = nil
-	}
-	if unattended {
-		rules.Unattended = ""
 	}
 	if repos {
 		rules.Repos = nil
@@ -515,8 +488,7 @@ func parseStrictBool(raw, flagName string) (bool, error) {
 
 func rulesToView(rules hooks.Rules) hooksPolicyRulesView {
 	view := hooksPolicyRulesView{
-		Unattended: rules.Unattended,
-		FailMode:   rules.FailMode,
+		FailMode: rules.FailMode,
 	}
 	if rules.Enabled != nil {
 		v := *rules.Enabled
@@ -538,9 +510,6 @@ func formatRulesLine(rules hooksPolicyRulesView, translator i18n.Translator) str
 	var parts []string
 	if rules.Enabled != nil {
 		parts = append(parts, "enabled="+strconv.FormatBool(*rules.Enabled))
-	}
-	if rules.Unattended != "" {
-		parts = append(parts, "unattended="+string(rules.Unattended))
 	}
 	if rules.Repos != nil {
 		parts = append(parts, "repos="+formatRepoView(*rules.Repos))
@@ -588,7 +557,6 @@ func localizeHooksPolicyCommands(command *cobra.Command, translator i18n.Transla
 			child.Short = translator.Text(i18n.HooksPolicySetShort)
 			for name, key := range map[string]i18n.Key{
 				"enabled":     i18n.HooksPolicyEnabledFlag,
-				"unattended":  i18n.HooksPolicyUnattendedFlag,
 				"include":     i18n.HooksPolicyIncludeFlag,
 				"exclude":     i18n.HooksPolicyExcludeFlag,
 				"clear-repos": i18n.HooksPolicyClearReposFlag,
@@ -602,12 +570,11 @@ func localizeHooksPolicyCommands(command *cobra.Command, translator i18n.Transla
 		case "unset":
 			child.Short = translator.Text(i18n.HooksPolicyUnsetShort)
 			for name, key := range map[string]i18n.Key{
-				"enabled":    i18n.HooksPolicyUnsetEnabledFlag,
-				"unattended": i18n.HooksPolicyUnsetUnattendedFlag,
-				"repos":      i18n.HooksPolicyUnsetReposFlag,
-				"timeout":    i18n.HooksPolicyUnsetTimeoutFlag,
-				"fail-mode":  i18n.HooksPolicyUnsetFailModeFlag,
-				"all":        i18n.HooksPolicyUnsetAllFlag,
+				"enabled":   i18n.HooksPolicyUnsetEnabledFlag,
+				"repos":     i18n.HooksPolicyUnsetReposFlag,
+				"timeout":   i18n.HooksPolicyUnsetTimeoutFlag,
+				"fail-mode": i18n.HooksPolicyUnsetFailModeFlag,
+				"all":       i18n.HooksPolicyUnsetAllFlag,
 			} {
 				if flag := child.Flags().Lookup(name); flag != nil {
 					flag.Usage = translator.Text(key)

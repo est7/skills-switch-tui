@@ -394,7 +394,7 @@ Use `hooks policy` for runtime changes instead of disabling and re-enabling bund
 skills-switch hooks policy show --json
 skills-switch hooks policy show --scope <bundle> --json
 skills-switch hooks policy set --enabled false --scope <bundle>/<handler> --json
-skills-switch hooks policy set --unattended skip --timeout 15s --scope <bundle> --json
+skills-switch hooks policy set --enabled false --timeout 15s --scope <bundle> --json
 skills-switch hooks policy set --include '/work/*' --exclude '/work/vendor' --json
 skills-switch hooks policy set --fail-mode closed --scope <bundle>/<handler> --json
 skills-switch hooks policy unset --all --scope <bundle>/<handler> --json
@@ -404,8 +404,8 @@ Follow these hook invariants:
 
 - `hooks policy set` and `hooks policy unset` edit only `~/.agents/resources/hooks/.bundles/policy.yaml` and never rewrite client config files, so existing Codex `[hooks.state]` approvals and `trusted_hash` values remain valid.
 - When `hooks bundle disable --json` returns non-empty `shifts[]`, report every shifted Codex `[hooks.state]` key (`<path>:<event>:<from> -> <to>`) to the user so they can re-approve the moved hooks in Codex. Never edit `~/.codex/config.toml` directly. Also report any non-empty `warnings[]`.
-- Antigravity `PreToolUse` requires an explicit decision (`allow` grants permission) and has no proven native abstention, so plan-time validation rejects skip (`enabled: false`, `unattended: skip`, `repos`) and `failMode: open` for handlers bound to `agy PreToolUse`. Keep an explicit handler override (`--enabled true --unattended run --clear-repos --fail-mode closed`) when applying top-level skip or fail-open rules alongside an `agy PreToolUse` bundle.
-- `unattended: skip` skips a handler only when the hook process inherits a non-empty `ME_LANE` (delegated launchers set `ME_LANE=delegated`); no other environment variable marks a run unattended.
+- Antigravity `PreToolUse` requires an explicit decision (`allow` grants permission) and has no proven native abstention, so plan-time validation rejects skip (`enabled: false`, `repos`) and `failMode: open` for handlers bound to `agy PreToolUse`. Keep an explicit handler override (`--enabled true --clear-repos --fail-mode closed`) when applying top-level skip or fail-open rules alongside an `agy PreToolUse` bundle.
+- A handler runs or skips on `enabled` and `repos` alone; a `policy.yaml` that still declares a removed policy field is rejected with an error naming the field instead of being ignored.
 - Pi bundles receive native symlink enable or disable only; `policy.yaml` applies only to Pi callbacks declared in `piCallbacks` that call `skills-switch hooks run`.
 - `hooks run --client <id> <bundle>/<handler>` is the runner entry point invoked by native host hooks; do not invoke it as a management command.
 - In the interactive TUI, the `Hooks` tab defaults to legacy project hooks; press `s` to switch to user-global hook bundles across all user-hook clients (`Space` toggles the selected client, `a` toggles every compatible client, and policy edits remain in `hooks policy` or `policy.yaml`).

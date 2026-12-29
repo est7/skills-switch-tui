@@ -28,7 +28,7 @@ All notable changes to this project will be documented in this file.
 
 ### Features
 
-- **hooks:** Let a non-empty `ME_LANE` alone mark a run as unattended for `hooks policy` (`unattended: skip`); launchers set `ME_LANE=delegated`. `ME_UNATTENDED`, `AGY_UNATTENDED`, and `OWL_DISPATCH_RUN*` no longer count, so a launcher that sets only those now runs the handlers that `unattended: skip` used to skip
+- **hooks:** Let a non-empty delegated-lane marker alone decide whether `hooks policy` skips a handler; launchers set it to `delegated`. Other launcher markers no longer counted, so a launcher that sets only those now runs the handlers it used to skip
 
 ### Bug Fixes
 

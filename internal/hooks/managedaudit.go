@@ -179,11 +179,10 @@ func policyFields(effective Effective) map[string]string {
 		repos = strings.Join(parts, "; ")
 	}
 	return map[string]string{
-		"enabled":    strconv.FormatBool(effective.Enabled),
-		"unattended": string(effective.Unattended),
-		"repos":      repos,
-		"timeout":    effective.Timeout.String(),
-		"failMode":   string(effective.FailMode),
+		"enabled":  strconv.FormatBool(effective.Enabled),
+		"repos":    repos,
+		"timeout":  effective.Timeout.String(),
+		"failMode": string(effective.FailMode),
 	}
 }
 
@@ -192,11 +191,10 @@ func policyFields(effective Effective) map[string]string {
 // (spec §3.2, §3.4, C22).
 func naPolicyFields() map[string]string {
 	return map[string]string{
-		"enabled":    "n/a",
-		"unattended": "n/a",
-		"repos":      "n/a",
-		"timeout":    "n/a",
-		"failMode":   "n/a",
+		"enabled":  "n/a",
+		"repos":    "n/a",
+		"timeout":  "n/a",
+		"failMode": "n/a",
 	}
 }
 

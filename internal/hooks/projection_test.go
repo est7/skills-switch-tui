@@ -753,7 +753,7 @@ func TestProjectionAuditReportsManagedPolicyAndDrift(t *testing.T) {
 			continue
 		}
 		managed++
-		if item.Owner != OwnerManaged || item.Policy["enabled"] != "true" || item.Policy["unattended"] != "run" || item.Policy["repos"] != "any" {
+		if item.Owner != OwnerManaged || item.Policy["enabled"] != "true" || item.Policy["repos"] != "any" {
 			t.Fatalf("managed row %+v", item)
 		}
 		if strings.HasSuffix(item.Command, "guard/pre-bash") && (item.Policy["timeout"] != "20s" || item.Policy["failMode"] != "closed") {

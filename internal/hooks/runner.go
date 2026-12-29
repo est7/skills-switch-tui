@@ -36,9 +36,8 @@ type RunOptions struct {
 	Target string
 	// Stdin is the host's JSON payload, read once.
 	Stdin io.Reader
-	// Environ is the process environment, as os.Environ returns it. The
-	// runner reads the ME_LANE marker from it and passes it to the
-	// child unchanged.
+	// Environ is the process environment, as os.Environ returns it, passed
+	// to the child unchanged.
 	Environ []string
 }
 
@@ -81,12 +80,18 @@ func Run(ctx context.Context, options RunOptions) (Outcome, error) {
 	}
 	pair := binding.Pair()
 	policy, policyErr := LoadPolicy(options.ResourcesRoot)
+	// A field outside the policy schema stops the call before any handler
+	// runs: running under a fallback would silently apply a policy the file
+	// does not describe. Other policy problems keep the fallback.
+	var unknownField *unknownPolicyFieldError
+	if errors.As(policyErr, &unknownField) {
+		return Outcome{}, policyErr
+	}
 	verdict := Evaluate(policy, policyErr, Invocation{
 		Bundle:            bundleID,
 		Handler:           handler,
 		Pair:              pair,
 		Cwd:               payload.cwd,
-		Unattended:        Unattended(options.Environ),
 		PayloadUnreadable: readErr != nil,
 	})
 	if !verdict.Run {
