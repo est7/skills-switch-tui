@@ -36,9 +36,8 @@ type RunOptions struct {
 	Target string
 	// Stdin is the host's JSON payload, read once.
 	Stdin io.Reader
-	// Environ is the process environment, as os.Environ returns it. The
-	// runner reads the ME_LANE marker from it and passes it to the
-	// child unchanged.
+	// Environ is the process environment, as os.Environ returns it, passed
+	// to the child unchanged.
 	Environ []string
 }
 
@@ -86,7 +85,6 @@ func Run(ctx context.Context, options RunOptions) (Outcome, error) {
 		Handler:           handler,
 		Pair:              pair,
 		Cwd:               payload.cwd,
-		Unattended:        Unattended(options.Environ),
 		PayloadUnreadable: readErr != nil,
 	})
 	if !verdict.Run {

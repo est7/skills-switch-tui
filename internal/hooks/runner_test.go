@@ -326,7 +326,6 @@ func TestRunnerRejectsUnsupportedPairsAtPlanTime(t *testing.T) {
 		want   string
 	}{
 		{name: "agy PreToolUse disabled", pair: runnerPair{client: client.Agy, adapter: client.UserHooksAgyPluginDir, event: "PreToolUse"}, policy: "enabled: false\n", want: "enabled: false would skip"},
-		{name: "agy PreToolUse unattended skip", pair: runnerPair{client: client.Agy, adapter: client.UserHooksAgyPluginDir, event: "PreToolUse"}, policy: "unattended: skip\n", want: "unattended: skip would skip"},
 		{name: "agy PreToolUse repo scope", pair: runnerPair{client: client.Agy, adapter: client.UserHooksAgyPluginDir, event: "PreToolUse"}, policy: "repos: {include: [/src/*]}\n", want: "repos would skip"},
 		{name: "agy PreToolUse fail-open", pair: runnerPair{client: client.Agy, adapter: client.UserHooksAgyPluginDir, event: "PreToolUse"}, policy: "failMode: open\n", want: "failMode: open needs a native abstention"},
 		{name: "fail-closed on Claude PostToolUse", pair: runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "PostToolUse"}, policy: "failMode: closed\n", want: "failMode: closed needs an enforcing pair"},
@@ -386,7 +385,7 @@ func TestRunnerPlanAcceptsTheDefaultPolicyForEveryPair(t *testing.T) {
 		if !pair.Abstains() {
 			want = FailClosed
 		}
-		if effective.FailMode != want || !effective.Enabled || effective.Unattended != UnattendedRun {
+		if effective.FailMode != want || !effective.Enabled {
 			t.Fatalf("%s %s default = %+v", pair.Adapter, pair.Event, effective)
 		}
 	}
@@ -398,7 +397,8 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 		{"timeout: -5s\n", "timeout must be positive"},
 		{"timeout: soon\n", "must be a duration"},
 		{"failMode: maybe\n", `failMode must be "open" or "closed"`},
-		{"unattended: pause\n", `unattended must be "run" or "skip"`},
+		{"unattended: skip\n", "unattended was removed: hooks no longer have an unattended mode; delete it from policy.yaml"},
+		{"overrides: {g/check: {unattended: skip}}\n", "overrides.g/check.unattended was removed: hooks no longer have an unattended mode; delete it from policy.yaml"},
 		{"repos: {include: [src/*]}\n", "must be an absolute path"},
 		{"overrides: {../x: {enabled: false}}\n", "must be <bundle> or <bundle>/<handler>"},
 		{"overrides: {g/check: {timeout: 0}}\n", "overrides.g/check.timeout must be positive"},
@@ -415,8 +415,8 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 }
 
 // TestRunnerPolicyScopesTheCall drives policy decisions that depend on the
-// call: repo scope against the payload cwd, unattended markers, a missing
-// cwd, and a policy file that cannot be read.
+// call: repo scope against the payload cwd, a missing cwd, and a policy file
+// that cannot be read.
 func TestRunnerPolicyScopesTheCall(t *testing.T) {
 	stop := runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "Stop", abstention: []byte{}}
 	guard := runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "PreToolUse", enforcing: true, abstention: []byte{}}
@@ -455,7 +455,6 @@ func TestRunnerPolicyScopesTheCall(t *testing.T) {
 		fallback Fallback
 		policy   string
 		payload  string
-		environ  []string
 		check    func(t *testing.T, outcome Outcome)
 	}{
 		{name: "cwd inside include", pair: stop, policy: "repos: {include: [" + inScope + "]}", payload: nested, check: ran},
@@ -467,11 +466,6 @@ func TestRunnerPolicyScopesTheCall(t *testing.T) {
 		{name: "missing cwd falls back to run", pair: stop, fallback: FallbackRun, policy: "repos: {include: [" + inScope + "]}", payload: "", check: ranVerbatim},
 		{name: "relative cwd falls back to skip", pair: stop, fallback: FallbackSkip, policy: "repos: {include: [" + inScope + "]}", payload: "relative/dir", check: func(t *testing.T, o Outcome) { abstained(t, o, "no usable cwd") }},
 		{name: "missing cwd without a repo scope runs", pair: stop, fallback: FallbackSkip, policy: "enabled: true", payload: "", check: ran},
-		{name: "unattended skip", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"ME_LANE=delegated"}, check: func(t *testing.T, o Outcome) { abstained(t, o, "") }},
-		{name: "retired owl-dispatch marker no longer skips", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"OWL_DISPATCH_RUN_ID=r1"}, check: ran},
-		{name: "retired agy marker no longer skips", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"AGY_UNATTENDED=1"}, check: ran},
-		{name: "personal run under unattended skip", pair: stop, policy: "unattended: skip", payload: inScope, environ: []string{"ME_LANE="}, check: ran},
-		{name: "unattended run by default", pair: stop, policy: "enabled: true", payload: inScope, environ: []string{"ME_LANE=delegated"}, check: ran},
 		{name: "corrupt policy falls back to run", pair: stop, fallback: FallbackRun, policy: "enabled: [", payload: inScope, check: ranVerbatim},
 		{name: "corrupt policy falls back to skip", pair: stop, fallback: FallbackSkip, policy: "failMode: sideways", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "policy.yaml cannot be used") }},
 		{name: "policy that fails plan time falls back", pair: stop, fallback: FallbackSkip, policy: "failMode: closed", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "does not fit this hook") }},
@@ -496,7 +490,7 @@ func TestRunnerPolicyScopesTheCall(t *testing.T) {
 			if tt.payload != "" {
 				payload = tt.pair.payload(tt.payload)
 			}
-			tt.check(t, f.run(t, tt.pair, "gate/check", payload, tt.environ...))
+			tt.check(t, f.run(t, tt.pair, "gate/check", payload))
 		})
 	}
 }
@@ -579,31 +573,6 @@ func TestRunnerOversizedPayloadIsAnInfrastructureFailure(t *testing.T) {
 	outcome := f.run(t, pair, "gate/check", bytes.Repeat([]byte("x"), maxPayloadBytes+1))
 	if message := pair.denialMessage(t, outcome); !strings.Contains(message, "payload exceeds") {
 		t.Fatalf("message = %q", message)
-	}
-}
-
-func TestRunnerLaneMarker(t *testing.T) {
-	for _, tt := range []struct {
-		environ []string
-		want    bool
-	}{
-		{nil, false},
-		{[]string{"ME_LANE=delegated"}, true},
-		{[]string{"ME_LANE=1"}, true},
-		{[]string{"ME_LANE=0"}, true},
-		{[]string{"ME_LANE=personal"}, true},
-		{[]string{"ME_LANE= "}, true},
-		{[]string{"ME_LANE="}, false},
-		{[]string{"ME_LANE"}, false},
-		{[]string{"ME_LANES=delegated", "XME_LANE=delegated"}, false},
-		{[]string{"PATH=/bin", "ME_LANE=delegated"}, true},
-		{[]string{"AGY_UNATTENDED=yes"}, false},
-		{[]string{"OWL_DISPATCH_RUN=1"}, false},
-		{[]string{"OWL_DISPATCH_RUN_ID=abc"}, false},
-	} {
-		if got := Unattended(tt.environ); got != tt.want {
-			t.Fatalf("Unattended(%v) = %t, want %t", tt.environ, got, tt.want)
-		}
 	}
 }
 

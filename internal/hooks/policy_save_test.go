@@ -28,24 +28,22 @@ func TestSavePolicyRoundTripIdempotentAndNeverTouchesClientConfigs(t *testing.T)
 
 	// Note: guard/pre-bash binds agy PreToolUse (which has no native abstention),
 	// so top-level skip/open/repos would fail unless guard/pre-bash overrides them;
-	// verify that overriding guard/pre-bash with enabled:true, unattended:run,
+	// verify that overriding guard/pre-bash with enabled:true,
 	// repos:{}, failMode:closed, timeout:15s makes the whole policy valid AND
 	// round-trips `repos: {}` cleanly!
 	policy := Policy{
 		Rules: Rules{
-			Enabled:    boolPtr(true),
-			Unattended: UnattendedSkip,
-			Repos:      &RepoScope{Include: []string{"/work/*"}, Exclude: []string{"/work/vendor"}},
-			Timeout:    &Timeout{Duration: 2 * time.Second},
-			FailMode:   FailOpen,
+			Enabled:  boolPtr(true),
+			Repos:    &RepoScope{Include: []string{"/work/*"}, Exclude: []string{"/work/vendor"}},
+			Timeout:  &Timeout{Duration: 2 * time.Second},
+			FailMode: FailOpen,
 		},
 		Overrides: map[string]Rules{
 			"guard/pre-bash": {
-				Enabled:    boolPtr(true),
-				Unattended: UnattendedRun,
-				Repos:      &RepoScope{},
-				Timeout:    &Timeout{Duration: 15 * time.Second},
-				FailMode:   FailClosed,
+				Enabled:  boolPtr(true),
+				Repos:    &RepoScope{},
+				Timeout:  &Timeout{Duration: 15 * time.Second},
+				FailMode: FailClosed,
 			},
 			"guard/notify": {
 				Enabled: boolPtr(false),
@@ -108,8 +106,8 @@ func TestSavePolicyRejectsInvalidAndUnsupportedPairsBeforeWriting(t *testing.T) 
 		want   string
 	}{
 		{
-			name:   "agy PreToolUse skip rejected",
-			policy: Policy{Overrides: map[string]Rules{"guard/pre-bash": {Unattended: UnattendedSkip}}},
+			name:   "agy PreToolUse disabled rejected",
+			policy: Policy{Overrides: map[string]Rules{"guard/pre-bash": {Enabled: boolPtr(false)}}},
 			want:   "no native abstention",
 		},
 		{
@@ -348,7 +346,7 @@ func TestUpdatePolicyRefusesConcurrentResourcesAliasRetarget(t *testing.T) {
 	root := tempResources(t)
 	catalogA := filepath.Join(root, "catalog-a")
 	catalogB := filepath.Join(root, "catalog-b")
-	writeFile(t, PolicyPath(catalogA), "unattended: skip\n")
+	writeFile(t, PolicyPath(catalogA), "enabled: true\n")
 	writeFile(t, PolicyPath(catalogB), "timeout: 8s\n")
 
 	alias := filepath.Join(root, "resources-alias")
@@ -364,7 +362,7 @@ func TestUpdatePolicyRefusesConcurrentResourcesAliasRetarget(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "changed during operation") {
 		t.Fatalf("UpdatePolicy after alias retarget = (changed=%t, err=%v), want concurrent retarget error", changed, err)
 	}
-	if got := string(readBytes(t, PolicyPath(catalogA))); got != "unattended: skip\n" {
+	if got := string(readBytes(t, PolicyPath(catalogA))); got != "enabled: true\n" {
 		t.Fatalf("catalog-a policy changed:\n%s", got)
 	}
 	if got := string(readBytes(t, PolicyPath(catalogB))); got != "timeout: 8s\n" {

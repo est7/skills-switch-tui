@@ -457,7 +457,7 @@ func managedCodexItem(t *testing.T, report Report, event, bundle, handler string
 }
 
 // TestPolicyInvarianceFourClientMatrix proves spec §3.3 and §4 item 7:
-// editing every policy axis (enabled, unattended, repos, timeout, failMode)
+// editing every policy axis (enabled, repos, timeout, failMode)
 // across top-level, <bundle>, <bundle>/<handler>, and unset via UpdatePolicy
 // and SavePolicy changes runtime `hooks run` behavior while leaving Claude
 // settings, Codex hooks.json + config.toml, generated agy plugin dirs, Pi
@@ -610,56 +610,9 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 	assertRan("enabled: restored true", client.Codex, "guard/notify", "SessionEnd", f.workApp)
 	assertRan("enabled: restored true", client.Codex, "extra/ping", "PostToolUse", f.workApp)
 
-	// Axis 2: unattended (top-level skip -> bundle override skip -> handler override run -> run).
-	report = update("unattended: top-level skip", func(p *Policy) error {
-		p.Enabled = nil
-		p.Unattended = UnattendedSkip
-		return nil
-	})
-	if got := managedCodexItem(t, report, "PreToolUse", "guard", "pre-bash").Policy["unattended"]; got != "skip" {
-		t.Fatalf("audit policy unattended = %q, want skip", got)
-	}
-	assertSkipped("unattended: skip with ME_LANE=delegated", client.Claude, "guard/pre-bash", "PreToolUse", f.workApp, "ME_LANE=delegated")
-	assertSkipped("unattended: skip with ME_LANE=delegated", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_LANE=delegated")
-	assertSkipped("unattended: skip with ME_LANE=delegated", client.Agy, "guard/pre-bash", "PreInvocation", f.workApp, "ME_LANE=delegated")
-	assertSkipped("unattended: skip with ME_LANE=delegated", client.Pi, "guard/pre-bash", "tool_call", f.workApp, "ME_LANE=delegated")
-	assertRan("unattended: interactive still runs", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp)
-
-	report = update("unattended: bundle override guard skip", func(p *Policy) error {
-		p.Unattended = ""
-		p.Overrides = map[string]Rules{
-			"guard": {Unattended: UnattendedSkip},
-		}
-		return nil
-	})
-	if got := managedCodexItem(t, report, "PreToolUse", "guard", "pre-bash").Policy["unattended"]; got != "skip" {
-		t.Fatalf("audit policy guard bundle unattended = %q, want skip", got)
-	}
-	if got := managedCodexItem(t, report, "PostToolUse", "extra", "ping").Policy["unattended"]; got != "run" {
-		t.Fatalf("audit policy extra unattended = %q, want run", got)
-	}
-	assertSkipped("unattended: bundle override skips guard", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_LANE=delegated")
-	assertSkipped("unattended: bundle override skips guard agy", client.Agy, "guard/pre-bash", "PreInvocation", f.workApp, "ME_LANE=delegated")
-	assertRan("unattended: bundle override leaves extra running", client.Codex, "extra/ping", "PostToolUse", f.workApp, "ME_LANE=delegated")
-
-	update("unattended: handler override guard/pre-bash run", func(p *Policy) error {
-		p.Overrides["guard/pre-bash"] = Rules{Unattended: UnattendedRun}
-		return nil
-	})
-	assertRan("unattended: handler override runs under ME_LANE=delegated", client.Codex, "guard/pre-bash", "PreToolUse", f.workApp, "ME_LANE=delegated")
-	assertSkipped("unattended: bundle override still skips guard/audit-log under ME_LANE=delegated", client.Codex, "guard/audit-log", "PostToolUse", f.workApp, "ME_LANE=delegated")
-
-	update("unattended: restore top-level run", func(p *Policy) error {
-		p.Unattended = UnattendedRun
-		p.Overrides = nil
-		return nil
-	})
-	assertRan("unattended: restored run", client.Codex, "guard/audit-log", "PostToolUse", f.workApp, "ME_LANE=delegated")
-
-	// Axis 3: repos (include + exclude -> narrowed bundle override -> widened handler override -> cleared).
+	// Axis 2: repos (include + exclude -> narrowed bundle override -> widened handler override -> cleared).
 	workGlob := filepath.Join(f.root, "work", "*")
 	report = update("repos: top-level include + exclude", func(p *Policy) error {
-		p.Unattended = ""
 		p.Repos = &RepoScope{
 			Include: []string{workGlob},
 			Exclude: []string{f.workBlocked},
@@ -708,7 +661,7 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 	}
 	assertRan("repos: cleared runs outside", client.Codex, "guard/audit-log", "PostToolUse", f.outsideRepo)
 
-	// Axis 4: timeout (bundle overrides -> handler override -> 2s top-level across 3s SessionEnd -> 150ms runtime kill -> unset).
+	// Axis 3: timeout (bundle overrides -> handler override -> 2s top-level across 3s SessionEnd -> 150ms runtime kill -> unset).
 	report = update("timeout: bundle overrides guard=2s and extra=15s", func(p *Policy) error {
 		p.Overrides = map[string]Rules{
 			"guard": {Timeout: &Timeout{Duration: 2 * time.Second}},
@@ -793,7 +746,7 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 		t.Fatalf("audit policy default SessionEnd timeout = %q, want 2.7s", got)
 	}
 
-	// Axis 5: failMode (bundle override closed/open on enforcer + handler override closed/open on guard/pre-bash -> unset).
+	// Axis 4: failMode (bundle override closed/open on enforcer + handler override closed/open on guard/pre-bash -> unset).
 	report = update("failMode: bundle override closed on enforcing bundle enforcer", func(p *Policy) error {
 		p.Overrides = map[string]Rules{
 			"enforcer": {FailMode: FailClosed},
@@ -916,7 +869,7 @@ func TestPolicyInvarianceFourClientMatrix(t *testing.T) {
 
 // TestPolicyInvarianceAgyPreToolUseOverridePreservesAllClientFiles confirms
 // that even when an installed bundle binds agy PreToolUse (which requires an
-// explicit override keeping enabled/unattended/repos/failMode compatible at
+// explicit override keeping enabled/repos/failMode compatible at
 // plan time), editing top-level and sibling handler policy leaves all four
 // client targets and Codex trusted_hash values byte-identical.
 func TestPolicyInvarianceAgyPreToolUseOverridePreservesAllClientFiles(t *testing.T) {
@@ -952,19 +905,17 @@ func TestPolicyInvarianceAgyPreToolUseOverridePreservesAllClientFiles(t *testing
 	for index, policy := range []Policy{
 		{
 			Rules: Rules{
-				Enabled:    boolPtr(false),
-				Unattended: UnattendedSkip,
-				Repos:      &RepoScope{Include: []string{"/work/*"}, Exclude: []string{"/work/vendor"}},
-				Timeout:    &Timeout{Duration: 2 * time.Second},
-				FailMode:   FailOpen,
+				Enabled:  boolPtr(false),
+				Repos:    &RepoScope{Include: []string{"/work/*"}, Exclude: []string{"/work/vendor"}},
+				Timeout:  &Timeout{Duration: 2 * time.Second},
+				FailMode: FailOpen,
 			},
 			Overrides: map[string]Rules{
 				"guard/pre-bash": {
-					Enabled:    boolPtr(true),
-					Unattended: UnattendedRun,
-					Repos:      &RepoScope{},
-					Timeout:    &Timeout{Duration: 15 * time.Second},
-					FailMode:   FailClosed,
+					Enabled:  boolPtr(true),
+					Repos:    &RepoScope{},
+					Timeout:  &Timeout{Duration: 15 * time.Second},
+					FailMode: FailClosed,
 				},
 			},
 		},

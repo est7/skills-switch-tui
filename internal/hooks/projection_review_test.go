@@ -157,12 +157,11 @@ func TestProjectionAuditShowsTheRunnerFallbackForAnUnfitPolicy(t *testing.T) {
 	policy, policyErr := LoadPolicy(f.resources)
 	verdict := Evaluate(policy, policyErr, Invocation{Bundle: "guard", Handler: handler, Pair: pair})
 	want := map[string]string{
-		"enabled":    map[bool]string{true: "true", false: "false"}[verdict.Run],
-		"unattended": "run",
-		"repos":      "any",
-		"timeout":    verdict.Timeout.String(),
-		"failMode":   string(verdict.FailMode),
-		"fallback":   string(FallbackRun),
+		"enabled":  map[bool]string{true: "true", false: "false"}[verdict.Run],
+		"repos":    "any",
+		"timeout":  verdict.Timeout.String(),
+		"failMode": string(verdict.FailMode),
+		"fallback": string(FallbackRun),
 	}
 	for key, value := range want {
 		if item.Policy[key] != value {

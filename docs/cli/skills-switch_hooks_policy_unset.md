@@ -17,7 +17,6 @@ skills-switch hooks policy unset [flags]
       --repos          unset repos
       --scope string   policy override scope: <bundle> or <bundle>/<handler> (default top-level)
       --timeout        unset timeout
-      --unattended     unset unattended
 ```
 
 ### Options inherited from parent commands

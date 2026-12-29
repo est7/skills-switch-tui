@@ -816,7 +816,7 @@ func TestProjectionAuditParityAgyAndPi(t *testing.T) {
     timeout: 15s
     failMode: closed
   guard/notify:
-    unattended: skip
+    enabled: false
 `)
 	f.mustApply("guard", true, client.Agy, client.Pi)
 
@@ -843,17 +843,16 @@ func TestProjectionAuditParityAgyAndPi(t *testing.T) {
 	agyStop := find(t, report, func(item Item) bool {
 		return item.Client == client.Agy && item.Event == "Stop" && item.Source.Plugin == "skills-switch-guard"
 	}, "agy stop item")
-	if agyStop.Owner != OwnerManaged || agyStop.Policy["unattended"] != "skip" {
+	if agyStop.Owner != OwnerManaged || agyStop.Policy["enabled"] != "false" {
 		t.Fatalf("agy stop item = %+v", agyStop)
 	}
 
 	piItem := find(t, report, byPath(f.piExtensionLink("guard")), "pi managed extension")
 	wantPiPolicy := map[string]string{
-		"enabled":    "n/a",
-		"unattended": "n/a",
-		"repos":      "n/a",
-		"timeout":    "n/a",
-		"failMode":   "n/a",
+		"enabled":  "n/a",
+		"repos":    "n/a",
+		"timeout":  "n/a",
+		"failMode": "n/a",
 	}
 	if piItem.Owner != OwnerManaged || !reflect.DeepEqual(piItem.Policy, wantPiPolicy) {
 		t.Fatalf("pi managed item = %+v, want owner=managed policy=%v", piItem, wantPiPolicy)

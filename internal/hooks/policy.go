@@ -24,7 +24,6 @@ import (
 // handler key over the bundle key over the top level, field by field.
 //
 //	enabled: true            # default true
-//	unattended: run          # run (default) | skip
 //	repos:                   # absolute path globs matched against the
 //	  include: [/src/*]      # payload cwd and its ancestors; exclude wins
 //	  exclude: [/src/vendor]
@@ -32,14 +31,6 @@ import (
 //	failMode: open           # open | closed
 //	overrides:
 //	  guard/pre-bash: {failMode: closed}
-
-// UnattendedMode is what a handler does in an unattended run.
-type UnattendedMode string
-
-const (
-	UnattendedRun  UnattendedMode = "run"
-	UnattendedSkip UnattendedMode = "skip"
-)
 
 // FailMode is what the runner emits when the handler cannot complete: a
 // spawn error, a timeout, or a crash.
@@ -60,11 +51,10 @@ type Policy struct {
 
 // Rules is one layer of policy; an unset field inherits.
 type Rules struct {
-	Enabled    *bool          `yaml:"enabled,omitempty"`
-	Unattended UnattendedMode `yaml:"unattended,omitempty"`
-	Repos      *RepoScope     `yaml:"repos,omitempty"`
-	Timeout    *Timeout       `yaml:"timeout,omitempty"`
-	FailMode   FailMode       `yaml:"failMode,omitempty"`
+	Enabled  *bool      `yaml:"enabled,omitempty"`
+	Repos    *RepoScope `yaml:"repos,omitempty"`
+	Timeout  *Timeout   `yaml:"timeout,omitempty"`
+	FailMode FailMode   `yaml:"failMode,omitempty"`
 }
 
 // RepoScope limits a handler to the repositories whose payload cwd matches.
@@ -159,6 +149,9 @@ func loadPolicyFromSlot(slot confinedPolicySlot) (Policy, error) {
 // ParsePolicy parses and checks a policy.yaml document on its own; how it
 // fits each bundle is ValidatePolicy's job.
 func ParsePolicy(data []byte) (Policy, error) {
+	if err := rejectRemovedPolicyKeys(data); err != nil {
+		return Policy{}, err
+	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	var policy Policy
@@ -183,13 +176,49 @@ func ParsePolicy(data []byte) (Policy, error) {
 	return policy, nil
 }
 
+// rejectRemovedPolicyKeys names a policy.yaml key that no longer exists with
+// an actionable error, so an old `unattended: skip` file fails loudly instead
+// of an unknown-field decode error or a silent flip to run.
+func rejectRemovedPolicyKeys(data []byte) error {
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil || len(document.Content) == 0 {
+		return nil // ParsePolicy's decoder reports malformed YAML
+	}
+	root := document.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil
+	}
+	var problems []error
+	for index := 0; index+1 < len(root.Content); index += 2 {
+		key, value := root.Content[index], root.Content[index+1]
+		if key.Value == "unattended" {
+			problems = append(problems, removedUnattendedError(""))
+			continue
+		}
+		if key.Value != "overrides" || value.Kind != yaml.MappingNode {
+			continue
+		}
+		for scopeIndex := 0; scopeIndex+1 < len(value.Content); scopeIndex += 2 {
+			scope, rules := value.Content[scopeIndex], value.Content[scopeIndex+1]
+			if rules.Kind != yaml.MappingNode {
+				continue
+			}
+			for fieldIndex := 0; fieldIndex+1 < len(rules.Content); fieldIndex += 2 {
+				if rules.Content[fieldIndex].Value == "unattended" {
+					problems = append(problems, removedUnattendedError("overrides."+scope.Value+"."))
+				}
+			}
+		}
+	}
+	return errors.Join(problems...)
+}
+
+func removedUnattendedError(prefix string) error {
+	return fmt.Errorf("%sunattended was removed: hooks no longer have an unattended mode; delete it from %s", prefix, PolicyFile)
+}
+
 func (r Rules) check(prefix string) error {
 	var problems []error
-	switch r.Unattended {
-	case "", UnattendedRun, UnattendedSkip:
-	default:
-		problems = append(problems, fmt.Errorf("%sunattended must be %q or %q, not %q", prefix, UnattendedRun, UnattendedSkip, r.Unattended))
-	}
 	switch r.FailMode {
 	case "", FailOpen, FailClosed:
 	default:
@@ -234,27 +263,23 @@ func parseOverrideKey(key string) (string, string, error) {
 
 // Effective is the policy in effect for one handler on one pair.
 type Effective struct {
-	Enabled    bool
-	Unattended UnattendedMode
-	Repos      RepoScope
-	Timeout    time.Duration
-	FailMode   FailMode
+	Enabled  bool
+	Repos    RepoScope
+	Timeout  time.Duration
+	FailMode FailMode
 }
 
 // Resolve layers the defaults, the top-level rules, the bundle override,
 // and the handler override. failMode defaults to open, except on a pair
 // with no native abstention, where it defaults to closed.
 func (p Policy) Resolve(bundle, handler string, pair Pair) Effective {
-	effective := Effective{Enabled: true, Unattended: UnattendedRun, Timeout: pair.DefaultTimeout(), FailMode: FailOpen}
+	effective := Effective{Enabled: true, Timeout: pair.DefaultTimeout(), FailMode: FailOpen}
 	if !pair.Abstains() {
 		effective.FailMode = FailClosed
 	}
 	for _, layer := range []Rules{p.Rules, p.Overrides[bundle], p.Overrides[bundle+"/"+handler]} {
 		if layer.Enabled != nil {
 			effective.Enabled = *layer.Enabled
-		}
-		if layer.Unattended != "" {
-			effective.Unattended = layer.Unattended
 		}
 		if layer.Repos != nil {
 			effective.Repos = *layer.Repos
@@ -277,9 +302,6 @@ func (e Effective) Check(pair Pair) error {
 	if !pair.Abstains() {
 		if !e.Enabled {
 			problems = append(problems, errors.New("enabled: false would skip, and the pair has no native abstention"))
-		}
-		if e.Unattended == UnattendedSkip {
-			problems = append(problems, errors.New("unattended: skip would skip, and the pair has no native abstention"))
 		}
 		if e.Repos.scoped() {
 			problems = append(problems, errors.New("repos would skip outside its scope, and the pair has no native abstention"))
@@ -356,10 +378,9 @@ func (p Policy) ResolveForBinding(bundle string, handler Handler, binding Bindin
 		verdict := fallbackVerdict(Invocation{Bundle: bundle, Handler: handler, Pair: pair}, "")
 		return ResolvedBinding{
 			Effective: Effective{
-				Enabled:    verdict.Run,
-				Unattended: UnattendedRun,
-				Timeout:    verdict.Timeout,
-				FailMode:   verdict.FailMode,
+				Enabled:  verdict.Run,
+				Timeout:  verdict.Timeout,
+				FailMode: verdict.FailMode,
 			},
 			Fallback: handler.Fallback,
 			Invalid:  err,
@@ -595,8 +616,7 @@ func normalizePolicy(policy Policy) Policy {
 
 func normalizeRules(rules Rules, topLevel bool) Rules {
 	clean := Rules{
-		Unattended: rules.Unattended,
-		FailMode:   rules.FailMode,
+		FailMode: rules.FailMode,
 	}
 	if rules.Enabled != nil {
 		v := *rules.Enabled
@@ -623,7 +643,6 @@ func normalizeRules(rules Rules, topLevel bool) Rules {
 
 func isEmptyRules(rules Rules) bool {
 	return rules.Enabled == nil &&
-		rules.Unattended == "" &&
 		rules.Repos == nil &&
 		rules.Timeout == nil &&
 		rules.FailMode == ""
@@ -729,8 +748,6 @@ type Invocation struct {
 	// Cwd is the payload's canonical cwd, or "" when it is missing or
 	// ambiguous.
 	Cwd string
-	// Unattended reports an unattended run.
-	Unattended bool
 	// PayloadUnreadable reports a payload that could not be read whole, so
 	// its cwd is unknown rather than missing.
 	PayloadUnreadable bool
@@ -753,8 +770,6 @@ func Evaluate(policy Policy, policyErr error, call Invocation) Verdict {
 	switch {
 	case !effective.Enabled:
 		verdict.Run, verdict.Reason = false, "disabled"
-	case call.Unattended && effective.Unattended == UnattendedSkip:
-		verdict.Run, verdict.Reason = false, "unattended"
 	case call.PayloadUnreadable:
 	case effective.Repos.scoped() && call.Cwd == "":
 		verdict.Run = call.Handler.Fallback == FallbackRun
@@ -775,17 +790,4 @@ func fallbackVerdict(call Invocation, reason string) Verdict {
 		verdict.FailMode = FailClosed
 	}
 	return verdict
-}
-
-// Unattended reports whether environ marks a delegated-lane run, which the
-// `unattended` policy axis governs: any non-empty ME_LANE. ME_LANE=delegated
-// is the only value emitted; any other non-empty value, a typo included,
-// still counts as delegated, so a variable can never claim the personal lane.
-func Unattended(environ []string) bool {
-	for _, entry := range environ {
-		if name, value, _ := strings.Cut(entry, "="); name == "ME_LANE" && value != "" {
-			return true
-		}
-	}
-	return false
 }
