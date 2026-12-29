@@ -245,16 +245,25 @@ func decoderUnknownFieldError(err error) error {
 }
 
 // decoderUnknownField reads one strict decoder diagnostic of the form
-// "line N: field <name> not found in type <type>".
+// "line N: field <name> not found in type <type>". A diagnostic must start
+// with that form (after its line prefix), so a phrase embedded in another
+// error, such as a duplicate mapping key, is not misread as an unknown field.
 func decoderUnknownField(message string) (field, typeName string, ok bool) {
+	rest := message
+	if strings.HasPrefix(rest, "line ") {
+		colon := strings.Index(rest, ": ")
+		if colon < 0 {
+			return "", "", false
+		}
+		rest = rest[colon+2:]
+	}
 	const fieldPrefix = "field "
 	const typeMarker = " not found in type "
-	start := strings.Index(message, fieldPrefix)
-	if start < 0 {
+	if !strings.HasPrefix(rest, fieldPrefix) {
 		return "", "", false
 	}
-	rest := message[start+len(fieldPrefix):]
-	middle := strings.Index(rest, typeMarker)
+	rest = rest[len(fieldPrefix):]
+	middle := strings.LastIndex(rest, typeMarker)
 	if middle < 0 {
 		return "", "", false
 	}

@@ -469,6 +469,17 @@ func TestParsePolicyRejectsACyclicMerge(t *testing.T) {
 	}
 }
 
+// TestParsePolicyKeepsUnrelatedDecoderErrorsOnTheDecodePath proves a decoder
+// diagnostic that merely contains the unknown-field wording, such as a
+// duplicate key named like one, is not misread as an unknown field.
+func TestParsePolicyKeepsUnrelatedDecoderErrorsOnTheDecodePath(t *testing.T) {
+	duplicate := "overrides:\n  \"field x not found in type hooks.Rules\": {enabled: true}\n  \"field x not found in type hooks.Rules\": {enabled: true}\n"
+	_, err := ParsePolicy([]byte(duplicate))
+	if err == nil || strings.Contains(err.Error(), `unknown field "x"`) || !strings.Contains(err.Error(), "decode policy.yaml") {
+		t.Fatalf("ParsePolicy(duplicate key) = %v, want the decoder's own error path", err)
+	}
+}
+
 // TestRunnerRefusesAnUnknownPolicyField proves a policy.yaml field outside
 // the schema stops the call before the handler runs, even when the
 // handler's fallback would run it.
@@ -599,6 +610,7 @@ func TestRunnerPolicyScopesTheCall(t *testing.T) {
 		{name: "missing cwd without a repo scope runs", pair: stop, fallback: FallbackSkip, policy: "enabled: true", payload: "", check: ran},
 		{name: "corrupt policy falls back to run", pair: stop, fallback: FallbackRun, policy: "enabled: [", payload: inScope, check: ranVerbatim},
 		{name: "cyclic merge policy falls back to run", pair: stop, fallback: FallbackRun, policy: "repos: &r {<<: *r}", payload: inScope, check: ranVerbatim},
+		{name: "duplicate key policy falls back to run", pair: stop, fallback: FallbackRun, policy: "overrides:\n  gate/check: {enabled: true}\n  gate/check: {enabled: false}", payload: inScope, check: ranVerbatim},
 		{name: "corrupt policy falls back to skip", pair: stop, fallback: FallbackSkip, policy: "failMode: sideways", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "policy.yaml cannot be used") }},
 		{name: "policy that fails plan time falls back", pair: stop, fallback: FallbackSkip, policy: "failMode: closed", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "does not fit this hook") }},
 		{name: "unreadable policy falls back", pair: guard, fallback: FallbackSkip, policy: "", payload: inScope, check: func(t *testing.T, o Outcome) { abstained(t, o, "policy.yaml cannot be used") }},
