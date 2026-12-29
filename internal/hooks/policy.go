@@ -8,6 +8,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -149,7 +151,7 @@ func loadPolicyFromSlot(slot confinedPolicySlot) (Policy, error) {
 // ParsePolicy parses and checks a policy.yaml document on its own; how it
 // fits each bundle is ValidatePolicy's job.
 func ParsePolicy(data []byte) (Policy, error) {
-	if err := rejectRemovedPolicyKeys(data); err != nil {
+	if err := checkPolicyKeys(data); err != nil {
 		return Policy{}, err
 	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
@@ -176,45 +178,77 @@ func ParsePolicy(data []byte) (Policy, error) {
 	return policy, nil
 }
 
-// rejectRemovedPolicyKeys names a policy.yaml key that no longer exists with
-// an actionable error, so an old `unattended: skip` file fails loudly instead
-// of an unknown-field decode error or a silent flip to run.
-func rejectRemovedPolicyKeys(data []byte) error {
-	var document yaml.Node
-	if err := yaml.Unmarshal(data, &document); err != nil || len(document.Content) == 0 {
+// policySchemaKeys lists the YAML keys the policy struct type t accepts,
+// following inline embedded structs, so the strict schema has one source.
+func policySchemaKeys(t reflect.Type) []string {
+	var keys []string
+	for index := 0; index < t.NumField(); index++ {
+		field := t.Field(index)
+		name, options, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if strings.Contains(options, "inline") {
+			keys = append(keys, policySchemaKeys(field.Type)...)
+			continue
+		}
+		if name != "" && name != "-" {
+			keys = append(keys, name)
+		}
+	}
+	return keys
+}
+
+// unknownPolicyFieldError names a policy.yaml key outside the schema with
+// the keys there are, so an old file fails loudly with a way to fix it.
+type unknownPolicyFieldError struct {
+	field   string
+	allowed []string
+}
+
+func (e *unknownPolicyFieldError) Error() string {
+	return fmt.Sprintf("%s: unknown field %q; supported fields are %s; delete the field or fix its name",
+		PolicyFile, e.field, strings.Join(e.allowed, ", "))
+}
+
+// checkPolicyKeys rejects every policy.yaml key outside the strict schema,
+// including keys brought in by YAML merges and aliases, so a file written
+// for a field this version does not have fails loudly with the field's name
+// and the keys that exist instead of a generic decoder error.
+func checkPolicyKeys(data []byte) error {
+	var document any
+	if err := yaml.Unmarshal(data, &document); err != nil {
 		return nil // ParsePolicy's decoder reports malformed YAML
 	}
-	root := document.Content[0]
-	if root.Kind != yaml.MappingNode {
-		return nil
+	root, ok := document.(map[string]any)
+	if !ok {
+		return nil // ParsePolicy's decoder reports a non-mapping policy
 	}
+	allowedPolicy := policySchemaKeys(reflect.TypeOf(Policy{}))
+	allowedOverride := policySchemaKeys(reflect.TypeOf(Rules{}))
 	var problems []error
-	for index := 0; index+1 < len(root.Content); index += 2 {
-		key, value := root.Content[index], root.Content[index+1]
-		if key.Value == "unattended" {
-			problems = append(problems, removedUnattendedError(""))
+	for _, key := range sortedKeys(root) {
+		if !slices.Contains(allowedPolicy, key) {
+			problems = append(problems, &unknownPolicyFieldError{field: key, allowed: allowedPolicy})
 			continue
 		}
-		if key.Value != "overrides" || value.Kind != yaml.MappingNode {
+		if key != "overrides" {
 			continue
 		}
-		for scopeIndex := 0; scopeIndex+1 < len(value.Content); scopeIndex += 2 {
-			scope, rules := value.Content[scopeIndex], value.Content[scopeIndex+1]
-			if rules.Kind != yaml.MappingNode {
+		overrides, ok := root[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, scope := range sortedKeys(overrides) {
+			rules, ok := overrides[scope].(map[string]any)
+			if !ok {
 				continue
 			}
-			for fieldIndex := 0; fieldIndex+1 < len(rules.Content); fieldIndex += 2 {
-				if rules.Content[fieldIndex].Value == "unattended" {
-					problems = append(problems, removedUnattendedError("overrides."+scope.Value+"."))
+			for _, field := range sortedKeys(rules) {
+				if !slices.Contains(allowedOverride, field) {
+					problems = append(problems, &unknownPolicyFieldError{field: "overrides." + scope + "." + field, allowed: allowedOverride})
 				}
 			}
 		}
 	}
 	return errors.Join(problems...)
-}
-
-func removedUnattendedError(prefix string) error {
-	return fmt.Errorf("%sunattended was removed: hooks no longer have an unattended mode; delete it from %s", prefix, PolicyFile)
 }
 
 func (r Rules) check(prefix string) error {

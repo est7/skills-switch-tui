@@ -239,12 +239,22 @@ func TestHooksPolicyRejectsRemovedUnattendedField(t *testing.T) {
 		{
 			name:   "top level skip",
 			policy: "unattended: skip\n",
-			want:   "unattended was removed: hooks no longer have an unattended mode; delete it from policy.yaml",
+			want:   `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name`,
 		},
 		{
 			name:   "override skip",
 			policy: "overrides:\n  guard/notify: {unattended: skip}\n",
-			want:   "overrides.guard/notify.unattended was removed: hooks no longer have an unattended mode; delete it from policy.yaml",
+			want:   `unknown field "overrides.guard/notify.unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`,
+		},
+		{
+			name:   "merged top level",
+			policy: "<<: {unattended: skip}\n",
+			want:   `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name`,
+		},
+		{
+			name:   "merged override",
+			policy: "overrides:\n  guard/notify: {<<: {unattended: skip}}\n",
+			want:   `unknown field "overrides.guard/notify.unattended"; supported fields are enabled, repos, timeout, failMode; delete the field or fix its name`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

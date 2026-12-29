@@ -397,12 +397,14 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 		{"timeout: -5s\n", "timeout must be positive"},
 		{"timeout: soon\n", "must be a duration"},
 		{"failMode: maybe\n", `failMode must be "open" or "closed"`},
-		{"unattended: skip\n", "unattended was removed: hooks no longer have an unattended mode; delete it from policy.yaml"},
-		{"overrides: {g/check: {unattended: skip}}\n", "overrides.g/check.unattended was removed: hooks no longer have an unattended mode; delete it from policy.yaml"},
+		{"unattended: skip\n", `unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides`},
+		{"overrides: {g/check: {unattended: skip}}\n", `unknown field "overrides.g/check.unattended"; supported fields are enabled, repos, timeout, failMode`},
+		{"<<: {unattended: skip}\n", `unknown field "unattended"`},
+		{"overrides: {g/check: {<<: {unattended: skip}}}\n", `unknown field "overrides.g/check.unattended"`},
 		{"repos: {include: [src/*]}\n", "must be an absolute path"},
 		{"overrides: {../x: {enabled: false}}\n", "must be <bundle> or <bundle>/<handler>"},
 		{"overrides: {g/check: {timeout: 0}}\n", "overrides.g/check.timeout must be positive"},
-		{"enable: true\n", "field enable not found"},
+		{"enable: true\n", `unknown field "enable"`},
 	} {
 		if _, err := ParsePolicy([]byte(tt.policy)); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Fatalf("ParsePolicy(%q) = %v, want %q", tt.policy, err, tt.want)
@@ -411,6 +413,33 @@ func TestRunnerParsePolicyRejectsInvalidValues(t *testing.T) {
 	policy, err := ParsePolicy([]byte("timeout: 45\noverrides: {g: {timeout: 1m30s}}\n"))
 	if err != nil || policy.Timeout.Duration != 45*time.Second || policy.Overrides["g"].Timeout.Duration != 90*time.Second {
 		t.Fatalf("policy = %+v, err = %v", policy, err)
+	}
+	merged, err := ParsePolicy([]byte("overrides: {g/check: {<<: {enabled: true}}}\n"))
+	if err != nil || merged.Overrides["g/check"].Enabled == nil || !*merged.Overrides["g/check"].Enabled {
+		t.Fatalf("merged policy = %+v, err = %v", merged, err)
+	}
+}
+
+// TestRunnerRefusesAnUnknownPolicyField proves a policy.yaml field outside
+// the schema stops the call before the handler runs, even when the
+// handler's fallback would run it.
+func TestRunnerRefusesAnUnknownPolicyField(t *testing.T) {
+	f := newRunnerFixture(t)
+	stop := runnerPair{client: client.Claude, adapter: client.UserHooksClaudeJSON, event: "Stop", abstention: []byte{}}
+	f.addBundle(t, "gate", stop, FallbackRun, []runnerCase{{handler: "check", argv: []string{"./child.sh", "echo"}}})
+	writeFile(t, PolicyPath(f.resources), "unattended: skip\n")
+	outcome, err := Run(context.Background(), RunOptions{
+		ResourcesRoot: f.resources,
+		Clients:       f.clients,
+		Client:        client.Claude,
+		Target:        "gate/check",
+		Stdin:         strings.NewReader(`{"hook_event_name":"Stop"}`),
+	})
+	if err == nil || !strings.Contains(err.Error(), `policy.yaml: unknown field "unattended"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name`) {
+		t.Fatalf("Run = (%+v, %v), want the unknown-field refusal", outcome, err)
+	}
+	if len(outcome.Stdout) != 0 || len(outcome.Stderr) != 0 || outcome.Code != 0 {
+		t.Fatalf("outcome = %+v, want no handler run", outcome)
 	}
 }
 

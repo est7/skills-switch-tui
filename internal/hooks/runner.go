@@ -80,6 +80,13 @@ func Run(ctx context.Context, options RunOptions) (Outcome, error) {
 	}
 	pair := binding.Pair()
 	policy, policyErr := LoadPolicy(options.ResourcesRoot)
+	// A field outside the policy schema stops the call before any handler
+	// runs: running under a fallback would silently apply a policy the file
+	// does not describe. Other policy problems keep the fallback.
+	var unknownField *unknownPolicyFieldError
+	if errors.As(policyErr, &unknownField) {
+		return Outcome{}, unknownField
+	}
 	verdict := Evaluate(policy, policyErr, Invocation{
 		Bundle:            bundleID,
 		Handler:           handler,

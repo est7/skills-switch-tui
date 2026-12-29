@@ -101,6 +101,36 @@ func TestHooksRunProcessExitCodes(t *testing.T) {
 	}
 }
 
+// TestHooksRunRejectsAnUnknownPolicyField runs the real binary: a policy
+// field outside the schema stops the hook with exit 1 and an actionable
+// error on stderr, and the handler never runs.
+func TestHooksRunRejectsAnUnknownPolicyField(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "skills-switch")
+	build := exec.Command("go", "build", "-o", binary, "github.com/est7/skills-switch-tui/cmd/skills-switch")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, output)
+	}
+	resources := writeRunBundle(t)
+	policy := filepath.Join(resources, "hooks", ".bundles", "policy.yaml")
+	if err := os.WriteFile(policy, []byte("unattended: skip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(binary, "--resources", resources, "hooks", "run", "--client", "claude", "guard/block")
+	command.Env = append(os.Environ(), "HOME="+t.TempDir(), "SKILLS_SWITCH_LANG=en")
+	command.Stdin = strings.NewReader(`{"hook_event_name":"PreToolUse","cwd":"/","tool_name":"Bash"}`)
+	var stdout, stderr bytes.Buffer
+	command.Stdout, command.Stderr = &stdout, &stderr
+	err := command.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("err = %v, want exit 1", err)
+	}
+	want := "policy.yaml: unknown field \"unattended\"; supported fields are enabled, repos, timeout, failMode, overrides; delete the field or fix its name\n"
+	if stdout.Len() != 0 || stderr.String() != want {
+		t.Fatalf("stdout %q stderr %q, want empty stdout and %q", stdout.String(), stderr.String(), want)
+	}
+}
+
 func TestHooksRunRequiresClientAndTarget(t *testing.T) {
 	resources := writeRunBundle(t)
 	if _, _, err := runSplit(t, "--resources", resources, "hooks", "run", "guard/block"); err == nil || err.Error() != "--client is required" {
