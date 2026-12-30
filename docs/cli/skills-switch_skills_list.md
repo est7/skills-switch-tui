@@ -13,6 +13,7 @@ skills-switch skills list [flags]
   -h, --help           help for list
       --json           emit JSON
       --scope string   projection scope: project or global (default "project")
+      --tag strings    filter by tag (repeatable; all specified tags must match)
 ```
 
 ### Options inherited from parent commands

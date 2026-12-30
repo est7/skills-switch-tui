@@ -988,6 +988,8 @@ func (m Manager) removeOrphanCheckout(ctx context.Context, repositoryRoot string
 		if err := catalog.UnregisterSource(m.SkillsRoot, source.ID); err != nil {
 			return fmt.Errorf("unregister %s after removing orphan checkout: %w", source.ID, err)
 		}
+	} else if err := catalog.CleanupTagReferences(m.SkillsRoot, []string{source.ID}, nil); err != nil {
+		return fmt.Errorf("cleanup tag references for %s: %w", source.ID, err)
 	}
 	m.pruneEmptyOwnerDirectory(source.Path)
 	return nil

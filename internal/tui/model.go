@@ -126,12 +126,28 @@ type rowKind int
 const (
 	sourceRow rowKind = iota
 	skillRow
+	tagRow
+)
+
+type skillGroupMode int
+
+const (
+	groupBySource skillGroupMode = iota
+	groupByTag
 )
 
 type row struct {
 	kind        rowKind
 	sourceIndex int
 	skillIndex  int
+	tagName     string
+	untagged    bool
+}
+
+type skillLocation struct {
+	sourceIndex int
+	skillIndex  int
+	skill       catalog.Skill
 }
 
 type updateFinishedMsg struct {
@@ -213,6 +229,7 @@ type Model struct {
 	height              int
 	expanded            map[string]bool
 	filter              filterMode
+	skillGroupMode      skillGroupMode
 	searching           bool
 	search              textinput.Model
 	help                help.Model
@@ -560,6 +577,10 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		m.cycleResource(-1)
 	case "f":
 		m.cycleFilter(1)
+	case "g":
+		m.toggleSkillGroupMode()
+	case "t":
+		return m.startEditTags()
 	case "s":
 		m.toggleScope()
 	case "up", "k":
@@ -750,6 +771,10 @@ func (m *Model) requestDelete() {
 		m.status = m.translator.Text(i18n.NoSelection)
 		return
 	}
+	if selected.kind == tagRow {
+		m.status = m.translator.Text(i18n.DeleteUnavailable)
+		return
+	}
 	source := m.catalog.Sources[selected.sourceIndex]
 	if source.IsArchived() {
 		m.status = m.translator.Text(i18n.DeleteArchivedUnsupported)
@@ -830,6 +855,20 @@ func (m Model) executeDelete() (tea.Model, tea.Cmd) {
 		warnings, err := proj.RetireAndRemove(proj.DisableEverywhere(plan.skills), plan.path, func() (func() error, error) {
 			return catalog.StageRemoveLocalResource(root, plan.path)
 		})
+		if err == nil {
+			var prunedSources, prunedSkills []string
+			if plan.kind == deleteLocalSource {
+				prunedSources = []string{plan.source.ID}
+			} else if plan.kind == deleteLocalSkill && len(plan.skills) == 1 {
+				prunedSkills = []string{plan.skills[0].ID}
+				if len(plan.source.Skills) <= 1 || filepath.Clean(plan.path) == filepath.Clean(plan.source.Path) {
+					prunedSources = []string{plan.source.ID}
+				}
+			}
+			if tagErr := catalog.CleanupTagReferences(root, prunedSources, prunedSkills); tagErr != nil {
+				warnings = append(warnings, fmt.Sprintf("cleanup tag references: %v", tagErr))
+			}
+		}
 		return deleteFinishedMsg{plan: plan, warnings: warnings, err: err}
 	}
 	return m, m.withSpinner(command)
@@ -957,6 +996,66 @@ func (m *Model) syncContextKeys() {
 	}
 	m.keys.Scope.SetEnabled(scopeEnabled)
 	m.keys.Discover.SetEnabled(m.tab == tabSkills)
+	m.keys.GroupMode.SetEnabled(m.tab == tabSkills)
+	m.keys.EditTags.SetEnabled(m.tab == tabSkills)
+}
+
+func (m Model) showingTagGroups() bool {
+	return m.tab == tabSkills && m.skillGroupMode == groupByTag && m.filter != filterArchive
+}
+
+func (m *Model) toggleSkillGroupMode() {
+	if m.tab != tabSkills {
+		return
+	}
+	if !m.showingTagGroups() {
+		m.skillGroupMode = groupByTag
+		if m.filter == filterArchive {
+			m.filter = filterAll
+		}
+		m.status = m.translator.Text(i18n.GroupModeSelected, m.translator.Text(i18n.GroupByTagLabel))
+	} else {
+		m.skillGroupMode = groupBySource
+		m.status = m.translator.Text(i18n.GroupModeSelected, m.translator.Text(i18n.GroupBySourceLabel))
+	}
+	m.cursor = 0
+	m.offset = 0
+}
+
+func tagExpandKey(item row) string {
+	if item.untagged {
+		return "tag:__untagged__"
+	}
+	return "tag:" + item.tagName
+}
+
+func (m Model) tagGroupSkills(item row) []catalog.Skill {
+	if item.untagged {
+		skills := make([]catalog.Skill, 0)
+		for _, source := range m.catalog.Sources {
+			if source.IsArchived() {
+				continue
+			}
+			for _, skill := range source.Skills {
+				if len(skill.Tags) == 0 {
+					skills = append(skills, skill)
+				}
+			}
+		}
+		return skills
+	}
+	tag, ok := m.catalog.Tag(item.tagName)
+	if !ok {
+		return nil
+	}
+	skills := make([]catalog.Skill, 0, len(tag.Resolved))
+	for _, skill := range tag.Resolved {
+		if src, ok := m.catalog.Source(skill.SourceID); ok && src.IsArchived() {
+			continue
+		}
+		skills = append(skills, skill)
+	}
+	return skills
 }
 
 func (m *Model) toggleScope() {
@@ -1058,11 +1157,19 @@ func (m *Model) toggleExpanded() {
 		return
 	}
 	selected, ok := m.selectedRow()
-	if !ok || selected.kind != sourceRow {
+	if !ok {
 		return
 	}
-	source := m.catalog.Sources[selected.sourceIndex]
-	m.expanded[source.ID] = !m.expanded[source.ID]
+	switch selected.kind {
+	case sourceRow:
+		source := m.catalog.Sources[selected.sourceIndex]
+		m.expanded[source.ID] = !m.expanded[source.ID]
+	case tagRow:
+		key := tagExpandKey(selected)
+		m.expanded[key] = !m.expanded[key]
+	default:
+		return
+	}
 	m.clampCursor()
 }
 
@@ -1095,15 +1202,25 @@ func (m *Model) toggleSkillSelection() {
 		m.status = m.translator.Text(i18n.NoMatchingSkills)
 		return
 	}
-	source := m.catalog.Sources[selected.sourceIndex]
-	client := m.currentClient()
+	clientID := m.currentClient()
 	var skills []catalog.Skill
 	enable := false
-	if selected.kind == sourceRow {
-		compatible := compatibleSkills(source.Skills, client)
+	archivedSourceID := ""
+	if selected.kind == sourceRow || selected.kind == tagRow {
+		var groupSkills []catalog.Skill
+		if selected.kind == sourceRow {
+			source := m.catalog.Sources[selected.sourceIndex]
+			if source.IsArchived() {
+				archivedSourceID = source.ID
+			}
+			groupSkills = source.Skills
+		} else {
+			groupSkills = m.tagGroupSkills(selected)
+		}
+		compatible := compatibleSkills(groupSkills, clientID)
 		staleIncompatibleLink := false
-		for _, skill := range source.Skills {
-			state, err := m.skillState(skill, client)
+		for _, skill := range groupSkills {
+			state, err := m.skillState(skill, clientID)
 			if err != nil {
 				m.err = err
 				m.status = m.translator.Text(i18n.InspectProjectFailed)
@@ -1114,56 +1231,89 @@ func (m *Model) toggleSkillSelection() {
 			}
 		}
 		if staleIncompatibleLink {
-			skills = source.Skills
+			skills = groupSkills
 		} else {
 			if len(compatible) == 0 {
-				m.status = m.translator.Text(i18n.NoCompatibleSkills, client)
+				m.status = m.translator.Text(i18n.NoCompatibleSkills, clientID)
 				return
 			}
-			skills = compatible
+			enableCandidates := make([]catalog.Skill, 0, len(compatible))
+			hasGlobal := false
+			hasProjected := false
 			for _, skill := range compatible {
-				state, err := m.skillState(skill, client)
+				state, err := m.skillState(skill, clientID)
 				if err != nil {
 					m.err = err
 					m.status = m.translator.Text(i18n.InspectProjectFailed)
 					return
 				}
+				if projectedInScope(state) {
+					hasProjected = true
+				}
+				locked := m.skillScope == projection.ScopeProject && (state == projection.StateGlobal || state == projection.StateDuplicate || m.peerGloballyLocked(clientID, func(peer client.ID) projection.State {
+					peerState, _ := m.skillState(skill, peer)
+					return peerState
+				}))
+				if locked {
+					hasGlobal = true
+					continue
+				}
+				enableCandidates = append(enableCandidates, skill)
 				if !projectedInScope(state) {
 					enable = true
-					break
 				}
 			}
-			if !enable {
-				skills = source.Skills
+			if enable {
+				skills = enableCandidates
+			} else if !hasProjected && hasGlobal {
+				// All compatible skills in this group are already active globally.
+				enable = true
+				skills = compatible
+			} else {
+				skills = groupSkills
 			}
 		}
 	} else {
+		source := m.catalog.Sources[selected.sourceIndex]
+		if source.IsArchived() {
+			archivedSourceID = source.ID
+		}
 		skill := source.Skills[selected.skillIndex]
-		state, err := m.skillState(skill, client)
+		state, err := m.skillState(skill, clientID)
 		if err != nil {
 			m.err = err
 			m.status = m.translator.Text(i18n.InspectProjectFailed)
 			return
 		}
-		if !skill.Supports(client) && state != projection.StateIncompatibleEnabled {
+		if !skill.Supports(clientID) && state != projection.StateIncompatibleEnabled {
 			reason := skill.CompatibilityReason
 			if reason == "" {
 				reason = m.translator.Text(i18n.CatalogCompatibility)
 			}
-			m.err = errors.New(m.translator.Text(i18n.UnavailableForClient, skill.ID, client, reason))
+			m.err = errors.New(m.translator.Text(i18n.UnavailableForClient, skill.ID, clientID, reason))
 			m.status = m.translator.Text(i18n.IncompatibleSkill)
 			return
 		}
 		skills = []catalog.Skill{skill}
 		enable = !projectedInScope(state) && state != projection.StateIncompatibleEnabled
 	}
-	if source.IsArchived() && enable {
-		m.err = errors.New(m.translator.Text(i18n.ArchiveReferenceError, source.ID))
+	if archivedSourceID != "" && enable {
+		m.err = errors.New(m.translator.Text(i18n.ArchiveReferenceError, archivedSourceID))
 		m.status = m.translator.Text(i18n.ArchiveCannotEnable)
 		return
 	}
-	err := m.projection.SetEnabledAt(skills, client, enable, m.skillScope)
-	m.refreshSkillStates(skills, []catalog.Client{client})
+	statusCount := len(skills)
+	if !enable {
+		statusCount = 0
+		for _, skill := range skills {
+			state, stateErr := m.skillState(skill, clientID)
+			if stateErr == nil && (projectedInScope(state) || state == projection.StateStale || state == projection.StateIncompatibleEnabled) {
+				statusCount++
+			}
+		}
+	}
+	err := m.projection.SetEnabledAt(skills, clientID, enable, m.skillScope)
+	m.refreshSkillStates(skills, []catalog.Client{clientID})
 	m.refreshPluginStates()
 	if err != nil {
 		m.err = err
@@ -1175,7 +1325,7 @@ func (m *Model) toggleSkillSelection() {
 	if enable {
 		resultKey = i18n.EnabledSkills
 	}
-	m.status = m.translator.Text(resultKey, len(skills), client)
+	m.status = m.translator.Text(resultKey, statusCount, clientID)
 }
 
 // projectedInScope reports whether state is a compatible projection in the
@@ -1210,7 +1360,7 @@ func (m Model) peerGloballyLocked(clientID client.ID, peerState func(client.ID) 
 		if other.ID == clientID || otherProjectKey != targetDir {
 			continue
 		}
-		if peerState(other.ID) == projection.StateGlobal {
+		if state := peerState(other.ID); state == projection.StateGlobal || state == projection.StateDuplicate {
 			return true
 		}
 	}
@@ -1243,11 +1393,30 @@ func (m *Model) toggleAllClients() {
 		return
 	}
 
-	source := m.catalog.Sources[selected.sourceIndex]
-	skills := source.Skills
-	sourceSelection := selected.kind == sourceRow
-	if !sourceSelection {
+	var skills []catalog.Skill
+	var groupLabel string
+	archivedSourceID := ""
+	switch selected.kind {
+	case sourceRow:
+		source := m.catalog.Sources[selected.sourceIndex]
+		skills = source.Skills
+		groupLabel = source.ID
+		if source.IsArchived() {
+			archivedSourceID = source.ID
+		}
+	case tagRow:
+		skills = m.tagGroupSkills(selected)
+		groupLabel = selected.tagName
+		if selected.untagged {
+			groupLabel = m.translator.Text(i18n.UntaggedGroupLabel)
+		}
+	default:
+		source := m.catalog.Sources[selected.sourceIndex]
 		skills = []catalog.Skill{source.Skills[selected.skillIndex]}
+		groupLabel = source.ID
+		if source.IsArchived() {
+			archivedSourceID = source.ID
+		}
 	}
 	clients := m.clientsForTab()
 	type stateKey struct {
@@ -1290,7 +1459,7 @@ func (m *Model) toggleAllClients() {
 				continue
 			}
 			compatibleCount++
-			if state == projection.StateGlobal || peerLocked(clientID) {
+			if m.skillScope == projection.ScopeProject && (state == projection.StateGlobal || state == projection.StateDuplicate || peerLocked(clientID)) {
 				hasGlobal = true
 				continue
 			}
@@ -1306,11 +1475,11 @@ func (m *Model) toggleAllClients() {
 		enable = true
 	}
 	if compatibleCount == 0 && !hasManagedProjection {
-		m.status = m.translator.Text(i18n.NoCompatibleClients, source.ID)
+		m.status = m.translator.Text(i18n.NoCompatibleClients, groupLabel)
 		return
 	}
-	if source.IsArchived() && enable {
-		m.err = errors.New(m.translator.Text(i18n.ArchiveReferenceError, source.ID))
+	if archivedSourceID != "" && enable {
+		m.err = errors.New(m.translator.Text(i18n.ArchiveReferenceError, archivedSourceID))
 		m.status = m.translator.Text(i18n.ArchiveCannotEnable)
 		return
 	}
@@ -1323,9 +1492,9 @@ func (m *Model) toggleAllClients() {
 			state := states[stateKey{skill: skillIndex, client: clientID}]
 			if enable {
 				if skill.Supports(clientID) {
-					locked := state == projection.StateGlobal || m.peerGloballyLocked(clientID, func(peer client.ID) projection.State {
+					locked := m.skillScope == projection.ScopeProject && (state == projection.StateGlobal || state == projection.StateDuplicate || m.peerGloballyLocked(clientID, func(peer client.ID) projection.State {
 						return states[stateKey{skill: skillIndex, client: peer}]
-					})
+					}))
 					if !hasEnableTarget || !locked {
 						toEnable = append(toEnable, skill)
 					}
@@ -1353,13 +1522,27 @@ func (m *Model) toggleAllClients() {
 		m.status = m.translator.Text(i18n.NoChangesApplied)
 		return
 	}
+	toggledCount := 0
+	for _, operation := range operations {
+		if operation.Enabled == enable {
+			toggledCount += len(operation.Skills)
+		}
+	}
 	m.err = nil
-	if sourceSelection {
+	switch selected.kind {
+	case sourceRow:
 		resultKey := i18n.DisabledSourceAllClients
 		if enable {
 			resultKey = i18n.EnabledSourceAllClients
 		}
-		m.status = m.translator.Text(resultKey, source.ID, compatibleCount)
+		m.status = m.translator.Text(resultKey, groupLabel, toggledCount)
+		return
+	case tagRow:
+		resultKey := i18n.DisabledTagAllClients
+		if enable {
+			resultKey = i18n.EnabledTagAllClients
+		}
+		m.status = m.translator.Text(resultKey, groupLabel, toggledCount)
 		return
 	}
 	skill := skills[0]
@@ -1367,7 +1550,7 @@ func (m *Model) toggleAllClients() {
 	if enable {
 		resultKey = i18n.EnabledSkillAllClients
 	}
-	m.status = m.translator.Text(resultKey, skill.Name, compatibleCount)
+	m.status = m.translator.Text(resultKey, skill.Name, toggledCount)
 }
 
 func mcpProjectedInScope(state mcp.State) bool {
@@ -2069,7 +2252,7 @@ func (m Model) startUpdate(all bool) (tea.Model, tea.Cmd) {
 		}
 	} else {
 		selected, ok := m.selectedRow()
-		if !ok {
+		if !ok || selected.kind == tagRow {
 			m.status = m.translator.Text(i18n.NoSourceSelected)
 			return m, nil
 		}
@@ -2372,6 +2555,9 @@ func (m Model) visibleRowCount() int {
 }
 
 func (m Model) rows() []row {
+	if m.showingTagGroups() {
+		return m.tagRows()
+	}
 	query := strings.ToLower(strings.TrimSpace(m.search.Value()))
 	rows := make([]row, 0)
 	for sourceIndex, source := range m.catalog.Sources {
@@ -2388,12 +2574,12 @@ func (m Model) rows() []row {
 			if !m.skillMatchesFilter(skill) {
 				continue
 			}
-			if query != "" && !containsFold(skill.ID+" "+skill.Name+" "+skill.Description, query) {
+			if query != "" && !skillMatchesQuery(skill, query) {
 				continue
 			}
 			matchingSkills = append(matchingSkills, skillIndex)
 		}
-		sourceMatchesQuery := query == "" || containsFold(source.ID, query)
+		sourceMatchesQuery := query == "" || sourceMatchesQueryText(source, query)
 		if !sourceMatchesQuery && len(matchingSkills) == 0 {
 			continue
 		}
@@ -2416,6 +2602,117 @@ func (m Model) rows() []row {
 		}
 	}
 	return rows
+}
+
+func (m Model) tagRows() []row {
+	query := strings.ToLower(strings.TrimSpace(m.search.Value()))
+	byID := make(map[string]skillLocation)
+	untagged := make([]skillLocation, 0)
+	for sourceIndex, source := range m.catalog.Sources {
+		if source.IsArchived() {
+			continue
+		}
+		for skillIndex, skill := range source.Skills {
+			loc := skillLocation{sourceIndex: sourceIndex, skillIndex: skillIndex, skill: skill}
+			byID[skill.ID] = loc
+			if len(skill.Tags) == 0 {
+				untagged = append(untagged, loc)
+			}
+		}
+	}
+
+	rows := make([]row, 0)
+	for _, tag := range m.catalog.Tags {
+		filterMatched := make([]skillLocation, 0, len(tag.Resolved))
+		matching := make([]skillLocation, 0, len(tag.Resolved))
+		for _, skill := range tag.Resolved {
+			loc, ok := byID[skill.ID]
+			if !ok {
+				continue
+			}
+			if !m.skillMatchesFilter(loc.skill) {
+				continue
+			}
+			filterMatched = append(filterMatched, loc)
+			if query != "" && !skillMatchesQuery(loc.skill, query) {
+				continue
+			}
+			matching = append(matching, loc)
+		}
+		if m.filter != filterAll && len(filterMatched) == 0 {
+			continue
+		}
+		tagMatchesQuery := query == "" || containsFold("#"+tag.Name+" "+tag.Name+" "+tag.Description, query)
+		if !tagMatchesQuery && len(matching) == 0 {
+			continue
+		}
+		header := row{kind: tagRow, sourceIndex: -1, skillIndex: -1, tagName: tag.Name}
+		rows = append(rows, header)
+		if m.expanded[tagExpandKey(header)] || query != "" {
+			visible := matching
+			if tagMatchesQuery && query != "" && len(visible) == 0 {
+				visible = filterMatched
+			}
+			for _, loc := range visible {
+				rows = append(rows, row{kind: skillRow, sourceIndex: loc.sourceIndex, skillIndex: loc.skillIndex, tagName: tag.Name})
+			}
+		}
+	}
+
+	matchingUntagged := make([]skillLocation, 0, len(untagged))
+	for _, loc := range untagged {
+		if !m.skillMatchesFilter(loc.skill) {
+			continue
+		}
+		if query != "" && !skillMatchesQuery(loc.skill, query) {
+			continue
+		}
+		matchingUntagged = append(matchingUntagged, loc)
+	}
+	untaggedLabel := m.translator.Text(i18n.UntaggedGroupLabel)
+	untaggedHeaderMatches := query == "" || containsFold(untaggedLabel+" untagged", query)
+	if (len(matchingUntagged) > 0) || (untaggedHeaderMatches && len(untagged) > 0 && m.filter == filterAll) {
+		header := row{kind: tagRow, sourceIndex: -1, skillIndex: -1, untagged: true}
+		rows = append(rows, header)
+		if m.expanded[tagExpandKey(header)] || query != "" {
+			visible := matchingUntagged
+			if untaggedHeaderMatches && query != "" && len(visible) == 0 {
+				for _, loc := range untagged {
+					if m.skillMatchesFilter(loc.skill) {
+						visible = append(visible, loc)
+					}
+				}
+			}
+			for _, loc := range visible {
+				rows = append(rows, row{kind: skillRow, sourceIndex: loc.sourceIndex, skillIndex: loc.skillIndex, untagged: true})
+			}
+		}
+	}
+	return rows
+}
+
+func skillMatchesQuery(skill catalog.Skill, lowerQuery string) bool {
+	if containsFold(skill.ID+" "+skill.Name+" "+skill.Description, lowerQuery) {
+		return true
+	}
+	for _, tag := range skill.Tags {
+		if containsFold("#"+tag+" "+tag, lowerQuery) {
+			return true
+		}
+	}
+	return false
+}
+
+func sourceMatchesQueryText(source catalog.Source, lowerQuery string) bool {
+	if containsFold(source.ID, lowerQuery) {
+		return true
+	}
+	for _, tag := range source.Tags {
+		if containsFold("#"+tag+" "+tag, lowerQuery) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m Model) sourceMatchesFilter(source catalog.Source) bool {

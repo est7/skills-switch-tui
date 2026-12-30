@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 
@@ -29,6 +30,7 @@ func newSkillsCommand(options *rootOptions) *cobra.Command {
 	command.AddCommand(newSkillCreateCommand(options))
 	command.AddCommand(newSkillDeleteCommand(options))
 	command.AddCommand(newSkillPruneCommand(options))
+	command.AddCommand(newSkillTagCommand(options))
 	return command
 }
 
@@ -282,9 +284,10 @@ func newSkillCreateCommand(options *rootOptions) *cobra.Command {
 }
 
 type localDeletion struct {
-	path    string
-	skills  []catalog.Skill
-	isGroup bool
+	path           string
+	skills         []catalog.Skill
+	isGroup        bool
+	prunedSourceID string
 }
 
 // resolveLocalDeletion maps a Skill or source id to a removable local target.
@@ -292,14 +295,18 @@ type localDeletion struct {
 // archived references are never removable.
 func resolveLocalDeletion(loaded catalog.Catalog, id string, translator i18n.Translator) (localDeletion, error) {
 	if skill, ok := loaded.Skill(id); ok {
-		source, _ := loaded.Source(skill.SourceID)
+		source, hasSource := loaded.Source(skill.SourceID)
 		if source.IsVendor() {
 			return localDeletion{}, errors.New(translator.Text(i18n.DeleteReadOnlySkill))
 		}
 		if source.IsArchived() {
 			return localDeletion{}, errors.New(translator.Text(i18n.DeleteArchivedUnsupported))
 		}
-		return localDeletion{path: skill.Path, skills: []catalog.Skill{skill}}, nil
+		prunedSourceID := ""
+		if hasSource && (len(source.Skills) <= 1 || filepath.Clean(skill.Path) == filepath.Clean(source.Path)) {
+			prunedSourceID = skill.SourceID
+		}
+		return localDeletion{path: skill.Path, skills: []catalog.Skill{skill}, prunedSourceID: prunedSourceID}, nil
 	}
 	if source, ok := loaded.Source(id); ok {
 		if source.IsVendor() {
@@ -308,7 +315,7 @@ func resolveLocalDeletion(loaded catalog.Catalog, id string, translator i18n.Tra
 		if source.IsArchived() {
 			return localDeletion{}, errors.New(translator.Text(i18n.DeleteArchivedUnsupported))
 		}
-		return localDeletion{path: source.Path, skills: source.Skills, isGroup: true}, nil
+		return localDeletion{path: source.Path, skills: source.Skills, isGroup: true, prunedSourceID: source.ID}, nil
 	}
 	return localDeletion{}, errors.New(translator.Text(i18n.DeleteUnknownTarget, id))
 }
@@ -350,6 +357,16 @@ func newSkillDeleteCommand(options *rootOptions) *cobra.Command {
 			})
 			if err != nil {
 				return err
+			}
+			var prunedSources, prunedSkills []string
+			if plan.prunedSourceID != "" {
+				prunedSources = []string{plan.prunedSourceID}
+			}
+			if !plan.isGroup {
+				prunedSkills = []string{id}
+			}
+			if tagErr := catalog.CleanupTagReferences(runtime.catalog.Root, prunedSources, prunedSkills); tagErr != nil {
+				warnings = append(warnings, fmt.Sprintf("cleanup tag references: %v", tagErr))
 			}
 			if outputJSON {
 				return writeJSON(command, skillDeleteOutput{ID: id, Group: plan.isGroup, Path: plan.path, Warnings: warnings})

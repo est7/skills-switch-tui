@@ -14,6 +14,8 @@ type keyMap struct {
 	Expand    key.Binding
 	Search    key.Binding
 	Filter    key.Binding
+	GroupMode key.Binding
+	EditTags  key.Binding
 	Update    key.Binding
 	UpdateAll key.Binding
 	Build     key.Binding
@@ -37,6 +39,8 @@ func defaultKeyMap(translator i18n.Translator) keyMap {
 		Expand:    key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", translator.Text(i18n.HelpExpand))),
 		Search:    key.NewBinding(key.WithKeys("/"), key.WithHelp("/", translator.Text(i18n.HelpSearch))),
 		Filter:    key.NewBinding(key.WithKeys("f"), key.WithHelp("f", translator.Text(i18n.HelpFilter))),
+		GroupMode: key.NewBinding(key.WithKeys("g"), key.WithHelp("g", translator.Text(i18n.HelpGroupMode))),
+		EditTags:  key.NewBinding(key.WithKeys("t"), key.WithHelp("t", translator.Text(i18n.HelpEditTags))),
 		Update:    key.NewBinding(key.WithKeys("u"), key.WithHelp("u", translator.Text(i18n.HelpUpdate))),
 		UpdateAll: key.NewBinding(key.WithKeys("U"), key.WithHelp("U", translator.Text(i18n.HelpUpdateAll))),
 		Build:     key.NewBinding(key.WithKeys("b"), key.WithHelp("b", translator.Text(i18n.HelpBuild))),
@@ -52,17 +56,19 @@ func defaultKeyMap(translator i18n.Translator) keyMap {
 	keys.Build.SetEnabled(false)
 	keys.Scope.SetEnabled(true)
 	keys.Discover.SetEnabled(true)
+	keys.GroupMode.SetEnabled(true)
+	keys.EditTags.SetEnabled(true)
 	return keys
 }
 
 func (k keyMap) ShortHelp() []key.Binding {
-	return []key.Binding{k.Toggle, k.ToggleAll, k.Build, k.Scope, k.Navigate, k.Client, k.Resource, k.Search, k.Help, k.Quit}
+	return []key.Binding{k.Toggle, k.ToggleAll, k.GroupMode, k.EditTags, k.Build, k.Scope, k.Navigate, k.Client, k.Resource, k.Search, k.Help, k.Quit}
 }
 
 func (k keyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Navigate, k.Resource, k.Client, k.Toggle, k.ToggleAll, k.Expand},
-		{k.Search, k.Filter, k.Update, k.UpdateAll, k.Build, k.Scope, k.Delete, k.Add, k.Discover, k.Errors, k.Language},
+		{k.Search, k.Filter, k.GroupMode, k.EditTags, k.Update, k.UpdateAll, k.Build, k.Scope, k.Delete, k.Add, k.Discover, k.Errors, k.Language},
 		{k.Help, k.Quit},
 	}
 }

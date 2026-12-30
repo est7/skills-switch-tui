@@ -46,10 +46,21 @@ type Skill struct {
 	Targets             map[Client]bool
 	CompatibilityReason string
 	MetadataIssue       string
+	Tags                []string
 }
 
 func (s Skill) Supports(client Client) bool {
 	return s.Targets[client]
+}
+
+func (s Skill) HasTag(tag string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(tag))
+	for _, candidate := range s.Tags {
+		if candidate == normalized {
+			return true
+		}
+	}
+	return false
 }
 
 type Source struct {
@@ -63,6 +74,7 @@ type Source struct {
 	DiscoveryPriority []DiscoveryStrategy
 	DiscoveryStrategy DiscoveryStrategy
 	Skills            []Skill
+	Tags              []string
 	Availability      SourceAvailability
 	// AvailabilityDetail carries why a source is unavailable when the availability
 	// value alone does not say. Empty for SourceAvailable.
@@ -102,10 +114,12 @@ func (s Source) IsVendor() bool {
 }
 
 type Catalog struct {
-	Root    string
-	Sources []Source
-	Clients client.Registry
-	byID    map[string]Skill
+	Root       string
+	Sources    []Source
+	Tags       []Tag
+	Clients    client.Registry
+	byID       map[string]Skill
+	tagsByName map[string]Tag
 }
 
 func (c Catalog) Skill(id string) (Skill, bool) {
@@ -127,6 +141,14 @@ type configFile struct {
 	Defaults  targetConfig              `yaml:"defaults,omitempty"`
 	Sources   map[string]sourceConfig   `yaml:"sources,omitempty"`
 	Overrides map[string]overrideConfig `yaml:"overrides,omitempty"`
+	Tags      map[string]tagConfig      `yaml:"tags,omitempty"`
+}
+
+type tagConfig struct {
+	Description string   `yaml:"description,omitempty"`
+	Sources     []string `yaml:"sources,omitempty"`
+	Skills      []string `yaml:"skills,omitempty"`
+	Exclude     []string `yaml:"exclude,omitempty"`
 }
 
 type sourceConfig struct {
@@ -294,6 +316,7 @@ func unregisterSourceLocked(root, id string) error {
 			return fmt.Errorf("source policy does not exist: %s", id)
 		}
 		delete(config.Sources, id)
+		pruneTagsInConfig(config.Tags, []string{id}, nil)
 		return nil
 	})
 }
@@ -369,6 +392,7 @@ func renameSourceLocked(root, oldID, newID string) error {
 		for _, override := range renamed {
 			config.Overrides[override.to] = override.config
 		}
+		renameSourceTags(config.Tags, oldID, newID)
 		return nil
 	})
 }
@@ -610,7 +634,15 @@ func Load(root string, clients client.Registry) (Catalog, error) {
 		}
 	}
 
-	return Catalog{Root: absRoot, Sources: sources, Clients: clients, byID: byID}, nil
+	tags, tagsByName := resolveTags(sources, byID, config.Tags)
+	return Catalog{
+		Root:       absRoot,
+		Sources:    sources,
+		Tags:       tags,
+		Clients:    clients,
+		byID:       byID,
+		tagsByName: tagsByName,
+	}, nil
 }
 
 func discoverLocalSources(root string, defaults map[Client]bool, overrides map[string]overrideConfig, clients client.Registry) ([]Source, error) {
@@ -1017,6 +1049,11 @@ func loadConfig(path string) (configFile, error) {
 	}
 	if config.Version != 1 {
 		return configFile{}, fmt.Errorf("unsupported catalog version: %d", config.Version)
+	}
+	for name := range config.Tags {
+		if !tagNamePattern.MatchString(name) {
+			return configFile{}, fmt.Errorf("invalid tag name %q in catalog config", name)
+		}
 	}
 	return config, nil
 }

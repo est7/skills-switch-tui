@@ -37,6 +37,7 @@ Use `skills-switch` as the only mutation boundary. Let it preserve unmanaged pro
 
    ```bash
    skills-switch source list --json
+   skills-switch skills tag list --json
    skills-switch --project "$PROJECT" skills list --json
    skills-switch --project "$PROJECT" mcp list --json
    skills-switch mcp list --scope global --json
@@ -175,15 +176,49 @@ skills-switch --project "$PROJECT" skills disable <skill-id> \
   --client <client-1> --client <client-2>
 ```
 
-Operate on a whole source when requested:
+Operate on a whole source or domain tag group when requested:
 
 ```bash
 skills-switch --project "$PROJECT" skills disable \
   --source <source-id> \
   --client <client-1> --client <client-2>
+
+skills-switch --project "$PROJECT" skills enable \
+  --tag <tag> \
+  --client <client-1> --client <client-2>
 ```
 
 Use `skills enable` with the same argument shape to re-enable it. If the user says “this project” without naming a client, target all currently registered compatible clients in one command.
+
+## Group Skills by Domain Tag for Agent Routing
+
+Tags live under `tags:` in `~/.agents/resources/skills/catalog.yaml` and group Skills across local and vendor sources (`description`, `sources`, `skills`, `exclude`) so a user or agent can activate an entire domain pool (for example `ui`, `android`, `writing`, `video-edit`) during a work phase and turn it back off afterward.
+
+```bash
+# discover domain tag groups (with descriptions and resolved Skill IDs)
+skills-switch skills tag list --json
+skills-switch skills tag show <tag> --json
+
+# filter catalog Skills by one or more tags (AND intersection)
+skills-switch --project "$PROJECT" skills list --tag <tag> --json
+
+# create or update a tag group
+skills-switch skills tag add <tag> \
+  --description "UI polish and visual design skills" \
+  --source vendor-shared/emilkowalski/skills \
+  --skill local-shared/design-sketch/design-sketch \
+  --exclude vendor-shared/emilkowalski/skills/skills/write-swift --json
+
+# remove members (removing an inherited Skill records it in exclude) or delete the whole tag
+skills-switch skills tag remove <tag> --skill <skill-id> --json
+skills-switch skills tag remove <tag> --all --json
+
+# project an entire domain tag pool for the current project, then retire it when done
+skills-switch --project "$PROJECT" skills enable --tag <tag> --client codex --client claude --json
+skills-switch --project "$PROJECT" skills disable --tag <tag> --client codex --client claude --json
+```
+
+When enabling a tag at `--scope project`, Skills that are already active globally (`global` or peer-locked) are skipped automatically and reported in `skippedGlobal` instead of failing the batch. Disabling a tag at `--scope project` removes only project projections and leaves global Skills untouched. `source migrate` rewrites tag references automatically, `skills delete` and `source remove` prune deleted references, and `doctor` flags dangling tag references.
 
 ## Manage Project and User-global MCP Servers
 

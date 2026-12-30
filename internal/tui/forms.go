@@ -24,19 +24,25 @@ const (
 	formCreateSkill
 	formAddMCP
 	formAddMCPName
+	formEditTags
 )
 
 // activeForm is the huh dialog currently overlaying the table. Its field
 // pointers are bound into the huh form so completed values land here.
 type activeForm struct {
-	kind    formKind
-	form    *huh.Form
-	choice  string
-	url     string
-	name    string
-	desc    string
-	json    string
-	servers []mcp.Server
+	kind          formKind
+	form          *huh.Form
+	choice        string
+	url           string
+	name          string
+	desc          string
+	json          string
+	servers       []mcp.Server
+	tagTargetID   string
+	tagTargetName string
+	tagIsSource   bool
+	selectedTags  []string
+	newTags       string
 }
 
 // addFinishedMsg reports the result of an asynchronous vendor source add.
@@ -252,8 +258,112 @@ func (m Model) completeForm() (tea.Model, tea.Cmd) {
 		return m.commitMCPJSON(active.json)
 	case formAddMCPName:
 		return m.commitMCPNamed(active.servers, active.name)
+	case formEditTags:
+		return m.commitEditTags(active)
 	}
 	m.active = nil
+	return m, nil
+}
+
+func (m Model) startEditTags() (tea.Model, tea.Cmd) {
+	if m.tab != tabSkills || m.operationInFlight() {
+		return m, nil
+	}
+	selected, ok := m.selectedRow()
+	if !ok || selected.kind == tagRow {
+		m.status = m.translator.Text(i18n.TagEditUnavailable)
+		return m, nil
+	}
+	source := m.catalog.Sources[selected.sourceIndex]
+	if source.IsArchived() {
+		m.status = m.translator.Text(i18n.TagEditArchivedUnsupported)
+		return m, nil
+	}
+	active := &activeForm{kind: formEditTags}
+	if selected.kind == sourceRow {
+		active.tagIsSource = true
+		active.tagTargetID = source.ID
+		active.tagTargetName = sourceDisplayName(source)
+		active.selectedTags = append([]string(nil), source.Tags...)
+	} else {
+		skill := source.Skills[selected.skillIndex]
+		active.tagTargetID = skill.ID
+		active.tagTargetName = skill.Name
+		active.selectedTags = append([]string(nil), skill.Tags...)
+	}
+	fields := make([]huh.Field, 0, 2)
+	existingNames := m.catalog.TagNames()
+	if len(existingNames) > 0 {
+		options := make([]huh.Option[string], 0, len(existingNames))
+		for _, tagName := range existingNames {
+			options = append(options, huh.NewOption("#"+tagName, tagName))
+		}
+		fields = append(fields, huh.NewMultiSelect[string]().
+			Title(m.translator.Text(i18n.TagEditSelectTitle, active.tagTargetName)).
+			Options(options...).
+			Value(&active.selectedTags))
+	}
+	newTitle := m.translator.Text(i18n.TagEditNewTitle)
+	if len(existingNames) == 0 {
+		newTitle = m.translator.Text(i18n.TagEditSelectTitle, active.tagTargetName)
+	}
+	fields = append(fields, huh.NewInput().
+		Title(newTitle).
+		Placeholder(m.translator.Text(i18n.TagEditNewPlaceholder)).
+		Value(&active.newTags).
+		Validate(func(value string) error {
+			_, err := parseTagInputList(value)
+			return err
+		}))
+	return m.startForm(active, huh.NewForm(huh.NewGroup(fields...)))
+}
+
+func parseTagInputList(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	tags := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), "#"))
+		if trimmed == "" {
+			continue
+		}
+		normalized, err := catalog.NormalizeTagName(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		tags = append(tags, normalized)
+	}
+	return tags, nil
+}
+
+func (m Model) commitEditTags(active *activeForm) (tea.Model, tea.Cmd) {
+	m.active = nil
+	extra, err := parseTagInputList(active.newTags)
+	if err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return m, nil
+	}
+	desired := append(append([]string(nil), active.selectedTags...), extra...)
+	if active.tagIsSource {
+		err = catalog.SetSourceTags(m.catalog.Root, m.catalog.Clients, active.tagTargetID, desired)
+	} else {
+		err = catalog.SetSkillTags(m.catalog.Root, m.catalog.Clients, active.tagTargetID, desired)
+	}
+	if err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.NoChangesApplied)
+		return m, nil
+	}
+	if err := m.reloadCatalog(); err != nil {
+		m.err = err
+		m.status = m.translator.Text(i18n.UpdateReloadFailed)
+		return m, nil
+	}
+	m.err = nil
+	m.status = m.translator.Text(i18n.TagsSaved, active.tagTargetName)
 	return m, nil
 }
 

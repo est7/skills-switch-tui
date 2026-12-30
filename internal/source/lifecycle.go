@@ -204,5 +204,8 @@ func (l Lifecycle) Remove(ctx context.Context, source catalog.Source) error {
 		}
 		return err
 	}
+	if err := catalog.CleanupTagReferences(l.Manager.SkillsRoot, []string{source.ID}, nil); err != nil {
+		return fmt.Errorf("cleanup tag references for %s: %w", source.ID, err)
+	}
 	return nil
 }

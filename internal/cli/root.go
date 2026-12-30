@@ -135,6 +135,7 @@ func newListCommand(options *rootOptions) *cobra.Command {
 	var outputJSON bool
 	var includeArchive bool
 	var rawScope string
+	var filterTags []string
 	command := &cobra.Command{
 		Use:   "list",
 		Short: "List catalog skills and their current project state",
@@ -148,7 +149,15 @@ func newListCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, err := buildListOutput(runtime, includeArchive, scope)
+			normalizedTags := make([]string, 0, len(filterTags))
+			for _, rawTag := range filterTags {
+				tag, ok := runtime.catalog.Tag(rawTag)
+				if !ok {
+					return errors.New(runtime.translator.Text(i18n.UnknownTag, rawTag))
+				}
+				normalizedTags = append(normalizedTags, tag.Name)
+			}
+			result, err := buildListOutput(runtime, includeArchive, scope, normalizedTags)
 			if err != nil {
 				return err
 			}
@@ -158,14 +167,25 @@ func newListCommand(options *rootOptions) *cobra.Command {
 				return encoder.Encode(result)
 			}
 			skillClients := skillClientIDs(runtime.catalog.Clients, scope)
+			showTags := len(runtime.catalog.Tags) > 0
 			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
 			fmt.Fprintf(writer, "%s\t%s", runtime.translator.Text(i18n.SkillHeader), runtime.translator.Text(i18n.SourceHeader))
+			if showTags {
+				fmt.Fprintf(writer, "\t%s", runtime.translator.Text(i18n.TagsHeader))
+			}
 			for _, client := range skillClients {
 				fmt.Fprintf(writer, "\t%s", strings.ToUpper(string(client)))
 			}
 			fmt.Fprintln(writer)
 			for _, skill := range result.Skills {
 				fmt.Fprintf(writer, "%s\t%s", skill.ID, skill.Source)
+				if showTags {
+					tagsCell := "-"
+					if len(skill.Tags) > 0 {
+						tagsCell = strings.Join(skill.Tags, ",")
+					}
+					fmt.Fprintf(writer, "\t%s", tagsCell)
+				}
 				for _, client := range skillClients {
 					fmt.Fprintf(writer, "\t%s", skill.Clients[string(client)])
 				}
@@ -177,18 +197,20 @@ func newListCommand(options *rootOptions) *cobra.Command {
 	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	command.Flags().BoolVar(&includeArchive, "archive", false, "include archived sources")
 	command.Flags().StringVar(&rawScope, "scope", string(projection.ScopeProject), "projection scope: project or global")
+	command.Flags().StringSliceVar(&filterTags, "tag", nil, "filter by tag (repeatable; all specified tags must match)")
 	return command
 }
 
 func newEnableCommand(options *rootOptions, enabled bool) *cobra.Command {
 	verb := "enable"
-	short := "Enable a skill or source for the current project"
+	short := "Enable a skill, source, or tag in one projection scope"
 	if !enabled {
 		verb = "disable"
-		short = "Disable a skill or source for the current project"
+		short = "Disable a skill, source, or tag in one projection scope"
 	}
 	var clients []string
 	var sourceID string
+	var tagName string
 	var rawScope string
 	var outputJSON bool
 	command := &cobra.Command{
@@ -200,7 +222,17 @@ func newEnableCommand(options *rootOptions, enabled bool) *cobra.Command {
 			if scopeErr != nil {
 				return scopeErr
 			}
-			if (len(args) == 0) == (sourceID == "") {
+			selectorCount := 0
+			if len(args) > 0 {
+				selectorCount++
+			}
+			if sourceID != "" {
+				selectorCount++
+			}
+			if tagName != "" {
+				selectorCount++
+			}
+			if selectorCount != 1 {
 				translator, translatorErr := i18n.FromEnvironment(options.language)
 				if translatorErr != nil {
 					return translatorErr
@@ -219,50 +251,102 @@ func newEnableCommand(options *rootOptions, enabled bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			skills, err := selectedSkills(runtime.catalog, args, sourceID, parsedClients, enabled, runtime.translator)
+			skills, err := selectedSkills(runtime.catalog, args, sourceID, tagName, parsedClients, enabled, runtime.translator)
 			if err != nil {
 				return err
 			}
 			operations := make([]projection.Operation, 0, len(parsedClients))
-			for _, client := range parsedClients {
+			skippedGlobal := make([]skillToggleClient, 0)
+			appliedUnique := make(map[string]bool)
+			skippedUnique := make(map[string]bool)
+			for _, clientID := range parsedClients {
 				clientSkills := skills
-				if sourceID != "" && enabled {
-					clientSkills = compatibleSkills(skills, client)
+				if (sourceID != "" || tagName != "") && enabled {
+					clientSkills = compatibleSkills(skills, clientID)
 					if len(clientSkills) == 0 {
-						return errors.New(runtime.translator.Text(i18n.SourceNoCompatibleSkills, sourceID, client))
+						if tagName != "" {
+							return errors.New(runtime.translator.Text(i18n.TagNoCompatibleSkills, tagName, clientID))
+						}
+						return errors.New(runtime.translator.Text(i18n.SourceNoCompatibleSkills, sourceID, clientID))
 					}
 				}
-				operations = append(operations, projection.Operation{Skills: clientSkills, Client: client, Enabled: enabled, Scope: scope})
+				if tagName != "" && scope == projection.ScopeProject {
+					filtered := make([]catalog.Skill, 0, len(clientSkills))
+					skippedIDs := make([]string, 0)
+					for _, skill := range clientSkills {
+						state, stateErr := runtime.projection.StateAt(skill, clientID, projection.ScopeProject)
+						if stateErr != nil {
+							return stateErr
+						}
+						peerLocked, peerErr := runtime.projection.PeerGloballyLocked(skill, clientID)
+						if peerErr != nil {
+							return peerErr
+						}
+						if enabled {
+							if state == projection.StateGlobal || state == projection.StateDuplicate || peerLocked {
+								skippedIDs = append(skippedIDs, skill.ID)
+								skippedUnique[skill.ID] = true
+								continue
+							}
+						} else if state == projection.StateGlobal || (state == projection.StateDisabled && peerLocked) {
+							continue
+						}
+						filtered = append(filtered, skill)
+					}
+					if len(skippedIDs) > 0 {
+						skippedGlobal = append(skippedGlobal, skillToggleClient{Client: string(clientID), Skills: skippedIDs})
+					}
+					clientSkills = filtered
+				}
+				for _, skill := range clientSkills {
+					appliedUnique[skill.ID] = true
+				}
+				if len(clientSkills) > 0 {
+					operations = append(operations, projection.Operation{Skills: clientSkills, Client: clientID, Enabled: enabled, Scope: scope})
+				}
 			}
-			if err := runtime.projection.Apply(operations); err != nil {
-				return err
+			if len(operations) > 0 {
+				if err := runtime.projection.Apply(operations); err != nil {
+					return err
+				}
 			}
 			if outputJSON {
-				return writeJSON(command, buildSkillToggleOutput(verb, scope, operations))
+				out := buildSkillToggleOutput(verb, scope, operations)
+				out.SkippedGlobal = skippedGlobal
+				return writeJSON(command, out)
 			}
 			resultKey := i18n.EnabledResult
 			if !enabled {
 				resultKey = i18n.DisabledResult
 			}
 			clientNames := make([]string, 0, len(parsedClients))
-			for _, client := range parsedClients {
-				clientNames = append(clientNames, string(client))
+			for _, clientID := range parsedClients {
+				clientNames = append(clientNames, string(clientID))
 			}
-			fmt.Fprint(command.OutOrStdout(), runtime.translator.Text(resultKey, len(skills), strings.Join(clientNames, ",")))
+			count := len(skills)
+			if tagName != "" && scope == projection.ScopeProject {
+				count = len(appliedUnique)
+			}
+			fmt.Fprint(command.OutOrStdout(), runtime.translator.Text(resultKey, count, strings.Join(clientNames, ",")))
+			if len(skippedUnique) > 0 {
+				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.TagSkippedGlobalNote, len(skippedUnique)))
+			}
 			return nil
 		},
 	}
 	command.Flags().StringSliceVar(&clients, "client", nil, "registered target client (repeatable)")
 	command.Flags().StringVar(&sourceID, "source", "", "operate on every compatible skill in a source")
+	command.Flags().StringVar(&tagName, "tag", "", "operate on every compatible skill in a tag group")
 	command.Flags().StringVar(&rawScope, "scope", string(projection.ScopeProject), "projection scope: project or global")
 	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
 type skillToggleOutput struct {
-	Action  string              `json:"action"`
-	Scope   string              `json:"scope"`
-	Applied []skillToggleClient `json:"applied"`
+	Action        string              `json:"action"`
+	Scope         string              `json:"scope"`
+	Applied       []skillToggleClient `json:"applied"`
+	SkippedGlobal []skillToggleClient `json:"skippedGlobal,omitempty"`
 }
 
 type skillToggleClient struct {
@@ -315,22 +399,27 @@ type skillView struct {
 	Name        string            `json:"name"`
 	Source      string            `json:"source"`
 	Description string            `json:"description,omitempty"`
+	Tags        []string          `json:"tags,omitempty"`
 	Clients     map[string]string `json:"clients"`
 }
 
-func buildListOutput(runtime runtime, includeArchive bool, scope projection.Scope) (listOutput, error) {
-	result := listOutput{Project: runtime.projectRoot, Scope: string(scope)}
+func buildListOutput(runtime runtime, includeArchive bool, scope projection.Scope, filterTags []string) (listOutput, error) {
+	result := listOutput{Project: runtime.projectRoot, Scope: string(scope), Skills: make([]skillView, 0)}
 	skillClients := skillClientIDs(runtime.catalog.Clients, scope)
 	for _, source := range runtime.catalog.Sources {
 		if source.IsArchived() && !includeArchive {
 			continue
 		}
 		for _, skill := range source.Skills {
+			if !skillMatchesAllTags(skill, filterTags) {
+				continue
+			}
 			view := skillView{
 				ID:          skill.ID,
 				Name:        skill.Name,
 				Source:      skill.SourceID,
 				Description: skill.Description,
+				Tags:        append([]string(nil), skill.Tags...),
 				Clients:     make(map[string]string, len(skillClients)),
 			}
 			for _, client := range skillClients {
@@ -345,6 +434,15 @@ func buildListOutput(runtime runtime, includeArchive bool, scope projection.Scop
 	}
 	sort.Slice(result.Skills, func(i, j int) bool { return result.Skills[i].ID < result.Skills[j].ID })
 	return result, nil
+}
+
+func skillMatchesAllTags(skill catalog.Skill, tags []string) bool {
+	for _, tag := range tags {
+		if !skill.HasTag(tag) {
+			return false
+		}
+	}
+	return true
 }
 
 func skillClientIDs(registry client.Registry, scope projection.Scope) []client.ID {
@@ -739,6 +837,9 @@ func localizeSkillsCommands(command *cobra.Command, translator i18n.Translator) 
 		case "list":
 			child.Short = translator.Text(i18n.ListShort)
 			localizeOutputFlags(child, translator)
+			if flag := child.Flags().Lookup("tag"); flag != nil {
+				flag.Usage = translator.Text(i18n.TagFilterFlag)
+			}
 		case "discover":
 			child.Short = translator.Text(i18n.SkillsDiscoverShort)
 			localizeOutputFlags(child, translator)
@@ -777,6 +878,8 @@ func localizeSkillsCommands(command *cobra.Command, translator i18n.Translator) 
 		case "prune":
 			child.Short = translator.Text(i18n.SkillsPruneShort)
 			localizeOutputFlags(child, translator)
+		case "tag":
+			localizeSkillTagCommands(child, translator)
 		}
 	}
 }
@@ -986,9 +1089,29 @@ func localizeToggleFlags(command *cobra.Command, translator i18n.Translator) {
 	if flag := command.Flags().Lookup("source"); flag != nil {
 		flag.Usage = translator.Text(i18n.SourceFlag)
 	}
+	if flag := command.Flags().Lookup("tag"); flag != nil {
+		flag.Usage = translator.Text(i18n.TagToggleFlag)
+	}
 }
 
-func selectedSkills(loaded catalog.Catalog, args []string, sourceID string, clients []catalog.Client, enabled bool, translator i18n.Translator) ([]catalog.Skill, error) {
+func selectedSkills(loaded catalog.Catalog, args []string, sourceID, tagName string, clients []catalog.Client, enabled bool, translator i18n.Translator) ([]catalog.Skill, error) {
+	if tagName != "" {
+		tag, ok := loaded.Tag(tagName)
+		if !ok {
+			return nil, errors.New(translator.Text(i18n.UnknownTag, tagName))
+		}
+		if len(tag.Resolved) == 0 {
+			return nil, errors.New(translator.Text(i18n.TagNoResolvedSkills, tag.Name))
+		}
+		if enabled {
+			for _, skill := range tag.Resolved {
+				if src, ok := loaded.Source(skill.SourceID); ok && src.IsArchived() {
+					return nil, errors.New(translator.Text(i18n.ArchivedCannotCLIEnable, src.ID))
+				}
+			}
+		}
+		return tag.Resolved, nil
+	}
 	if sourceID != "" {
 		source, ok := loaded.Source(sourceID)
 		if !ok {

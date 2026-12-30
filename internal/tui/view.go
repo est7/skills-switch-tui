@@ -146,9 +146,30 @@ func (m Model) renderFilterLine() string {
 		filters = append(filters, style.Render(m.filterLabel(candidate)))
 	}
 	filterLine := m.styles.scopeLabel.Render("VIEW") + "  " + strings.Join(filters, " ")
+	if m.tab == tabSkills {
+		sourceStyle := m.styles.filter
+		tagStyle := m.styles.filter
+		if m.showingTagGroups() {
+			tagStyle = m.styles.activeFilter
+		} else {
+			sourceStyle = m.styles.activeFilter
+		}
+		groupToggle := m.styles.scopeLabel.Render("BY") + "  " +
+			sourceStyle.Render(m.translator.Text(i18n.GroupBySourceLabel)) + " " +
+			tagStyle.Render(m.translator.Text(i18n.GroupByTagLabel))
+		if lipgloss.Width(filterLine)+3+lipgloss.Width(groupToggle) <= m.contentWidth() {
+			filterLine += "   " + groupToggle
+		} else {
+			filterLine += "\n" + groupToggle
+		}
+	}
 	if m.searching || m.search.Value() != "" {
 		search := m.search
-		available := m.contentWidth() - lipgloss.Width(filterLine) - 2
+		lastLine := filterLine
+		if idx := strings.LastIndex(filterLine, "\n"); idx >= 0 {
+			lastLine = filterLine[idx+1:]
+		}
+		available := m.contentWidth() - lipgloss.Width(lastLine) - 2
 		if available >= 12 {
 			search.SetWidth(min(48, available))
 			filterLine += "  " + search.View()
@@ -523,7 +544,6 @@ func (m Model) renderClientHeaders(start, end int) string {
 }
 
 func (m Model) renderRow(item row, selected bool, labelWidth, clientStart, clientEnd, tableWidth int) string {
-	source := m.catalog.Sources[item.sourceIndex]
 	rowBackground := m.styles.canvas
 	if selected {
 		rowBackground = m.styles.selected.GetBackground()
@@ -533,7 +553,9 @@ func (m Model) renderRow(item row, selected bool, labelWidth, clientStart, clien
 		cursor = m.styles.accent.Background(rowBackground).Render("▌ ")
 	}
 	var label string
-	if item.kind == sourceRow {
+	switch item.kind {
+	case sourceRow:
+		source := m.catalog.Sources[item.sourceIndex]
 		disclosure := "▸"
 		if m.expanded[source.ID] || strings.TrimSpace(m.search.Value()) != "" {
 			disclosure = "▾"
@@ -542,10 +564,50 @@ func (m Model) renderRow(item row, selected bool, labelWidth, clientStart, clien
 		nameWidth := max(1, labelWidth-sourceKindColumnWidth-2)
 		name := truncate(sourceDisplayName(source), nameWidth)
 		label = kind + m.styles.group.Background(rowBackground).Render(disclosure+" "+name)
-	} else {
+	case tagRow:
+		disclosure := "▸"
+		if m.expanded[tagExpandKey(item)] || strings.TrimSpace(m.search.Value()) != "" {
+			disclosure = "▾"
+		}
+		badgeText := "TAG"
+		title := fmt.Sprintf("#%s (%d)", item.tagName, len(m.tagGroupSkills(item)))
+		desc := ""
+		if item.untagged {
+			badgeText = "·"
+			title = fmt.Sprintf("(%s) (%d)", m.translator.Text(i18n.UntaggedGroupLabel), len(m.tagGroupSkills(item)))
+		} else if tag, ok := m.catalog.Tag(item.tagName); ok {
+			desc = tag.Description
+		}
+		kind := m.styles.scopeLabel.Background(rowBackground).Width(sourceKindColumnWidth).Render(badgeText)
+		titleWidth := lipgloss.Width(title)
+		avail := max(1, labelWidth-sourceKindColumnWidth-2)
+		if desc != "" && avail > titleWidth+6 {
+			descWidth := avail - titleWidth - 2
+			label = kind +
+				m.styles.group.Background(rowBackground).Render(disclosure+" "+title) +
+				m.styles.subtle.Background(rowBackground).Render("  "+truncate(desc, descWidth))
+		} else {
+			label = kind + m.styles.group.Background(rowBackground).Render(disclosure+" "+truncate(title, avail))
+		}
+	default:
+		source := m.catalog.Sources[item.sourceIndex]
 		skill := source.Skills[item.skillIndex]
+		secondary := skill.Description
+		if m.showingTagGroups() {
+			secondary = sourceDisplayName(source)
+			if skill.Description != "" {
+				secondary += " · " + skill.Description
+			}
+		} else if len(skill.Tags) > 0 {
+			tagChips := formatHashTags(skill.Tags)
+			if secondary != "" {
+				secondary = tagChips + "  " + secondary
+			} else {
+				secondary = tagChips
+			}
+		}
 		descriptionWidth := max(0, labelWidth-sourceKindColumnWidth-len([]rune(skill.Name))-6)
-		description := truncate(skill.Description, descriptionWidth)
+		description := truncate(secondary, descriptionWidth)
 		label = strings.Repeat(" ", sourceKindColumnWidth) +
 			m.styles.child.Background(rowBackground).Render("  "+skill.Name) +
 			m.styles.subtle.Background(rowBackground).Render("  "+description)
@@ -570,7 +632,19 @@ func (m Model) renderRow(item row, selected bool, labelWidth, clientStart, clien
 	return line
 }
 
+func formatHashTags(tags []string) string {
+	parts := make([]string, len(tags))
+	for index, tag := range tags {
+		parts[index] = "#" + tag
+	}
+	return strings.Join(parts, " ")
+}
+
 func (m Model) renderSkillHeader() string {
+	if m.showingTagGroups() {
+		col := lipgloss.NewStyle().Width(sourceKindColumnWidth).Render(strings.ToUpper(m.translator.Text(i18n.TagHeader)))
+		return col + m.translator.Text(i18n.TagSkillHeader)
+	}
 	source := lipgloss.NewStyle().Width(sourceKindColumnWidth).Render(strings.ToUpper(m.translator.Text(i18n.SourceHeader)))
 	return source + m.translator.Text(i18n.SourceSkillHeader)
 }
@@ -630,15 +704,21 @@ func (m Model) visibleClientRange() (int, int) {
 }
 
 func (m Model) cell(item row, client catalog.Client) (string, lipgloss.Style) {
-	source := m.catalog.Sources[item.sourceIndex]
 	if item.kind == skillRow {
+		source := m.catalog.Sources[item.sourceIndex]
 		return m.stateCell(source.Skills[item.skillIndex], client)
+	}
+	var skills []catalog.Skill
+	if item.kind == tagRow {
+		skills = m.tagGroupSkills(item)
+	} else {
+		skills = m.catalog.Sources[item.sourceIndex].Skills
 	}
 	compatible := 0
 	enabled := 0
 	global := 0
 	hasStale := false
-	for _, skill := range source.Skills {
+	for _, skill := range skills {
 		state, err := m.skillState(skill, client)
 		if err != nil || state == projection.StateConflict || state == projection.StateBroken || state == projection.StateIncompatibleEnabled || state == projection.StateDuplicate {
 			return "!", m.styles.issue
@@ -717,8 +797,27 @@ func (m Model) renderDetail() string {
 	if !ok {
 		return m.styles.detail.Width(m.contentWidth()).Render(m.translator.Text(i18n.NoSelection))
 	}
+	if selected.kind == tagRow {
+		lines := make([]string, 0, 3)
+		skills := m.tagGroupSkills(selected)
+		if selected.untagged {
+			title := "(" + m.translator.Text(i18n.UntaggedGroupLabel) + ")"
+			meta := m.translator.Text(i18n.TagGroupMeta, len(skills), 0)
+			lines = append(lines, m.styles.accent.Render(title)+"  "+m.styles.subtle.Render(meta))
+		} else if tag, ok := m.catalog.Tag(selected.tagName); ok {
+			meta := m.translator.Text(i18n.TagGroupMeta, len(skills), len(tag.Sources))
+			lines = append(lines, m.styles.accent.Render("#"+tag.Name)+"  "+m.styles.subtle.Render(meta))
+			if tag.Description != "" {
+				lines = append(lines, truncate(tag.Description, m.detailTextWidth()))
+			}
+			if len(tag.Sources) > 0 {
+				lines = append(lines, m.styles.subtle.Render(truncate(m.translator.Text(i18n.TagSourcesLabel, strings.Join(tag.Sources, ", ")), m.detailTextWidth())))
+			}
+		}
+		return m.styles.detail.Width(m.contentWidth()).Render(strings.Join(lines, "\n"))
+	}
 	source := m.catalog.Sources[selected.sourceIndex]
-	lines := make([]string, 0, 3)
+	lines := make([]string, 0, 4)
 	if selected.kind == sourceRow {
 		kind := m.translator.Text(i18n.LocalSource)
 		if source.IsVendor() {
@@ -738,6 +837,9 @@ func (m Model) renderDetail() string {
 		}
 		lines = append(lines, m.styles.accent.Render(source.ID)+"  "+m.styles.subtle.Render(kind))
 		lines = append(lines, m.styles.subtle.Render(truncate(source.Path, m.detailTextWidth())))
+		if len(source.Tags) > 0 {
+			lines = append(lines, m.styles.subtle.Render(truncate(m.translator.Text(i18n.TagsLabel, formatHashTags(source.Tags)), m.detailTextWidth())))
+		}
 		if source.AvailabilityDetail != "" {
 			lines = append(lines, m.styles.subtle.Render(truncate(source.AvailabilityDetail, m.detailTextWidth())))
 		}
@@ -752,6 +854,9 @@ func (m Model) renderDetail() string {
 			}
 		}
 		compatibility := m.translator.Text(i18n.TargetsLabel, strings.Join(targets, ", "))
+		if len(skill.Tags) > 0 {
+			compatibility += " · " + m.translator.Text(i18n.TagsLabel, formatHashTags(skill.Tags))
+		}
 		if skill.CompatibilityReason != "" {
 			compatibility += " · " + skill.CompatibilityReason
 		}

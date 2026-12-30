@@ -89,7 +89,7 @@ dist/skills-switch \
   tui
 ```
 
-The TUI uses `Space` for the selected client; `a` for every compatible client; `s` for project/global scope on Skills, MCP, Commands, Hooks, and Agents; `Shift+Tab` to cycle backward one tab (jumping straight from `Skills` to `Plugins`); `u`/`U` to update one/all vendor sources; `b` to build the selected concat prompt; `n` for the context-appropriate "new" dialog (add repo / create local Skill / paste MCP JSON, built on `charm.land/huh/v2`); `d` to delete with confirmation; `e` for error and notice details; and `L` to switch between English and Chinese.
+The TUI uses `Space` for the selected client; `a` for every compatible client; `s` for project/global scope on Skills, MCP, Commands, Hooks, and Agents; `g` on Skills to switch between source and tag grouping; `t` on Skills to edit tags on the selected source or Skill; `Shift+Tab` to cycle backward one tab (jumping straight from `Skills` to `Plugins`); `u`/`U` to update one/all vendor sources; `b` to build the selected concat prompt; `n` for the context-appropriate "new" dialog (add repo / create local Skill / paste MCP JSON, built on `charm.land/huh/v2`); `d` to delete with confirmation; `e` for error and notice details; and `L` to switch between English and Chinese.
 
 Validate the bundled Skill and marketplace after changing either:
 

@@ -1,6 +1,6 @@
 ## skills-switch skills disable
 
-Disable a skill or source in one projection scope
+Disable a skill, source, or tag in one projection scope
 
 ```
 skills-switch skills disable [skill-id] [flags]
@@ -14,6 +14,7 @@ skills-switch skills disable [skill-id] [flags]
       --json             emit JSON
       --scope string     projection scope: project or global (default "project")
       --source string    operate on every compatible skill in a source
+      --tag string       operate on every compatible skill in a tag group
 ```
 
 ### Options inherited from parent commands

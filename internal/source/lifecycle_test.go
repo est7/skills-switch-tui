@@ -278,3 +278,99 @@ func TestLifecycleRemoveRestoresProjectionWhenSourceRemovalFails(t *testing.T) {
 		t.Fatalf("project projection was not restored: target=%q err=%v", target, readErr)
 	}
 }
+
+func TestLifecycleRemovePrunesTagsEvenWhenGitdirCleanupFails(t *testing.T) {
+	repositoryRoot := t.TempDir()
+	skillsRoot := filepath.Join(repositoryRoot, "resources", "skills")
+	sourcePath := filepath.Join(skillsRoot, "vendor", "shared", "repo")
+	skillPath := filepath.Join(sourcePath, "skills", "one")
+	writeSourceSkill(t, skillPath)
+	if err := catalog.RegisterSource(skillsRoot, "vendor-shared/repo", catalog.SourcePolicy{Branch: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	clients := client.DefaultRegistry()
+	if _, err := catalog.AddTag(skillsRoot, clients, catalog.TagAddRequest{
+		Name:    "ui",
+		Sources: []string{"vendor-shared/repo"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := catalog.Load(skillsRoot, clients)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, ok := loaded.Source("vendor-shared/repo")
+	if !ok {
+		t.Fatal("registered source not discovered")
+	}
+
+	// Omit rev-parse --git-path response so git rm + UnregisterSource succeed
+	// and removeSubmoduleGitdir fails afterward.
+	relative := filepath.ToSlash(filepath.Join("resources", "skills", "vendor", "shared", "repo"))
+	git := &recordingGit{responses: map[string]string{
+		repositoryRoot + "|ls-files --stage -- " + relative: "160000 0000000000000000000000000000000000000000 0\t" + relative + "\n",
+		sourcePath + "|status --porcelain":                  "",
+		repositoryRoot + "|rm -f -- " + relative:            "",
+	}}
+	manager := Manager{RepositoryRoot: repositoryRoot, SkillsRoot: skillsRoot, Git: git, Clients: clients}
+
+	err = (Lifecycle{Manager: manager, ProjectRoot: t.TempDir(), UserHome: t.TempDir()}).Remove(context.Background(), selected)
+	if err == nil {
+		t.Fatal("expected gitdir cleanup error")
+	}
+	if err := os.RemoveAll(sourcePath); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := catalog.Load(skillsRoot, clients)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issues := reloaded.TagIssues(); len(issues) != 0 {
+		t.Fatalf("expected 0 tag issues after UnregisterSource in partial failure, got %#v", issues)
+	}
+	if _, exists := reloaded.Tag("ui"); exists {
+		t.Fatal("expected ui tag referencing unregistered vendor source to be pruned")
+	}
+}
+
+func TestLifecycleRemoveUnregisteredOrphanPrunesTags(t *testing.T) {
+	repositoryRoot := t.TempDir()
+	skillsRoot := filepath.Join(repositoryRoot, "resources", "skills")
+	sourcePath := filepath.Join(skillsRoot, "vendor", "shared", "owner", "orphan")
+	skillPath := filepath.Join(sourcePath, "skills", "one")
+	writeSourceSkill(t, skillPath)
+	if err := os.WriteFile(filepath.Join(sourcePath, ".git"), []byte("gitdir: ../../../../../../.git/modules/resources/skills/vendor/shared/owner/orphan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := "version: 1\ntags:\n  ui:\n    sources:\n      - vendor-shared/owner/orphan\n"
+	if err := os.WriteFile(filepath.Join(skillsRoot, "catalog.yaml"), []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	clients := client.DefaultRegistry()
+	loaded, err := catalog.Load(skillsRoot, clients)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, ok := loaded.Source("vendor-shared/owner/orphan")
+	if !ok {
+		t.Fatal("orphan source not discovered")
+	}
+
+	relative := filepath.ToSlash(filepath.Join("resources", "skills", "vendor", "shared", "owner", "orphan"))
+	git := &recordingGit{responses: map[string]string{
+		repositoryRoot + "|ls-files --stage -- " + relative:          "",
+		repositoryRoot + "|rev-parse --git-path modules/" + relative: "",
+	}}
+	manager := Manager{RepositoryRoot: repositoryRoot, SkillsRoot: skillsRoot, Git: git, Clients: clients}
+	if err := (Lifecycle{Manager: manager, ProjectRoot: t.TempDir(), UserHome: t.TempDir()}).Remove(context.Background(), selected); err != nil {
+		t.Fatalf("Lifecycle.Remove unregistered orphan: %v", err)
+	}
+	reloaded, err := catalog.Load(skillsRoot, clients)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issues := reloaded.TagIssues(); len(issues) != 0 {
+		t.Fatalf("expected 0 tag issues after removing unregistered orphan, got %#v", issues)
+	}
+}

@@ -580,6 +580,32 @@ func (m Manager) SupportsScope(clientID catalog.Client, scope Scope) bool {
 	return m.projectRoot != "" && definition.ProjectSkillsDir != ""
 }
 
+// PeerGloballyLocked reports whether enabling copy-mode clientID at project
+// scope would collide with a shared-directory peer that already has skill
+// configured globally.
+func (m Manager) PeerGloballyLocked(skill catalog.Skill, clientID catalog.Client) (bool, error) {
+	if m.skillModeAt(clientID, ScopeProject) != client.SkillModeCopy {
+		return false, nil
+	}
+	targetDir, err := m.targetDirAt(clientID, ScopeProject)
+	if err != nil {
+		return false, err
+	}
+	for _, peer := range m.projectPeersSharingDir(targetDir) {
+		if peer == clientID || !m.SupportsScope(peer, ScopeGlobal) {
+			continue
+		}
+		directState, stateErr := m.directState(skill, peer, ScopeGlobal)
+		if stateErr != nil {
+			return false, stateErr
+		}
+		if directState == StateEnabled {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // DisableEverywhere returns the operations that retire skills from every scope
 // each registered client supports, so deleting their provider leaves no
 // projection behind. A client may support only one of the two scopes.
@@ -940,11 +966,13 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 		seenNames := make(map[string]string)
 		for _, skill := range operation.Skills {
 			entryPath := filepath.Join(targetDir, skill.Name)
-			if previousID, exists := seenNames[skill.Name]; exists && previousID != skill.ID {
-				conflicts = append(conflicts, Conflict{Path: entryPath, Reason: "multiple selected skills use the same name"})
-				continue
+			if operation.Enabled {
+				if previousID, exists := seenNames[skill.Name]; exists && previousID != skill.ID {
+					conflicts = append(conflicts, Conflict{Path: entryPath, Reason: fmt.Sprintf("multiple selected skills use the same name (%s, %s)", previousID, skill.ID)})
+					continue
+				}
+				seenNames[skill.Name] = skill.ID
 			}
-			seenNames[skill.Name] = skill.ID
 
 			if operation.Enabled && !skill.Supports(operation.Client) {
 				conflicts = append(conflicts, Conflict{Path: entryPath, Reason: "skill is incompatible with " + string(operation.Client)})
@@ -1001,7 +1029,7 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 			intent := getIntent(entryPath, scope, targetDir)
 			if operation.Enabled {
 				if intent.hasEnable && canonicalPath(intent.enableSkill.Path) != canonicalPath(skill.Path) {
-					conflicts = append(conflicts, Conflict{Path: entryPath, Reason: "multiple selected skills use the same name"})
+					conflicts = append(conflicts, Conflict{Path: entryPath, Reason: fmt.Sprintf("multiple selected skills use the same name (%s, %s)", intent.enableSkill.ID, skill.ID)})
 					continue
 				}
 				intent.hasEnable = true
@@ -1042,7 +1070,16 @@ func (m Manager) Plan(operations []Operation) (*PreparedApply, error) {
 	}
 
 	if len(conflicts) > 0 {
-		return nil, &ConflictError{Conflicts: conflicts}
+		deduped := make([]Conflict, 0, len(conflicts))
+		seenConflicts := make(map[Conflict]bool, len(conflicts))
+		for _, conflict := range conflicts {
+			if seenConflicts[conflict] {
+				continue
+			}
+			seenConflicts[conflict] = true
+			deduped = append(deduped, conflict)
+		}
+		return nil, &ConflictError{Conflicts: deduped}
 	}
 
 	targetPaths := make([]string, 0, len(targetDirSet))

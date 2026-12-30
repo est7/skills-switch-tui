@@ -77,6 +77,7 @@ type showOutput struct {
 	Source        string                          `json:"source"`
 	Path          string                          `json:"path"`
 	Archived      bool                            `json:"archived"`
+	Tags          []string                        `json:"tags,omitempty"`
 	Clients       map[string]clientProjectionView `json:"clients"`
 }
 
@@ -105,6 +106,7 @@ func newShowCommand(options *rootOptions) *cobra.Command {
 				Source:        skill.SourceID,
 				Path:          skill.Path,
 				Archived:      source.IsArchived(),
+				Tags:          append([]string(nil), skill.Tags...),
 				Clients:       make(map[string]clientProjectionView),
 			}
 			for _, client := range skillClientIDs(runtime.catalog.Clients, projection.ScopeProject) {
@@ -126,6 +128,9 @@ func newShowCommand(options *rootOptions) *cobra.Command {
 				return writeJSON(command, result)
 			}
 			fmt.Fprintf(command.OutOrStdout(), "%s\n%s\n%s\n", result.ID, result.Description, result.Path)
+			if len(result.Tags) > 0 {
+				fmt.Fprintf(command.OutOrStdout(), "%s\n", runtime.translator.Text(i18n.TagsLabel, strings.Join(result.Tags, ", ")))
+			}
 			if result.MetadataIssue != "" {
 				fmt.Fprintf(command.OutOrStdout(), "%s: %s\n", runtime.translator.Text(i18n.MetadataIssueLabel), result.MetadataIssue)
 			}
@@ -775,6 +780,16 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 				}
 			}
 		}
+	}
+	for _, issue := range runtime.catalog.TagIssues() {
+		result.Healthy = false
+		result.Issues = append(result.Issues, doctorIssue{
+			Kind:     "tag",
+			Resource: issue.Tag,
+			State:    string(issue.Kind),
+			Path:     filepath.Join(runtime.catalog.Root, "catalog.yaml"),
+			Detail:   issue.Detail,
+		})
 	}
 	pluginReport, err := pluginManagerFromRuntime(runtime).ValidateAll()
 	if err != nil {

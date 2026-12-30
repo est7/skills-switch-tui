@@ -400,6 +400,51 @@ const (
 	PluginSharedWithHeader         Key = "plugin_shared_with_header"
 	PluginWarning                  Key = "plugin_warning"
 	PluginDisableShifts            Key = "plugin_disable_shifts"
+	SkillsTagCommandShort          Key = "skills_tag_command_short"
+	SkillsTagListShort             Key = "skills_tag_list_short"
+	SkillsTagShowShort             Key = "skills_tag_show_short"
+	SkillsTagAddShort              Key = "skills_tag_add_short"
+	SkillsTagRemoveShort           Key = "skills_tag_remove_short"
+	TagHeader                      Key = "tag_header"
+	TagsHeader                     Key = "tags_header"
+	SkillsCountHeader              Key = "skills_count_header"
+	SourcesCountHeader             Key = "sources_count_header"
+	TagFilterFlag                  Key = "tag_filter_flag"
+	TagToggleFlag                  Key = "tag_toggle_flag"
+	TagSourceFlag                  Key = "tag_source_flag"
+	TagSkillFlag                   Key = "tag_skill_flag"
+	TagExcludeFlag                 Key = "tag_exclude_flag"
+	TagRemoveSourceFlag            Key = "tag_remove_source_flag"
+	TagRemoveSkillFlag             Key = "tag_remove_skill_flag"
+	TagRemoveExcludeFlag           Key = "tag_remove_exclude_flag"
+	TagDescriptionFlag             Key = "tag_description_flag"
+	TagRemoveAllFlag               Key = "tag_remove_all_flag"
+	TagSourcesLabel                Key = "tag_sources_label"
+	TagExcludeLabel                Key = "tag_exclude_label"
+	UnknownTag                     Key = "unknown_tag"
+	TagEmpty                       Key = "tag_empty"
+	TagNoResolvedSkills            Key = "tag_no_resolved_skills"
+	TagNoCompatibleSkills          Key = "tag_no_compatible_skills"
+	TagUpdated                     Key = "tag_updated"
+	TagRemoved                     Key = "tag_removed"
+	TagSkippedGlobalNote           Key = "tag_skipped_global_note"
+	TagsLabel                      Key = "tags_label"
+	HelpGroupMode                  Key = "help_group_mode"
+	HelpEditTags                   Key = "help_edit_tags"
+	GroupBySourceLabel             Key = "group_by_source_label"
+	GroupByTagLabel                Key = "group_by_tag_label"
+	GroupModeSelected              Key = "group_mode_selected"
+	UntaggedGroupLabel             Key = "untagged_group_label"
+	TagSkillHeader                 Key = "tag_skill_header"
+	TagEditUnavailable             Key = "tag_edit_unavailable"
+	TagEditArchivedUnsupported     Key = "tag_edit_archived_unsupported"
+	TagEditSelectTitle             Key = "tag_edit_select_title"
+	TagEditNewTitle                Key = "tag_edit_new_title"
+	TagEditNewPlaceholder          Key = "tag_edit_new_placeholder"
+	TagsSaved                      Key = "tags_saved"
+	EnabledTagAllClients           Key = "enabled_tag_all_clients"
+	DisabledTagAllClients          Key = "disabled_tag_all_clients"
+	TagGroupMeta                   Key = "tag_group_meta"
 )
 
 type Translator struct {
@@ -501,11 +546,11 @@ var messages = map[Language]map[Key]string{
 		SkillHeader:                    "SKILL",
 		NameHeader:                     "NAME",
 		SourceHeader:                   "SOURCE",
-		EnableShort:                    "Enable a skill or source in one projection scope",
-		DisableShort:                   "Disable a skill or source in one projection scope",
+		EnableShort:                    "Enable a skill, source, or tag in one projection scope",
+		DisableShort:                   "Disable a skill, source, or tag in one projection scope",
 		ClientFlag:                     "registered target client (repeatable)",
 		SourceFlag:                     "operate on every compatible skill in a source",
-		SelectExactlyOne:               "select exactly one skill-id or --source",
+		SelectExactlyOne:               "select exactly one skill-id, --source, or --tag",
 		AtLeastOneClient:               "at least one --client is required",
 		UnknownClient:                  "unknown client %q",
 		UnknownMCPServer:               "unknown MCP server %q",
@@ -792,6 +837,51 @@ var messages = map[Language]map[Key]string{
 		PluginSharedWithHeader:         "Shared with",
 		PluginWarning:                  "Warning: %s",
 		PluginDisableShifts:            "Disabling this plugin shifts %d Codex hook group index(es); Codex approvals at the shifted indices will need re-review:",
+		SkillsTagCommandShort:          "Organize skills into reusable domain tag groups",
+		SkillsTagListShort:             "List configured skill tags and their member counts",
+		SkillsTagShowShort:             "Show one tag group and its resolved skills",
+		SkillsTagAddShort:              "Create or add sources, skills, exclusions, or description to a tag",
+		SkillsTagRemoveShort:           "Remove sources, skills, exclusions, or an entire tag",
+		TagHeader:                      "TAG",
+		TagsHeader:                     "TAGS",
+		SkillsCountHeader:              "SKILLS",
+		SourcesCountHeader:             "SOURCES",
+		TagFilterFlag:                  "filter by tag (repeatable; all specified tags must match)",
+		TagToggleFlag:                  "operate on every compatible skill in a tag group",
+		TagSourceFlag:                  "source ID to include (repeatable)",
+		TagSkillFlag:                   "skill ID to include (repeatable)",
+		TagExcludeFlag:                 "skill ID to exclude from source inheritance (repeatable)",
+		TagRemoveSourceFlag:            "source ID to remove (repeatable)",
+		TagRemoveSkillFlag:             "skill ID to remove (repeatable)",
+		TagRemoveExcludeFlag:           "skill ID to remove from exclusions (repeatable)",
+		TagDescriptionFlag:             "tag description shown to humans and agents",
+		TagRemoveAllFlag:               "remove the entire tag",
+		TagSourcesLabel:                "sources: %s",
+		TagExcludeLabel:                "exclude: %s",
+		UnknownTag:                     "unknown tag %q",
+		TagEmpty:                       "no tags configured",
+		TagNoResolvedSkills:            "tag %q has no resolved skills",
+		TagNoCompatibleSkills:          "tag %s has no compatible skills for %s",
+		TagUpdated:                     "Updated tag #%s (%d skill(s))",
+		TagRemoved:                     "Removed tag #%s",
+		TagSkippedGlobalNote:           "skipped %d skill(s) already active globally",
+		TagsLabel:                      "Tags  %s",
+		HelpGroupMode:                  "by source/tag",
+		HelpEditTags:                   "edit tags",
+		GroupBySourceLabel:             "source",
+		GroupByTagLabel:                "tag",
+		GroupModeSelected:              "Grouped by %s",
+		UntaggedGroupLabel:             "untagged",
+		TagSkillHeader:                 "TAG / SKILL",
+		TagEditUnavailable:             "Tag editing is available on a Skill or source row",
+		TagEditArchivedUnsupported:     "Archived skills and sources cannot be tagged",
+		TagEditSelectTitle:             "Tags for %s",
+		TagEditNewTitle:                "Add new tags (comma-separated, optional)",
+		TagEditNewPlaceholder:          "e.g. ui, writing, video-edit",
+		TagsSaved:                      "Updated tags for %s",
+		EnabledTagAllClients:           "Enabled #%[1]s for all %[2]d compatible projections",
+		DisabledTagAllClients:          "Disabled #%[1]s across all clients (%[2]d compatible projections)",
+		TagGroupMeta:                   "%d skill(s) · %d source(s)",
 	},
 	Chinese: {
 		Ready:                          "就绪",
@@ -887,11 +977,11 @@ var messages = map[Language]map[Key]string{
 		SkillHeader:                    "SKILL",
 		NameHeader:                     "名称",
 		SourceHeader:                   "来源",
-		EnableShort:                    "在一个投影作用域启用 Skill 或来源",
-		DisableShort:                   "在一个投影作用域停用 Skill 或来源",
+		EnableShort:                    "在一个投影作用域启用 Skill、来源或标签",
+		DisableShort:                   "在一个投影作用域停用 Skill、来源或标签",
 		ClientFlag:                     "已注册的目标客户端（可重复）",
 		SourceFlag:                     "操作来源内所有兼容的 Skills",
-		SelectExactlyOne:               "必须且只能选择一个 skill-id 或 --source",
+		SelectExactlyOne:               "必须且只能选择一个 skill-id、--source 或 --tag",
 		AtLeastOneClient:               "至少需要一个 --client",
 		UnknownClient:                  "未知客户端 %q",
 		UnknownMCPServer:               "未知 MCP server %q",
@@ -1178,6 +1268,51 @@ var messages = map[Language]map[Key]string{
 		PluginSharedWithHeader:         "共享插件",
 		PluginWarning:                  "警告：%s",
 		PluginDisableShifts:            "停用该插件将移动 %d 个 Codex Hook 分组索引，移动后的 Codex 信任审批需要重新确认：",
+		SkillsTagCommandShort:          "按领域标签分组管理 Skills",
+		SkillsTagListShort:             "列出已配置的 Skill 标签与成员数量",
+		SkillsTagShowShort:             "查看单个标签分组及其解析出的 Skills",
+		SkillsTagAddShort:              "创建标签或向标签添加来源、Skill、排除项与描述",
+		SkillsTagRemoveShort:           "从标签移除来源、Skill、排除项或删除整个标签",
+		TagHeader:                      "标签",
+		TagsHeader:                     "标签",
+		SkillsCountHeader:              "SKILLS",
+		SourcesCountHeader:             "来源数",
+		TagFilterFlag:                  "按标签筛选（可重复；需同时满足全部标签）",
+		TagToggleFlag:                  "操作标签分组内所有兼容的 Skills",
+		TagSourceFlag:                  "要添加的来源 ID（可重复）",
+		TagSkillFlag:                   "要添加的 Skill ID（可重复）",
+		TagExcludeFlag:                 "从来源继承中排除的 Skill ID（可重复）",
+		TagRemoveSourceFlag:            "要移除的来源 ID（可重复）",
+		TagRemoveSkillFlag:             "要移除的 Skill ID（可重复）",
+		TagRemoveExcludeFlag:           "要取消排除的 Skill ID（可重复）",
+		TagDescriptionFlag:             "供人和 Agent 路由参考的标签说明",
+		TagRemoveAllFlag:               "删除整个标签",
+		TagSourcesLabel:                "来源：%s",
+		TagExcludeLabel:                "排除：%s",
+		UnknownTag:                     "未知标签 %q",
+		TagEmpty:                       "尚未配置任何标签",
+		TagNoResolvedSkills:            "标签 %q 下没有解析出的 Skills",
+		TagNoCompatibleSkills:          "标签 %s 没有适用于 %s 的 Skills",
+		TagUpdated:                     "已更新标签 #%s（%d 个 Skill）",
+		TagRemoved:                     "已删除标签 #%s",
+		TagSkippedGlobalNote:           "已跳过 %d 个全局生效的 Skill",
+		TagsLabel:                      "标签  %s",
+		HelpGroupMode:                  "按来源/标签分组",
+		HelpEditTags:                   "编辑标签",
+		GroupBySourceLabel:             "来源",
+		GroupByTagLabel:                "标签",
+		GroupModeSelected:              "当前分组：按%s",
+		UntaggedGroupLabel:             "未分类",
+		TagSkillHeader:                 "标签 / SKILL",
+		TagEditUnavailable:             "仅可在 Skill 或来源行编辑标签",
+		TagEditArchivedUnsupported:     "归档的 Skill 与来源不能打标签",
+		TagEditSelectTitle:             "编辑 %s 的标签",
+		TagEditNewTitle:                "新增标签（英文逗号分隔，可选）",
+		TagEditNewPlaceholder:          "例如：ui, writing, video-edit",
+		TagsSaved:                      "已更新 %s 的标签",
+		EnabledTagAllClients:           "已为 #%[1]s 启用全部 %[2]d 个兼容投影",
+		DisabledTagAllClients:          "已在全部客户端停用 #%[1]s（%[2]d 个兼容投影）",
+		TagGroupMeta:                   "%d 个 Skill · %d 个来源",
 	},
 }
 

@@ -68,6 +68,7 @@ func TestAllClientToggleStringsRender(t *testing.T) {
 	keys := []Key{
 		EnabledSkillAllClients, DisabledSkillAllClients,
 		EnabledSourceAllClients, DisabledSourceAllClients,
+		EnabledTagAllClients, DisabledTagAllClients,
 		EnabledMCPAllClients, DisabledMCPAllClients,
 		EnabledHookBundleAllClients, DisabledHookBundleAllClients,
 		EnabledPluginAllClients, DisabledPluginAllClients,
