@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.24.0] - 2026-12-30
+
+### Features
+
+- **skills:** Add domain Skill tags in `skills/catalog.yaml` (`tags:` with `description`, `sources`, `skills`, and `exclude`) so Skills from multiple local and vendor sources can be grouped and toggled as one routing pool:
+  - CLI: `skills tag list|show|add|remove`, `skills list --tag` (repeatable AND filter), `skills show` tag display, and `skills enable|disable --tag` (project-scope enable skips Skills already active globally and reports `skippedGlobal`; project-scope disable leaves global projections intact)
+  - Lifecycle: `source migrate` rewrites tag references, `source remove` and `skills delete` prune deleted references, and `doctor` flags dangling tag references
+  - TUI: press `g` on the Skills tab to switch between source and tag grouping (with `Space` / `a` toggling an entire `#tag` group), press `t` to edit tags on a source or Skill, and search by `#tag` with `/`
+- **hooks (breaking):** Remove the `unattended` policy axis and `ME_LANE` detection; a handler now runs or skips on `enabled` and `repos` alone, and `hooks run` / `hooks policy` refuse unknown or removed fields in `policy.yaml` loudly instead of ignoring them
+
+### Testing
+
+- **skills:** Add TLA+ formal verification models (`SkillTagsCatalog.tla` and `SkillTagsToggle.tla`) under `.agents/skills/verify-skill-tags/`
+
+### Build
+
+- **release:** Let the newest device test status decide which candidate artifact is published
+
+
 ## [v0.23.1] - 2026-12-28
 
 ### Bug Fixes
