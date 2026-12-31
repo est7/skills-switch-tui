@@ -30,6 +30,7 @@ rig [flags]
 * [rig output-styles](rig_output-styles.md)	 - Manage user-global output style files
 * [rig plugins](rig_plugins.md)	 - Manage composite plugins across skills, MCP, hooks, and file resources
 * [rig prompts](rig_prompts.md)	 - Manage user-global system prompt files
+* [rig resolve](rig_resolve.md)	 - Resolve a skill, resource ID, short name, or filesystem path to its authoritative source
 * [rig schema](rig_schema.md)	 - Print offline machine-readable CLI schema and error exit-code map
 * [rig skills](rig_skills.md)	 - List, adopt, show, enable, disable, create, or delete catalog skills
 * [rig sources](rig_sources.md)	 - Manage catalog source repositories

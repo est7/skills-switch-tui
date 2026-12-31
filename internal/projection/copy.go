@@ -13,12 +13,123 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/est7/agentrig/internal/catalog"
 )
 
 const (
 	managedCopyMarkerFile    = ".rig-managed.json"
 	managedCopyMarkerVersion = 1
 )
+
+// ManagedCopyInfo describes a directory carrying a .rig-managed.json marker.
+type ManagedCopyInfo struct {
+	Dir         string
+	SourcePath  string
+	ContentHash string
+	Modified    bool
+	Corrupt     bool
+}
+
+// InspectManagedCopy checks whether dir contains a regular (non-symlink)
+// .rig-managed.json marker and parses its sourcePath and hash metadata.
+func InspectManagedCopy(dir string) (ManagedCopyInfo, bool, error) {
+	markerPath := filepath.Join(dir, managedCopyMarkerFile)
+	markerInfo, err := os.Lstat(markerPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return ManagedCopyInfo{}, false, nil
+	}
+	if err != nil {
+		return ManagedCopyInfo{}, false, err
+	}
+	if markerInfo.Mode()&os.ModeSymlink != 0 || !markerInfo.Mode().IsRegular() {
+		return ManagedCopyInfo{Dir: dir, Corrupt: true}, true, nil
+	}
+	data, err := os.ReadFile(markerPath)
+	if err != nil {
+		return ManagedCopyInfo{Dir: dir, Corrupt: true}, true, nil
+	}
+	var marker managedCopyMarker
+	if err := json.Unmarshal(data, &marker); err != nil || marker.Version != managedCopyMarkerVersion || strings.TrimSpace(marker.SourcePath) == "" {
+		return ManagedCopyInfo{Dir: dir, Corrupt: true}, true, nil
+	}
+	info := ManagedCopyInfo{
+		Dir:         dir,
+		SourcePath:  canonicalPath(marker.SourcePath),
+		ContentHash: marker.ContentHash,
+	}
+	if strings.TrimSpace(marker.ContentHash) != "" {
+		if actualHash, hashErr := hashSkillDir(dir); hashErr != nil || actualHash != marker.ContentHash {
+			info.Modified = true
+		}
+	}
+	return info, true, nil
+}
+
+// ActiveProjectionInfo reports one active projection of a catalog skill.
+type ActiveProjectionInfo struct {
+	Client catalog.Client
+	Scope  Scope
+	Mode   string // "symlink" or "copy"
+	Path   string
+	Stale  bool
+}
+
+// ActiveProjectionAt inspects clientID in scope and returns whether skill is
+// currently projected there (either as a symlink or a managed copy), along with
+// its projection mode and whether a managed copy is stale relative to SSOT.
+func (m Manager) ActiveProjectionAt(skill catalog.Skill, clientID catalog.Client, scope Scope) (ActiveProjectionInfo, bool, error) {
+	if !m.SupportsScope(clientID, scope) {
+		return ActiveProjectionInfo{}, false, nil
+	}
+	if scope == ScopeProject && strings.TrimSpace(m.projectRoot) == "" {
+		return ActiveProjectionInfo{}, false, nil
+	}
+	if scope == ScopeGlobal && strings.TrimSpace(m.userHome) == "" {
+		return ActiveProjectionInfo{}, false, nil
+	}
+	entryPath, err := m.TargetPathAt(skill, clientID, scope)
+	if err != nil {
+		return ActiveProjectionInfo{}, false, err
+	}
+	entry, err := inspectEntry(entryPath)
+	if err != nil {
+		return ActiveProjectionInfo{}, false, err
+	}
+	cleanSkillPath := canonicalPath(skill.Path)
+	switch entry.kind {
+	case entrySymlink:
+		health, err := m.HealthAt(skill, clientID, scope)
+		if err != nil {
+			return ActiveProjectionInfo{}, false, err
+		}
+		if health.State == StateEnabled || health.State == StateIncompatibleEnabled {
+			return ActiveProjectionInfo{
+				Client: clientID,
+				Scope:  scope,
+				Mode:   "symlink",
+				Path:   entryPath,
+				Stale:  false,
+			}, true, nil
+		}
+	case entryManagedCopy, entryModifiedManagedCopy:
+		if entry.resolvedTarget != cleanSkillPath {
+			return ActiveProjectionInfo{}, false, nil
+		}
+		health, err := m.HealthAt(skill, clientID, scope)
+		if err != nil {
+			return ActiveProjectionInfo{}, false, err
+		}
+		return ActiveProjectionInfo{
+			Client: clientID,
+			Scope:  scope,
+			Mode:   "copy",
+			Path:   entryPath,
+			Stale:  health.State == StateStale,
+		}, true, nil
+	}
+	return ActiveProjectionInfo{}, false, nil
+}
 
 // managedCopyMarker identifies a directory materialized by rig in
 // copy mode (for clients like Antigravity whose workspace scanner ignores

@@ -111,6 +111,7 @@ const (
 	ConfirmDeleteFlag              Key = "confirm_delete_flag"
 	VersionFlag                    Key = "version_flag"
 	SchemaShort                    Key = "schema_short"
+	ResolveShort                   Key = "resolve_short"
 	ListShort                      Key = "list_short"
 	EmitJSONFlag                   Key = "emit_json_flag"
 	SkillHeader                    Key = "skill_header"
@@ -555,6 +556,7 @@ var messages = map[Language]map[Key]string{
 		ConfirmDeleteFlag:              "confirm irreversible SSOT deletion by repeating the exact target id",
 		VersionFlag:                    "print version information",
 		SchemaShort:                    "Print offline machine-readable CLI schema and error exit-code map",
+		ResolveShort:                   "Resolve a skill, resource ID, short name, or filesystem path to its authoritative source",
 		ListShort:                      "List catalog skills and projection state",
 		EmitJSONFlag:                   "emit JSON",
 		SkillHeader:                    "SKILL",
@@ -993,6 +995,7 @@ var messages = map[Language]map[Key]string{
 		ConfirmDeleteFlag:              "重复输入精确的目标 ID 以确认不可逆的 SSOT 删除",
 		VersionFlag:                    "输出版本信息",
 		SchemaShort:                    "离线输出机器可读的 CLI schema 与错误退出码表",
+		ResolveShort:                   "将 Skill、资源 ID、短名称或文件路径解析到其权威源路径与归属",
 		ListShort:                      "列出目录 Skills 及投影状态",
 		EmitJSONFlag:                   "输出 JSON",
 		SkillHeader:                    "SKILL",

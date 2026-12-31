@@ -68,6 +68,21 @@ var commandSpecs = map[string]CommandContract{
 		},
 		Examples: []string{"rig schema", "rig schema errors", "rig schema skills.list"},
 	},
+	"resolve": {
+		Mutating:         false,
+		Idempotent:       true,
+		ConfirmationTier: TierNone,
+		Args:             []ArgContract{{Name: "target", Kind: KindPath, Required: true, Help: "catalog ID, short resource name, or filesystem path"}},
+		Guardrails: []string{
+			"read-only and offline; works inside non-Git directories and without catalog.yaml",
+			"always check ownership and editable before editing a skill or resource; vendor and archived sources are read-only",
+		},
+		Examples: []string{
+			"rig resolve .agents/skills/demo/SKILL.md",
+			"rig resolve demo",
+			"rig resolve local-shared/core/alpha",
+		},
+	},
 	"status": {
 		Mutating:         false,
 		Idempotent:       true,
