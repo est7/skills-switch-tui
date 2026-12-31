@@ -1,6 +1,7 @@
 package userresource
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 
@@ -25,6 +26,12 @@ type Operation struct {
 	Client   client.ID
 	Enabled  bool
 	Scope    Scope
+}
+
+// IsConflictError reports whether err is a user-resource projection conflict.
+func IsConflictError(err error) bool {
+	var conflict *linkprojection.ConflictError
+	return errors.As(err, &conflict)
 }
 
 type Manager struct {
@@ -168,11 +175,19 @@ func (m Manager) Prepare(operations []Operation) (*PreparedApply, error) {
 }
 
 func (m Manager) Apply(operations []Operation) error {
+	_, err := m.ApplyWithResult(operations)
+	return err
+}
+
+// ApplyWithResult executes operations atomically and reports whether at least
+// one managed link changed.
+func (m Manager) ApplyWithResult(operations []Operation) (bool, error) {
 	lockPaths, err := m.lockPaths(operations)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return filelock.WithExclusiveSet(lockPaths, func() error {
+	changed := false
+	err = filelock.WithExclusiveSet(lockPaths, func() error {
 		prepared, prepErr := m.Prepare(operations)
 		if prepErr != nil {
 			return prepErr
@@ -181,11 +196,13 @@ func (m Manager) Apply(operations []Operation) error {
 		if verifyErr := prepared.Verify(); verifyErr != nil {
 			return verifyErr
 		}
+		changed = prepared.Changed()
 		if applyErr := prepared.Apply(); applyErr != nil {
 			return applyErr
 		}
 		return prepared.Finalize()
 	})
+	return changed, err
 }
 
 type resolvedTarget struct {

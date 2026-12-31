@@ -25,12 +25,12 @@ func TestMCPGlobalScopeCLIAndOutsideGitRepo(t *testing.T) {
 		t.Fatal("mcp list (project scope) succeeded outside a Git repository")
 	}
 
-	// Invalid scope must fail with exit code 1.
-	if _, err := execute(t, append(base, "mcp", "list", "--scope", "workspace")...); err == nil || ExitCode(err) != 1 {
-		t.Fatalf("mcp list --scope workspace error = %v (exit %d), want exit 1", err, ExitCode(err))
+	// Invalid scope must fail with exit code 2 (usage).
+	if _, err := execute(t, append(base, "mcp", "list", "--scope", "workspace")...); err == nil || ExitCode(err) != ExitUsage {
+		t.Fatalf("mcp list --scope workspace error = %v (exit %d), want exit %d", err, ExitCode(err), ExitUsage)
 	}
-	if _, err := execute(t, append(base, "mcp", "enable", "context7", "--scope", "workspace", "--client", "claude")...); err == nil || ExitCode(err) != 1 {
-		t.Fatalf("mcp enable --scope workspace error = %v (exit %d), want exit 1", err, ExitCode(err))
+	if _, err := execute(t, append(base, "mcp", "enable", "context7", "--scope", "workspace", "--client", "claude")...); err == nil || ExitCode(err) != ExitUsage {
+		t.Fatalf("mcp enable --scope workspace error = %v (exit %d), want exit %d", err, ExitCode(err), ExitUsage)
 	}
 
 	// Catalog mutations (add/import) work outside any Git repo.
@@ -49,13 +49,13 @@ func TestMCPGlobalScopeCLIAndOutsideGitRepo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mcp list --scope global outside git repo: %v", err)
 	}
-	listed := decodeJSON[[]mcpView](t, out)
-	if len(listed) != 1 || listed[0].Name != "context7" || listed[0].Scope != "global" {
+	listed := decodeJSON[mcpListOutput](t, out)
+	if len(listed.Items) != 1 || listed.Items[0].Name != "context7" || listed.Items[0].Scope != "global" {
 		t.Fatalf("mcp list --scope global = %+v", listed)
 	}
 	for _, clientName := range []string{"codex", "claude", "agy", "pi"} {
-		if listed[0].Clients[clientName] != "disabled" {
-			t.Fatalf("global state for %s = %q, want disabled", clientName, listed[0].Clients[clientName])
+		if listed.Items[0].Clients[clientName] != "disabled" {
+			t.Fatalf("global state for %s = %q, want disabled", clientName, listed.Items[0].Clients[clientName])
 		}
 	}
 
@@ -65,7 +65,7 @@ func TestMCPGlobalScopeCLIAndOutsideGitRepo(t *testing.T) {
 		t.Fatalf("mcp enable --scope global: %v", err)
 	}
 	enabled := decodeJSON[resourceToggleOutput](t, out)
-	wantEnabled := resourceToggleOutput{Action: "enable", Scope: "global", ID: "context7", Clients: []string{"claude", "codex", "agy", "pi"}}
+	wantEnabled := resourceToggleOutput{Action: "enable", Scope: "global", ID: "context7", Changed: true, Clients: []string{"claude", "codex", "agy", "pi"}}
 	if !reflect.DeepEqual(enabled, wantEnabled) {
 		t.Fatalf("enable output = %#v, want %#v", enabled, wantEnabled)
 	}
@@ -146,8 +146,8 @@ func TestMCPGlobalAutoPromotionMutualExclusionAndRemoveBothScopes(t *testing.T) 
 	if err != nil {
 		t.Fatalf("mcp list --json: %v", err)
 	}
-	listed := decodeJSON[[]mcpView](t, out)
-	if len(listed) != 1 || listed[0].Scope != "project" || listed[0].Clients["claude"] != "global" || listed[0].Clients["codex"] != "enabled" {
+	listed := decodeJSON[mcpListOutput](t, out)
+	if len(listed.Items) != 1 || listed.Items[0].Scope != "project" || listed.Items[0].Clients["claude"] != "global" || listed.Items[0].Clients["codex"] != "enabled" {
 		t.Fatalf("mcp list --json = %+v", listed)
 	}
 
@@ -264,10 +264,10 @@ func TestCommandsAndAgentsScopeSymmetryAndSingleScopeRejection(t *testing.T) {
 	}
 
 	// Invalid scope and single-scope --scope flag rejection.
-	if _, err := execute(t, append(withProj, "commands", "list", "--scope", "bogus")...); err == nil || ExitCode(err) != 1 {
+	if _, err := execute(t, append(withProj, "commands", "list", "--scope", "bogus")...); err == nil || ExitCode(err) != ExitUsage {
 		t.Fatalf("commands list --scope bogus error = %v", err)
 	}
-	if _, err := execute(t, append(withProj, "agents", "list", "--scope", "bogus")...); err == nil || ExitCode(err) != 1 {
+	if _, err := execute(t, append(withProj, "agents", "list", "--scope", "bogus")...); err == nil || ExitCode(err) != ExitUsage {
 		t.Fatalf("agents list --scope bogus error = %v", err)
 	}
 	if _, err := execute(t, append(withProj, "hooks", "list", "--scope", "global")...); err == nil {
@@ -310,7 +310,7 @@ func TestDoctorReportsMCPAndMultiScopeUserResourceIssues(t *testing.T) {
 	if err == nil {
 		t.Fatal("doctor unexpectedly reported healthy")
 	}
-	report := decodeJSON[doctorOutput](t, out)
+	_, report := decodeFailureDetails[doctorOutput](t, out)
 	if report.Healthy {
 		t.Fatalf("doctor report healthy=true, issues=%+v", report.Issues)
 	}

@@ -15,6 +15,7 @@
 Related paths (the commands in this file run from the root of a checkout of this repository):
 
 - resource SSOT: `~/.agents/resources`
+- runtime state & crash dumps: `~/.rig` (override with `RIG_STATE_DIR`; created lazily on panic crash dumps under `$RIG_STATE_DIR/crashes/`)
 - Homebrew tap: the repository `est7/homebrew-tap`; Homebrew's own clone of it is at `brew --repository est7/tap`
 
 ## Architecture Order
@@ -22,7 +23,7 @@ Related paths (the commands in this file run from the root of a checkout of this
 CLI subcommands are the first-class interface. Every mutating capability lands in this order:
 
 1. Core package operation (`internal/catalog`, `internal/mcp`, `internal/projection`, `internal/source`, `internal/userresource`, `internal/hooks`, `internal/systemprompt`, `internal/plugin`) — the single source of truth for the mutation and its invariants.
-2. A first-class CLI subcommand exposing it (human + `--json`), grouped under its resource noun (`skills`, `mcp`, `sources`, `commands`, `hooks`, `agents`, `output-styles`, `prompts`, `plugins`).
+2. A first-class CLI subcommand exposing it (dual-audience human + JSON envelope via the single stdout emitter, declared in `internal/cli/contract.go`), grouped under its resource noun (`skills`, `mcp`, `sources`, `commands`, `hooks`, `agents`, `output-styles`, `prompts`, `plugins`).
 3. Any UI (the TUI) drives the same core operation — it never reimplements mutation logic.
 
 Build the CLI path first, then wrap it in UI. A capability that exists only in the TUI is incomplete: agents drive this tool through the CLI and cannot use interactive keys.
@@ -44,7 +45,8 @@ Build the CLI path first, then wrap it in UI. A capability that exists only in t
 ## Code Map
 
 - `cmd/rig`: executable entry point and build-time version variable.
-- `internal/cli`: Cobra commands and human/JSON output.
+- `internal/cli`: Cobra commands, dual-audience single stdout emitter (`envelope.go`), pre-I/O zero-trust input validation (`validate.go`), single-source command contracts (`contract.go`), offline `schema`/`version` (`schema.go`), semantic exit codes (`exitcode.go`), and top-level panic recovery with redacted crash dumps (`execute.go`, `crash.go`).
+- `scripts/cli-contract.env`: tracked black-box contract gate profile for `verify-cli-contract.sh`.
 - `internal/bootstrap`: idempotent `rig init` orchestration.
 - `internal/catalog`: Skill discovery, manifest priority, and catalog policy.
 - `internal/client`: extensible client adapter registry.

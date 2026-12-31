@@ -15,7 +15,6 @@ rig hooks policy set [flags]
       --fail-mode string      infrastructure failure behavior: open or closed
   -h, --help                  help for set
       --include stringArray   absolute repository path or glob to include (repeatable)
-      --json                  emit JSON
       --scope string          policy override scope: <bundle> or <bundle>/<handler> (default top-level)
       --timeout string        policy timeout as a duration (e.g. 20s) or integer seconds
 ```
@@ -23,7 +22,10 @@ rig hooks policy set [flags]
 ### Options inherited from parent commands
 
 ```
+      --fields string      comma-separated JSON fields to project on data (or each list item)
+      --json               emit JSON
       --lang string        interface language: auto, en, or zh (default "en")
+      --pretty             emit plain human-readable text even off a TTY
       --project string     project directory (default current directory)
       --resources string   agent resources root (default ~/.agents/resources)
 ```

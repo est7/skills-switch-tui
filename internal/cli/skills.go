@@ -1,8 +1,8 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
@@ -18,7 +18,10 @@ func newSkillsCommand(options *rootOptions) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "skills",
 		Short: "List catalog skills and delete local skills or groups",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
+		RunE: func(command *cobra.Command, _ []string) error {
+			return runGroupDefault(command, options)
+		},
 	}
 	command.AddCommand(newListCommand(options))
 	command.AddCommand(newSkillDiscoverCommand(options))
@@ -55,12 +58,11 @@ func adoptionStatusKey(status projection.AdoptionStatus) i18n.Key {
 }
 
 func newSkillAdoptCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	var scope, group string
 	command := &cobra.Command{
 		Use:   "adopt <path>...",
 		Short: "Adopt unmanaged Skills into the local catalog",
-		Args:  cobra.MinimumNArgs(1),
+		Args:  minArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadRuntime(options)
 			if err != nil {
@@ -77,33 +79,44 @@ func newSkillAdoptCommand(options *rootOptions) *cobra.Command {
 					Reason:   adoption.Reason,
 				})
 			}
-			if outputJSON {
-				return errors.Join(adoptErr, writeJSON(command, result))
+			if adoptErr != nil {
+				return newCLIError(ErrCodeInternal, "%s", adoptErr.Error()).
+					WithDetails(result).
+					WithDetailsText(renderAdoptionTable(runtime.translator, result)).
+					WithCause(adoptErr)
 			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
-				runtime.translator.Text(i18n.PathHeader),
-				runtime.translator.Text(i18n.SkillHeader),
-				runtime.translator.Text(i18n.TargetHeader),
-				runtime.translator.Text(i18n.StateHeader),
-				runtime.translator.Text(i18n.ReasonHeader),
-			)
-			for _, adoption := range result {
-				fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
-					adoption.Path,
-					adoption.SkillID,
-					adoption.SSOTPath,
-					runtime.translator.Text(adoptionStatusKey(adoption.Status)),
-					adoption.Reason,
-				)
-			}
-			return errors.Join(adoptErr, writer.Flush())
+			return emitSuccess(command, options, result, emitOptions{complete: true}, func(w io.Writer) error {
+				_, err := io.WriteString(w, renderAdoptionTable(runtime.translator, result))
+				return err
+			})
 		},
 	}
 	command.Flags().StringVar(&scope, "scope", "shared", "local scope: shared or a registered client id")
 	command.Flags().StringVar(&group, "group", "", "group directory (default: a standalone group named after the Skill)")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
+}
+
+func renderAdoptionTable(translator i18n.Translator, result []adoptedSkillOutput) string {
+	var b strings.Builder
+	writer := tabwriter.NewWriter(&b, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
+		translator.Text(i18n.PathHeader),
+		translator.Text(i18n.SkillHeader),
+		translator.Text(i18n.TargetHeader),
+		translator.Text(i18n.StateHeader),
+		translator.Text(i18n.ReasonHeader),
+	)
+	for _, adoption := range result {
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
+			adoption.Path,
+			adoption.SkillID,
+			adoption.SSOTPath,
+			translator.Text(adoptionStatusKey(adoption.Status)),
+			adoption.Reason,
+		)
+	}
+	_ = writer.Flush()
+	return b.String()
 }
 
 type discoveredSkillOutput struct {
@@ -113,13 +126,19 @@ type discoveredSkillOutput struct {
 	Path   string `json:"path"`
 }
 
+type discoverListOutput struct {
+	Items     []discoveredSkillOutput `json:"items"`
+	Total     int                     `json:"total"`
+	Truncated bool                    `json:"truncated"`
+}
+
 func newSkillDiscoverCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	var rawScope string
+	var lf listFlags
 	command := &cobra.Command{
 		Use:   "discover",
 		Short: "Discover unmanaged Skills in registered client target directories",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			scopes, err := parseSkillDiscoveryScopes(rawScope)
 			if err != nil {
@@ -133,33 +152,40 @@ func newSkillDiscoverCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result := make([]discoveredSkillOutput, 0, len(discovered))
+			all := make([]discoveredSkillOutput, 0, len(discovered))
 			for _, skill := range discovered {
-				result = append(result, discoveredSkillOutput{
+				all = append(all, discoveredSkillOutput{
 					Client: string(skill.Client),
 					Scope:  string(skill.Scope),
 					Name:   skill.Name,
 					Path:   skill.Path,
 				})
 			}
-			if outputJSON {
-				return writeJSON(command, result)
-			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n",
-				runtime.translator.Text(i18n.ClientHeader),
-				runtime.translator.Text(i18n.ScopeHeader),
-				runtime.translator.Text(i18n.NameHeader),
-				runtime.translator.Text(i18n.PathHeader),
-			)
-			for _, skill := range result {
-				fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n", skill.Client, skill.Scope, skill.Name, skill.Path)
-			}
-			return writer.Flush()
+			items, total, truncated := paginate(all, lf.limit, lf.offset)
+			out := discoverListOutput{Items: items, Total: total, Truncated: truncated}
+			return emitSuccess(command, options, out, emitOptions{complete: !truncated, isList: true}, func(w io.Writer) error {
+				writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n",
+					runtime.translator.Text(i18n.ClientHeader),
+					runtime.translator.Text(i18n.ScopeHeader),
+					runtime.translator.Text(i18n.NameHeader),
+					runtime.translator.Text(i18n.PathHeader),
+				)
+				for _, skill := range items {
+					fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n", skill.Client, skill.Scope, skill.Name, skill.Path)
+				}
+				if err := writer.Flush(); err != nil {
+					return err
+				}
+				if truncated {
+					fmt.Fprintf(w, "showing %d of %d (pass --limit 0 for all)\n", len(items), total)
+				}
+				return nil
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	command.Flags().StringVar(&rawScope, "scope", "all", "discovery scope: project, global, or all")
+	registerListFlags(command, &lf)
 	return command
 }
 
@@ -172,7 +198,7 @@ func parseSkillDiscoveryScopes(raw string) ([]projection.Scope, error) {
 	case string(projection.ScopeGlobal):
 		return []projection.Scope{projection.ScopeGlobal}, nil
 	default:
-		return nil, fmt.Errorf("unknown discovery scope %q: expected project, global, or all", raw)
+		return nil, usageError("unknown discovery scope %q: expected project, global, or all", raw)
 	}
 }
 
@@ -183,20 +209,15 @@ type pruneOutput struct {
 }
 
 // newSkillPruneCommand removes projections in the selected scope whose skill
-// disappeared from its source — the residue an upstream `source update` leaves
-// when a skill is dropped — and stale links whose source was relocated or
-// removed while another project was the one being operated on. It lists candidates by default and only removes them
-// with --yes, mirroring `skills delete`. Detection reuses the same guard as the
-// automatic post-update cleanup: an empty (unavailable) source is never treated
-// as a wholesale removal.
+// disappeared from its source. It lists candidates by default and only removes
+// them with --yes.
 func newSkillPruneCommand(options *rootOptions) *cobra.Command {
 	var assumeYes bool
-	var outputJSON bool
 	var rawScope string
 	command := &cobra.Command{
 		Use:   "prune",
 		Short: "Remove projections whose Skill left its source",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			scope, scopeErr := parseSkillScope(rawScope)
 			if scopeErr != nil {
@@ -211,49 +232,46 @@ func newSkillPruneCommand(options *rootOptions) *cobra.Command {
 				return err
 			}
 			if !assumeYes {
-				if outputJSON {
-					return writeJSON(command, pruneOutput{Applied: false, Orphaned: toPrunedLinks(orphans), Pruned: []prunedLink{}})
-				}
-				if len(orphans) == 0 {
-					fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.PruneNoOrphans))
-					return nil
-				}
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.PruneDryRunSummary, len(orphans)))
-				return writeOrphanTable(command, runtime.translator, orphans)
+				out := pruneOutput{Applied: false, Orphaned: toPrunedLinks(orphans), Pruned: []prunedLink{}}
+				return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+					if len(orphans) == 0 {
+						_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.PruneNoOrphans))
+						return err
+					}
+					if _, err := fmt.Fprintln(w, runtime.translator.Text(i18n.PruneDryRunSummary, len(orphans))); err != nil {
+						return err
+					}
+					return writeOrphanTableTo(w, runtime.translator, orphans)
+				})
 			}
 			pruned, pruneErr := runtime.projection.PruneOrphans(orphans)
-			if outputJSON {
-				if err := writeJSON(command, pruneOutput{Applied: true, Orphaned: toPrunedLinks(orphans), Pruned: toPrunedLinks(pruned)}); err != nil {
+			out := pruneOutput{Applied: true, Orphaned: toPrunedLinks(orphans), Pruned: toPrunedLinks(pruned)}
+			if pruneErr != nil {
+				return newCLIError(ErrCodeInternal, "%s", pruneErr.Error()).WithDetails(out).WithCause(pruneErr)
+			}
+			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+				if len(pruned) == 0 {
+					_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.PruneNoOrphans))
 					return err
 				}
-				return pruneErr
-			}
-			if len(pruned) == 0 && pruneErr == nil {
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.PruneNoOrphans))
-				return nil
-			}
-			if len(pruned) > 0 {
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.UpdatePrunedSummary, len(pruned)))
-				if err := writeOrphanTable(command, runtime.translator, pruned); err != nil {
+				if _, err := fmt.Fprintln(w, runtime.translator.Text(i18n.UpdatePrunedSummary, len(pruned))); err != nil {
 					return err
 				}
-			}
-			return pruneErr
+				return writeOrphanTableTo(w, runtime.translator, pruned)
+			})
 		},
 	}
 	command.Flags().BoolVar(&assumeYes, "yes", false, "remove the orphaned projections (default: list only)")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	command.Flags().StringVar(&rawScope, "scope", string(projection.ScopeProject), "projection scope: project or global")
 	return command
 }
 
 func newSkillCreateCommand(options *rootOptions) *cobra.Command {
 	var group, scope, description string
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "create <name>",
 		Short: "Scaffold a new local Skill skeleton",
-		Args:  cobra.ExactArgs(1),
+		Args:  exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadSourceMutationRuntime(options)
 			if err != nil {
@@ -261,24 +279,24 @@ func newSkillCreateCommand(options *rootOptions) *cobra.Command {
 			}
 			if scope != "shared" {
 				if err := runtime.catalog.Clients.Require(client.ID(scope), client.CapabilitySkills); err != nil {
-					return err
+					return usageError("%s", err.Error())
 				}
 			}
 			skillDir, err := catalog.ScaffoldLocalSkill(runtime.resources.SkillsRoot(), scope, group, args[0], description)
 			if err != nil {
 				return err
 			}
-			if outputJSON {
-				return writeJSON(command, map[string]string{"path": skillDir})
-			}
-			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.SkillCreated, skillDir))
-			return nil
+			target, _ := catalog.ResolveLocalSkillTarget(runtime.resources.SkillsRoot(), scope, group, args[0])
+			out := map[string]any{"id": target.ID, "path": skillDir, "changed": true}
+			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+				_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.SkillCreated, skillDir))
+				return err
+			})
 		},
 	}
 	command.Flags().StringVar(&group, "group", "", "group directory (default: a standalone group named after the Skill)")
 	command.Flags().StringVar(&scope, "scope", "shared", "local scope (shared or a registered client id)")
 	command.Flags().StringVar(&description, "description", "", "Skill description for the frontmatter")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -290,16 +308,17 @@ type localDeletion struct {
 }
 
 // resolveLocalDeletion maps a Skill or source id to a removable local target.
-// Vendor sources are removed with `source remove`; vendor skills are read-only;
+// Vendor sources are removed with `sources remove`; vendor skills are read-only;
 // archived references are never removable.
 func resolveLocalDeletion(loaded catalog.Catalog, id string, translator i18n.Translator) (localDeletion, error) {
 	if skill, ok := loaded.Skill(id); ok {
 		source, hasSource := loaded.Source(skill.SourceID)
 		if source.IsVendor() {
-			return localDeletion{}, errors.New(translator.Text(i18n.DeleteReadOnlySkill))
+			return localDeletion{}, preconditionError("%s", translator.Text(i18n.DeleteReadOnlySkill)).
+				WithNextAction("rig sources remove " + shellQuoteArg(skill.SourceID))
 		}
 		if source.IsArchived() {
-			return localDeletion{}, errors.New(translator.Text(i18n.DeleteArchivedUnsupported))
+			return localDeletion{}, preconditionError("%s", translator.Text(i18n.DeleteArchivedUnsupported))
 		}
 		prunedSourceID := ""
 		if hasSource && (len(source.Skills) <= 1 || filepath.Clean(skill.Path) == filepath.Clean(source.Path)) {
@@ -309,47 +328,93 @@ func resolveLocalDeletion(loaded catalog.Catalog, id string, translator i18n.Tra
 	}
 	if source, ok := loaded.Source(id); ok {
 		if source.IsVendor() {
-			return localDeletion{}, errors.New(translator.Text(i18n.DeleteVendorViaSourceRemove, id))
+			return localDeletion{}, preconditionError("%s", translator.Text(i18n.DeleteVendorViaSourceRemove, id)).
+				WithNextAction("rig sources remove " + shellQuoteArg(id))
 		}
 		if source.IsArchived() {
-			return localDeletion{}, errors.New(translator.Text(i18n.DeleteArchivedUnsupported))
+			return localDeletion{}, preconditionError("%s", translator.Text(i18n.DeleteArchivedUnsupported))
 		}
 		return localDeletion{path: source.Path, skills: source.Skills, isGroup: true, prunedSourceID: source.ID}, nil
 	}
-	return localDeletion{}, errors.New(translator.Text(i18n.DeleteUnknownTarget, id))
+	return localDeletion{}, notFoundError("%s", translator.Text(i18n.DeleteUnknownTarget, id)).
+		WithNextAction("rig skills list")
 }
 
 type skillDeleteOutput struct {
-	ID       string   `json:"id"`
-	Group    bool     `json:"group"`
-	Path     string   `json:"path"`
-	Warnings []string `json:"warnings,omitempty"`
+	ID          string   `json:"id"`
+	Group       bool     `json:"group"`
+	Path        string   `json:"path"`
+	DryRun      bool     `json:"dryRun,omitempty"`
+	Changed     bool     `json:"changed"`
+	Retirements []string `json:"retirements,omitempty"`
+	Warnings    []string `json:"warnings,omitempty"`
 }
 
 func newSkillDeleteCommand(options *rootOptions) *cobra.Command {
-	var assumeYes bool
-	var outputJSON bool
+	var confirmID string
+	var dryRun bool
+	var ignoredYes bool
 	var clients []string
 	command := &cobra.Command{
 		Use:     "delete <skill-or-group-id>",
 		Aliases: []string{"remove", "rm", "del"},
 		Short:   "Delete a local Skill or group directory from the resource SSOT",
-		Args:    cobra.ExactArgs(1),
+		Args:    exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
+			id := args[0]
+			if len(clients) > 0 {
+				return usageError("--client cannot limit cleanup when deleting a shared provider; omit it to retire every projection")
+			}
+			if !dryRun {
+				if confirmID == "" {
+					if ignoredYes {
+						return confirmationError(id, "-y/--yes does not authorize irreversible SSOT deletion of %s; pass --confirm %s", id, id)
+					}
+					translator, terr := i18n.FromEnvironment(options.language)
+					if terr != nil {
+						return usageError("%s", terr.Error())
+					}
+					return confirmationError(id, "%s", translator.Text(i18n.DeleteNeedsConfirmation, id))
+				}
+				if confirmID != id {
+					return confirmationError(id, "--confirm %q does not match target %q", confirmID, id)
+				}
+			}
 			runtime, err := loadRuntime(options)
 			if err != nil {
 				return err
 			}
-			id := args[0]
 			plan, err := resolveLocalDeletion(runtime.catalog, id, runtime.translator)
 			if err != nil {
 				return err
 			}
-			if !assumeYes {
-				return errors.New(runtime.translator.Text(i18n.DeleteNeedsConfirmation, id))
-			}
-			if len(clients) > 0 {
-				return errors.New("--client cannot limit cleanup when deleting a shared provider; omit it to retire every projection")
+			if dryRun {
+				retirements, preflightErr := runtime.projection.PreflightRetire(runtime.projection.DisableEverywhere(plan.skills))
+				if preflightErr != nil {
+					return preflightErr
+				}
+				if localErr := catalog.PreflightRemoveLocalResource(runtime.catalog.Root, plan.path); localErr != nil {
+					return localErr
+				}
+				out := skillDeleteOutput{
+					ID:          id,
+					Group:       plan.isGroup,
+					Path:        plan.path,
+					DryRun:      true,
+					Changed:     false,
+					Retirements: retirements,
+				}
+				return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+					if _, err := fmt.Fprintf(w, "would delete %s (%s)\n", id, plan.path); err != nil {
+						return err
+					}
+					for _, slot := range retirements {
+						if _, err := fmt.Fprintf(w, "  retire projection %s\n", slot); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
 			}
 			warnings, err := runtime.projection.RetireAndRemove(runtime.projection.DisableEverywhere(plan.skills), plan.path, func() (func() error, error) {
 				return catalog.StageRemoveLocalResource(runtime.catalog.Root, plan.path)
@@ -367,22 +432,21 @@ func newSkillDeleteCommand(options *rootOptions) *cobra.Command {
 			if tagErr := catalog.CleanupTagReferences(runtime.catalog.Root, prunedSources, prunedSkills); tagErr != nil {
 				warnings = append(warnings, fmt.Sprintf("cleanup tag references: %v", tagErr))
 			}
-			if outputJSON {
-				return writeJSON(command, skillDeleteOutput{ID: id, Group: plan.isGroup, Path: plan.path, Warnings: warnings})
-			}
-			resultKey := i18n.DeletedSkill
-			if plan.isGroup {
-				resultKey = i18n.DeletedSource
-			}
-			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(resultKey, id))
-			for _, warning := range warnings {
-				fmt.Fprintln(command.ErrOrStderr(), runtime.translator.Text(i18n.PluginWarning, warning))
-			}
-			return nil
+			out := skillDeleteOutput{ID: id, Group: plan.isGroup, Path: plan.path, Changed: true, Warnings: warnings}
+			return emitSuccess(command, options, out, emitOptions{complete: true, warnings: warnings}, func(w io.Writer) error {
+				resultKey := i18n.DeletedSkill
+				if plan.isGroup {
+					resultKey = i18n.DeletedSource
+				}
+				_, err := fmt.Fprintln(w, runtime.translator.Text(resultKey, id))
+				return err
+			})
 		},
 	}
-	command.Flags().BoolVar(&assumeYes, "yes", false, "confirm deletion without an interactive prompt")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
+	command.Flags().StringVar(&confirmID, "confirm", "", "confirm irreversible SSOT deletion by repeating the exact target id")
+	command.Flags().BoolVar(&dryRun, "dry-run", false, "preview the deletion target without modifying disk")
+	command.Flags().BoolVarP(&ignoredYes, "yes", "y", false, "never authorizes SSOT deletion; accepted only to emit a clear confirmation_required error")
+	_ = command.Flags().MarkHidden("yes")
 	command.Flags().StringSliceVar(&clients, "client", nil, "limit projection cleanup to these clients (default all)")
 	return command
 }

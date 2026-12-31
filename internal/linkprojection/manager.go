@@ -251,15 +251,26 @@ func (m Manager) State(files []File) (State, error) {
 }
 
 func (m Manager) SetEnabled(files []File, enabled bool) error {
+	_, err := m.SetEnabledWithResult(files, enabled)
+	return err
+}
+
+// SetEnabledWithResult applies the projection change and reports whether any
+// symlink was created, replaced, or removed.
+func (m Manager) SetEnabledWithResult(files []File, enabled bool) (bool, error) {
 	prepared, err := m.Prepare(files, enabled)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = prepared.Close() }()
+	changed := prepared.Changed()
 	if err := prepared.Apply(); err != nil {
-		return err
+		return false, err
 	}
-	return prepared.Finalize()
+	if err := prepared.Finalize(); err != nil {
+		return changed, err
+	}
+	return changed, nil
 }
 
 // Prepare preflights a homogeneous enable or disable file-projection batch.

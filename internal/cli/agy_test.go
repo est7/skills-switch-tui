@@ -36,16 +36,14 @@ func TestCLIAgySkillsMCPAndDoctorEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skills list: %v", err)
 	}
-	var listed struct {
-		Skills []struct {
+	type listedShape struct {
+		Items []struct {
 			ID      string            `json:"id"`
 			Clients map[string]string `json:"clients"`
-		} `json:"skills"`
+		} `json:"items"`
 	}
-	if err := json.Unmarshal(listOut, &listed); err != nil {
-		t.Fatalf("unmarshal skills list: %v\n%s", err, listOut)
-	}
-	if len(listed.Skills) != 1 || listed.Skills[0].Clients["agy"] != "enabled" || listed.Skills[0].Clients["codex"] != "enabled" {
+	listed := decodeJSON[listedShape](t, listOut)
+	if len(listed.Items) != 1 || listed.Items[0].Clients["agy"] != "enabled" || listed.Items[0].Clients["codex"] != "enabled" {
 		t.Fatalf("unexpected skills list: %+v", listed)
 	}
 
@@ -117,10 +115,7 @@ func TestCLIDoctorReportsGlobalStaleAndOrphanedModifiedCopiesAccurately(t *testi
 	if doctorErr == nil {
 		t.Fatalf("doctor expected unhealthy for global stale copy:\n%s", doctorOut)
 	}
-	var report doctorOutput
-	if err := json.Unmarshal(doctorOut, &report); err != nil {
-		t.Fatalf("decode doctor JSON: %v\n%s", err, doctorOut)
-	}
+	_, report := decodeFailureDetails[doctorOutput](t, doctorOut)
 	if len(report.Issues) != 1 {
 		t.Fatalf("doctor issues = %#v, want single global stale issue", report.Issues)
 	}
@@ -153,10 +148,7 @@ func TestCLIDoctorReportsGlobalStaleAndOrphanedModifiedCopiesAccurately(t *testi
 	if doctorErr == nil {
 		t.Fatalf("doctor reported healthy despite orphaned modified copy:\n%s", doctorOut)
 	}
-	report = doctorOutput{}
-	if err := json.Unmarshal(doctorOut, &report); err != nil {
-		t.Fatalf("decode doctor JSON: %v\n%s", err, doctorOut)
-	}
+	_, report = decodeFailureDetails[doctorOutput](t, doctorOut)
 	if len(report.Issues) != 1 || report.Issues[0].State != "conflict" || report.Issues[0].Path != projectCopy {
 		t.Fatalf("orphaned modified copy doctor issues = %#v, want conflict at %s", report.Issues, projectCopy)
 	}

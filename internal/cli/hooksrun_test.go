@@ -179,7 +179,7 @@ func TestHooksRunRequiresClientAndTarget(t *testing.T) {
 }
 
 func TestHooksRunHelpIsLocalized(t *testing.T) {
-	output, err := execute(t, "--lang", "zh", "hooks", "run", "--help")
+	output, err := execute(t, "--lang", "zh", "--pretty", "hooks", "run", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -102,13 +102,13 @@ resources:
 		t.Fatalf("plugin list --json: %v", err)
 	}
 	listed := decodeJSON[pluginListOutput](t, out)
-	if listed.Root != filepath.Join(resourceRoot, "plugins") || listed.Project != projectRoot || len(listed.Plugins) != 2 {
+	if listed.Root != filepath.Join(resourceRoot, "plugins") || listed.Project != projectRoot || len(listed.Items) != 2 {
 		t.Fatalf("plugin list = %+v", listed)
 	}
-	if listed.Plugins[0].ID != "dev-kit" || listed.Plugins[0].ResourceCount != 5 || listed.Plugins[0].Clients[client.Claude] != plugin.StateDisabled {
-		t.Fatalf("dev-kit list item = %+v", listed.Plugins[0])
+	if listed.Items[0].ID != "dev-kit" || listed.Items[0].ResourceCount != 5 || listed.Items[0].Clients[client.Claude] != plugin.StateDisabled {
+		t.Fatalf("dev-kit list item = %+v", listed.Items[0])
 	}
-	humanList, err := execute(t, append(base, "plugins", "list")...)
+	humanList, err := execute(t, append(base, "--pretty", "plugins", "list")...)
 	if err != nil || !strings.Contains(string(humanList), "dev-kit") || !strings.Contains(string(humanList), "Full developer kit") {
 		t.Fatalf("human plugin list = %s, err=%v", humanList, err)
 	}
@@ -125,7 +125,7 @@ resources:
 	if got := inspected.SharedWith["skill:local-shared/core/alpha"]; len(got) != 1 || got[0] != "shared-kit" {
 		t.Fatalf("sharedWith = %+v, want shared-kit", inspected.SharedWith)
 	}
-	humanShow, err := execute(t, append(base, "plugins", "show", "dev-kit")...)
+	humanShow, err := execute(t, append(base, "--pretty", "plugins", "show", "dev-kit")...)
 	if err != nil || !strings.Contains(string(humanShow), "shared-kit") || !strings.Contains(string(humanShow), "claude-only/concise.md") {
 		t.Fatalf("human plugin show = %s, err=%v", humanShow, err)
 	}
@@ -204,19 +204,15 @@ resources:
 	}
 
 	// 6. Disable dev-kit (human): prints Codex IndexShift notice and sharedWith warning.
-	cmd := NewRootCommand("test")
-	var stdout, stderr strings.Builder
-	cmd.SetOut(&stdout)
-	cmd.SetErr(&stderr)
-	cmd.SetArgs(append(base, "plugins", "disable", "dev-kit"))
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("plugin disable dev-kit: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	stdout, stderr, err := runSplit(t, append(base, "--pretty", "plugins", "disable", "dev-kit")...)
+	if err != nil {
+		t.Fatalf("plugin disable dev-kit: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
-	if !strings.Contains(stdout.String(), "shifts 1 Codex hook group") || !strings.Contains(stdout.String(), "1 -> 0") {
-		t.Fatalf("disable stdout missing Codex shift notice:\n%s", stdout.String())
+	if !strings.Contains(stdout, "shifts 1 Codex hook group") || !strings.Contains(stdout, "1 -> 0") {
+		t.Fatalf("disable stdout missing Codex shift notice:\n%s", stdout)
 	}
-	if !strings.Contains(stderr.String(), "shared-kit") {
-		t.Fatalf("disable stderr missing sharedWith warning:\n%s", stderr.String())
+	if !strings.Contains(stderr, "shared-kit") {
+		t.Fatalf("disable stderr missing sharedWith warning:\n%s", stderr)
 	}
 	if _, err := os.Lstat(filepath.Join(userHome, ".claude", "skills", "alpha")); !os.IsNotExist(err) {
 		t.Fatalf("alpha skill still present after plugin disable: %v", err)
@@ -262,16 +258,16 @@ resources:
 		t.Fatalf("plugin list --json outside git repo: %v", err)
 	}
 	listed := decodeJSON[pluginListOutput](t, out)
-	if listed.Project != "" || len(listed.Plugins) != 2 {
+	if listed.Project != "" || len(listed.Items) != 2 {
 		t.Fatalf("unexpected non-git plugin list: %+v", listed)
 	}
-	if listed.Plugins[0].ID != "global-only" || listed.Plugins[0].RequiresProject {
-		t.Fatalf("global-only item = %+v", listed.Plugins[0])
+	if listed.Items[0].ID != "global-only" || listed.Items[0].RequiresProject {
+		t.Fatalf("global-only item = %+v", listed.Items[0])
 	}
-	if listed.Plugins[1].ID != "project-only" || !listed.Plugins[1].RequiresProject {
-		t.Fatalf("project-only item = %+v", listed.Plugins[1])
+	if listed.Items[1].ID != "project-only" || !listed.Items[1].RequiresProject {
+		t.Fatalf("project-only item = %+v", listed.Items[1])
 	}
-	humanList, err := execute(t, append(base, "plugins", "list")...)
+	humanList, err := execute(t, append(base, "--pretty", "plugins", "list")...)
 	if err != nil || !strings.Contains(string(humanList), "needs-project") {
 		t.Fatalf("human list outside git repo missing needs-project:\n%s, err=%v", humanList, err)
 	}
@@ -309,12 +305,12 @@ resources:
 `)
 	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "bad-syntax.yaml"), "version: [broken\n")
 
-	// plugin validate --json outputs full report AND exits with code 1.
+	// plugin validate --json outputs full report in error.details AND exits with code 1.
 	out, err := execute(t, append(base, "plugins", "validate", "--json")...)
 	if ExitCode(err) != 1 {
 		t.Fatalf("plugin validate exit code = %d (err=%v), want 1", ExitCode(err), err)
 	}
-	report := decodeJSON[plugin.ValidationReport](t, out)
+	_, report := decodeFailureDetails[plugin.ValidationReport](t, out)
 	if report.Valid || len(report.Issues) < 2 {
 		t.Fatalf("validate report = %+v, want invalid with >=2 issues", report)
 	}
@@ -324,7 +320,7 @@ resources:
 	if err == nil {
 		t.Fatal("doctor unexpectedly reported healthy with invalid plugins")
 	}
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 	seen := map[string]bool{}
 	for _, issue := range doc.Issues {
 		if issue.Kind == "plugin" && issue.State == "invalid" {
@@ -368,7 +364,7 @@ resources:
 	if err == nil {
 		t.Fatal("doctor unexpectedly reported healthy with malformed ~/.claude.json")
 	}
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 	if doc.Healthy {
 		t.Fatalf("expected healthy=false, got %+v", doc)
 	}
@@ -435,14 +431,14 @@ resources:
 		t.Fatalf("plugin list --project <non-git-dir> --json failed: %v\n%s", err, out)
 	}
 	listed := decodeJSON[pluginListOutput](t, out)
-	if listed.Project != "" || len(listed.Plugins) != 2 {
+	if listed.Project != "" || len(listed.Items) != 2 {
 		t.Fatalf("unexpected plugin list output: %+v", listed)
 	}
-	if listed.Plugins[0].ID != "global-only" || listed.Plugins[0].RequiresProject {
-		t.Fatalf("global-only item = %+v", listed.Plugins[0])
+	if listed.Items[0].ID != "global-only" || listed.Items[0].RequiresProject {
+		t.Fatalf("global-only item = %+v", listed.Items[0])
 	}
-	if listed.Plugins[1].ID != "project-only" || !listed.Plugins[1].RequiresProject {
-		t.Fatalf("project-only item = %+v", listed.Plugins[1])
+	if listed.Items[1].ID != "project-only" || !listed.Items[1].RequiresProject {
+		t.Fatalf("project-only item = %+v", listed.Items[1])
 	}
 
 	// mcp list --scope global --project <valid-non-git-dir> --json succeeds.
@@ -518,7 +514,7 @@ resources:
 	if err == nil {
 		t.Fatal("expected doctor to exit non-zero when issues exist")
 	}
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 	if doc.Healthy {
 		t.Fatalf("expected healthy=false, got %+v", doc)
 	}
@@ -563,7 +559,7 @@ func TestSkillsListGlobalWithValidNonGitProjectFlag(t *testing.T) {
 		t.Fatalf("skills list --scope global --project <non-git-dir> --json failed: %v\n%s", err, out)
 	}
 	listed := decodeJSON[listOutput](t, out)
-	if listed.Project != "" || listed.Scope != "global" || len(listed.Skills) != 1 || listed.Skills[0].ID != "local-shared/core/alpha" {
+	if listed.Project != "" || listed.Scope != "global" || len(listed.Items) != 1 || listed.Items[0].ID != "local-shared/core/alpha" {
 		t.Fatalf("unexpected skills list output: %+v", listed)
 	}
 
@@ -609,7 +605,7 @@ clients:
 	if err == nil {
 		t.Fatal("expected doctor to report unhealthy when both global and project MCP configs are invalid")
 	}
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 
 	var seenGlobal, seenProject bool
 	for _, issue := range doc.Issues {
@@ -660,7 +656,7 @@ resources:
 	if err == nil {
 		t.Fatal("expected doctor to report unhealthy when discovery, MCP, and plugins fail")
 	}
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 	if doc.Healthy {
 		t.Fatalf("expected healthy=false, got %+v", doc)
 	}
@@ -712,7 +708,7 @@ func TestDoctorJSONCapturesCorruptPluginsRootAlongsideOtherIssues(t *testing.T) 
 		t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
 	}
 
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 	if doc.Healthy {
 		t.Fatalf("expected healthy=false, got %+v", doc)
 	}
@@ -779,7 +775,7 @@ resources:
 				t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
 			}
 
-			doc := decodeJSON[doctorOutput](t, out)
+			_, doc := decodeFailureDetails[doctorOutput](t, out)
 			if doc.Healthy {
 				t.Fatalf("expected healthy=false, got %+v", doc)
 			}
@@ -842,7 +838,7 @@ resources:
 	if err == nil {
 		t.Fatal("expected doctor --json to report issues")
 	}
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 	if doc.Healthy {
 		t.Fatalf("expected healthy=false, got %+v", doc)
 	}
@@ -894,7 +890,7 @@ func TestDoctorJSONKeepsProjectSkillConflictWhenGlobalSkillDirIsInvalid(t *testi
 		t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
 	}
 
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 	if doc.Healthy {
 		t.Fatalf("expected healthy=false, got %+v", doc)
 	}
@@ -954,7 +950,7 @@ func TestDoctorJSONKeepsProjectMCPConflictWhenGlobalMCPConfigInvalid(t *testing.
 		t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
 	}
 
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 	if doc.Healthy {
 		t.Fatalf("expected healthy=false, got %+v", doc)
 	}
@@ -1013,7 +1009,7 @@ resources:
 		t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
 	}
 
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 	if doc.Healthy {
 		t.Fatalf("expected healthy=false, got %+v", doc)
 	}
@@ -1096,7 +1092,7 @@ resources:
 		t.Fatalf("ExitCode = %d, want 1 (err=%v)", code, err)
 	}
 
-	doc := decodeJSON[doctorOutput](t, out)
+	_, doc := decodeFailureDetails[doctorOutput](t, out)
 	if doc.Healthy {
 		t.Fatalf("expected healthy=false, got %+v", doc)
 	}

@@ -426,6 +426,54 @@ func configPermissions(path string) (os.FileMode, error) {
 	return info.Mode().Perm(), nil
 }
 
+// PreflightRemoveLocalResource runs the read-only preconditions shared with
+// StageRemoveLocalResource without creating, renaming, or removing anything on
+// disk. It validates local-tree containment, rejects scope roots, confirms the
+// target exists as a directory, and checks that its staging parent directory is
+// writable.
+func PreflightRemoveLocalResource(resourcesRoot, targetPath string) error {
+	_, _, err := validateRemoveLocalResource(resourcesRoot, targetPath)
+	return err
+}
+
+func validateRemoveLocalResource(resourcesRoot, targetPath string) (absTarget, parentDir string, err error) {
+	absRoot, err := filepath.Abs(resourcesRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve sources root: %w", err)
+	}
+	localRoot := filepath.Join(absRoot, string(SourceLocal))
+	absTarget, err = filepath.Abs(targetPath)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve delete target: %w", err)
+	}
+	relative, err := filepath.Rel(localRoot, absTarget)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve delete target: %w", err)
+	}
+	relative = filepath.ToSlash(relative)
+	if relative == "." || relative == ".." || strings.HasPrefix(relative, "../") {
+		return "", "", fmt.Errorf("refusing to remove path outside local resources: %s", targetPath)
+	}
+	if len(strings.Split(relative, "/")) < 2 {
+		return "", "", fmt.Errorf("refusing to remove local scope root: %s", targetPath)
+	}
+	info, err := os.Lstat(absTarget)
+	if err != nil {
+		return "", "", fmt.Errorf("inspect delete target: %w", err)
+	}
+	if !info.IsDir() {
+		return "", "", fmt.Errorf("delete target is not a directory: %s", targetPath)
+	}
+	parentDir = filepath.Dir(absTarget)
+	if err := checkDirWritable(parentDir); err != nil {
+		return "", "", fmt.Errorf("stage delete target: %w", err)
+	}
+	if err := checkDirWritable(absTarget); err != nil {
+		return "", "", fmt.Errorf("remove local resource: %w", err)
+	}
+	return absTarget, parentDir, nil
+}
+
 // StageRemoveLocalResource validates that targetPath is a local group or Skill
 // directory rooted under <resourcesRoot>/local (never a scope root) and
 // atomically moves it into a staging directory out of the catalog. Once the
@@ -433,34 +481,10 @@ func configPermissions(path string) (os.FileMode, error) {
 // cleanup function deletes the staging directory without restoring a partially
 // deleted tree on failure.
 func StageRemoveLocalResource(resourcesRoot, targetPath string) (cleanup func() error, err error) {
-	absRoot, err := filepath.Abs(resourcesRoot)
+	absTarget, parentDir, err := validateRemoveLocalResource(resourcesRoot, targetPath)
 	if err != nil {
-		return nil, fmt.Errorf("resolve sources root: %w", err)
+		return nil, err
 	}
-	localRoot := filepath.Join(absRoot, string(SourceLocal))
-	absTarget, err := filepath.Abs(targetPath)
-	if err != nil {
-		return nil, fmt.Errorf("resolve delete target: %w", err)
-	}
-	relative, err := filepath.Rel(localRoot, absTarget)
-	if err != nil {
-		return nil, fmt.Errorf("resolve delete target: %w", err)
-	}
-	relative = filepath.ToSlash(relative)
-	if relative == "." || relative == ".." || strings.HasPrefix(relative, "../") {
-		return nil, fmt.Errorf("refusing to remove path outside local resources: %s", targetPath)
-	}
-	if len(strings.Split(relative, "/")) < 2 {
-		return nil, fmt.Errorf("refusing to remove local scope root: %s", targetPath)
-	}
-	info, err := os.Lstat(absTarget)
-	if err != nil {
-		return nil, fmt.Errorf("inspect delete target: %w", err)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("delete target is not a directory: %s", targetPath)
-	}
-	parentDir := filepath.Dir(absTarget)
 	trashDir, err := os.MkdirTemp(parentDir, deleteStagingPrefix+"*")
 	if err != nil {
 		return nil, fmt.Errorf("stage delete target: %w", err)

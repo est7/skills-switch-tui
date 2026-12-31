@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strconv"
@@ -17,17 +18,15 @@ import (
 
 func newHooksPolicyCommand(options *rootOptions) *cobra.Command {
 	var scope string
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "policy",
 		Short: "Show or edit runtime hook policy (policy.yaml) without rewriting client configs",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
-			return runHooksPolicyShow(command, options, scope, outputJSON)
+			return runHooksPolicyShow(command, options, scope)
 		},
 	}
 	command.Flags().StringVar(&scope, "scope", "", "policy override scope: <bundle> or <bundle>/<handler> (default top-level)")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	command.AddCommand(newHooksPolicyShowCommand(options))
 	command.AddCommand(newHooksPolicySetCommand(options))
 	command.AddCommand(newHooksPolicyUnsetCommand(options))
@@ -36,17 +35,15 @@ func newHooksPolicyCommand(options *rootOptions) *cobra.Command {
 
 func newHooksPolicyShowCommand(options *rootOptions) *cobra.Command {
 	var scope string
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "show",
 		Short: "Show hook policy rules and effective settings",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
-			return runHooksPolicyShow(command, options, scope, outputJSON)
+			return runHooksPolicyShow(command, options, scope)
 		},
 	}
 	command.Flags().StringVar(&scope, "scope", "", "policy override scope: <bundle> or <bundle>/<handler> (default top-level)")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -92,7 +89,7 @@ type hooksPolicyMutationOutput struct {
 	Policy  hooksPolicyRulesView `json:"policy"`
 }
 
-func runHooksPolicyShow(command *cobra.Command, options *rootOptions, scope string, outputJSON bool) error {
+func runHooksPolicyShow(command *cobra.Command, options *rootOptions, scope string) error {
 	rt, err := loadHooksRuntime(options)
 	if err != nil {
 		return err
@@ -123,7 +120,7 @@ func runHooksPolicyShow(command *cobra.Command, options *rootOptions, scope stri
 	} else {
 		bundleID, handlerID, err := hooks.ParsePolicyScope(scope)
 		if err != nil {
-			return err
+			return usageError("%s", err.Error())
 		}
 		bundles, err := hooks.LoadBundles(rt.layout.Root)
 		if err != nil {
@@ -138,11 +135,13 @@ func runHooksPolicyShow(command *cobra.Command, options *rootOptions, scope stri
 		}
 		_, hasOverride := policy.Overrides[scope]
 		if matched == nil && !hasOverride {
-			return fmt.Errorf("unknown hook bundle %q", bundleID)
+			return notFoundError("unknown hook bundle %q", bundleID).
+				WithNextAction("rig hooks bundle list")
 		}
 		if matched != nil && handlerID != "" {
 			if _, ok := matched.Handler(handlerID); !ok && !hasOverride {
-				return fmt.Errorf("hook bundle %s has no handler %q", bundleID, handlerID)
+				return notFoundError("hook bundle %s has no handler %q", bundleID, handlerID).
+					WithNextAction("rig hooks bundle list")
 			}
 		}
 		output.Rules = rulesToView(policy.Overrides[scope])
@@ -174,14 +173,12 @@ func runHooksPolicyShow(command *cobra.Command, options *rootOptions, scope stri
 			}
 		}
 	}
-	if outputJSON {
-		return writeJSON(command, output)
-	}
-	return renderHooksPolicyShow(command, output, rt.translator)
+	return emitSuccess(command, options, output, emitOptions{complete: true}, func(w io.Writer) error {
+		return renderHooksPolicyShowTo(w, output, rt.translator)
+	})
 }
 
-func renderHooksPolicyShow(command *cobra.Command, output hooksPolicyShowOutput, translator i18n.Translator) error {
-	out := command.OutOrStdout()
+func renderHooksPolicyShowTo(out io.Writer, output hooksPolicyShowOutput, translator i18n.Translator) error {
 	fmt.Fprintln(out, translator.Text(i18n.HooksPolicyPathLabel, humanText(output.Path)))
 	if output.Scope == "" {
 		fmt.Fprintf(out, "%s: %s\n", translator.Text(i18n.HooksPolicyTopLevelLabel), formatRulesLine(output.Rules, translator))
@@ -252,17 +249,12 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 	var clearRepos bool
 	var timeoutRaw string
 	var failModeRaw string
-	var outputJSON bool
 
 	command := &cobra.Command{
 		Use:   "set",
 		Short: "Set runtime hook policy fields in policy.yaml",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
-			rt, err := loadHooksRuntime(options)
-			if err != nil {
-				return err
-			}
 			flags := command.Flags()
 			enabledSet := flags.Changed("enabled")
 			includeSet := flags.Changed("include")
@@ -271,17 +263,19 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 			failModeSet := flags.Changed("fail-mode")
 
 			if !enabledSet && !includeSet && !excludeSet && !clearRepos && !timeoutSet && !failModeSet {
-				return errors.New("specify at least one policy field to set")
+				return usageError("specify at least one policy field to set").
+					WithNextAction("rig hooks policy set --help")
 			}
 			if clearRepos && (includeSet || excludeSet) {
-				return errors.New("--clear-repos cannot be combined with --include or --exclude")
+				return usageError("--clear-repos cannot be combined with --include or --exclude")
 			}
 			if scope != "" {
 				if _, _, err := hooks.ParsePolicyScope(scope); err != nil {
-					return err
+					return usageError("%s", err.Error())
 				}
 			}
 			var enabledVal bool
+			var err error
 			if enabledSet {
 				enabledVal, err = parseStrictBool(enabledRaw, "--enabled")
 				if err != nil {
@@ -292,7 +286,7 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 			if timeoutSet {
 				timeoutVal, err = hooks.ParseTimeout(timeoutRaw)
 				if err != nil {
-					return err
+					return usageError("%s", err.Error())
 				}
 			}
 			var failModeVal hooks.FailMode
@@ -303,8 +297,13 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 				case hooks.FailClosed:
 					failModeVal = hooks.FailClosed
 				default:
-					return fmt.Errorf("invalid --fail-mode %q: expected %q or %q", failModeRaw, hooks.FailOpen, hooks.FailClosed)
+					return usageError("invalid --fail-mode %q: expected %q or %q", failModeRaw, hooks.FailOpen, hooks.FailClosed)
 				}
+			}
+
+			rt, err := loadHooksRuntime(options)
+			if err != nil {
+				return err
 			}
 
 			updated, changed, err := hooks.UpdatePolicy(rt.layout.Root, func(policy *hooks.Policy) error {
@@ -355,7 +354,7 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writePolicyMutationOutput(command, rt, "set", scope, updated, changed, outputJSON)
+			return emitPolicyMutationOutput(command, options, rt, "set", scope, updated, changed)
 		},
 	}
 
@@ -366,7 +365,6 @@ func newHooksPolicySetCommand(options *rootOptions) *cobra.Command {
 	command.Flags().BoolVar(&clearRepos, "clear-repos", false, "clear repository scope (unscoped; overrides inherited repos when --scope is set)")
 	command.Flags().StringVar(&timeoutRaw, "timeout", "", "policy timeout as a duration (e.g. 20s) or integer seconds")
 	command.Flags().StringVar(&failModeRaw, "fail-mode", "", "infrastructure failure behavior: open or closed")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -377,24 +375,24 @@ func newHooksPolicyUnsetCommand(options *rootOptions) *cobra.Command {
 	var unsetTimeout bool
 	var unsetFailMode bool
 	var unsetAll bool
-	var outputJSON bool
 
 	command := &cobra.Command{
 		Use:   "unset",
 		Short: "Unset runtime hook policy fields in policy.yaml",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
-			rt, err := loadHooksRuntime(options)
-			if err != nil {
-				return err
-			}
 			if !unsetEnabled && !unsetRepos && !unsetTimeout && !unsetFailMode && !unsetAll {
-				return errors.New("specify at least one policy field to unset, or --all")
+				return usageError("specify at least one policy field to unset, or --all").
+					WithNextAction("rig hooks policy unset --help")
 			}
 			if scope != "" {
 				if _, _, err := hooks.ParsePolicyScope(scope); err != nil {
-					return err
+					return usageError("%s", err.Error())
 				}
+			}
+			rt, err := loadHooksRuntime(options)
+			if err != nil {
+				return err
 			}
 
 			updated, changed, err := hooks.UpdatePolicy(rt.layout.Root, func(policy *hooks.Policy) error {
@@ -421,7 +419,7 @@ func newHooksPolicyUnsetCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writePolicyMutationOutput(command, rt, "unset", scope, updated, changed, outputJSON)
+			return emitPolicyMutationOutput(command, options, rt, "unset", scope, updated, changed)
 		},
 	}
 
@@ -431,7 +429,6 @@ func newHooksPolicyUnsetCommand(options *rootOptions) *cobra.Command {
 	command.Flags().BoolVar(&unsetTimeout, "timeout", false, "unset timeout")
 	command.Flags().BoolVar(&unsetFailMode, "fail-mode", false, "unset failMode")
 	command.Flags().BoolVar(&unsetAll, "all", false, "unset all fields in the selected scope")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -450,7 +447,7 @@ func clearSelectedRules(rules *hooks.Rules, enabled, repos, timeout, failMode bo
 	}
 }
 
-func writePolicyMutationOutput(command *cobra.Command, rt hooksRuntime, action, scope string, updated hooks.Policy, changed, outputJSON bool) error {
+func emitPolicyMutationOutput(command *cobra.Command, options *rootOptions, rt hooksRuntime, action, scope string, updated hooks.Policy, changed bool) error {
 	path := hooks.PolicyPath(rt.layout.Root)
 	var scopedRules hooks.Rules
 	if scope == "" {
@@ -458,21 +455,21 @@ func writePolicyMutationOutput(command *cobra.Command, rt hooksRuntime, action, 
 	} else {
 		scopedRules = updated.Overrides[scope]
 	}
-	if outputJSON {
-		return writeJSON(command, hooksPolicyMutationOutput{
-			Action:  action,
-			Path:    path,
-			Scope:   scope,
-			Changed: changed,
-			Policy:  rulesToView(scopedRules),
-		})
+	out := hooksPolicyMutationOutput{
+		Action:  action,
+		Path:    path,
+		Scope:   scope,
+		Changed: changed,
+		Policy:  rulesToView(scopedRules),
 	}
-	key := i18n.HooksPolicyUpdated
-	if !changed {
-		key = i18n.HooksPolicyUnchanged
-	}
-	fmt.Fprintln(command.OutOrStdout(), rt.translator.Text(key, humanText(path)))
-	return nil
+	return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+		key := i18n.HooksPolicyUpdated
+		if !changed {
+			key = i18n.HooksPolicyUnchanged
+		}
+		_, err := fmt.Fprintln(w, rt.translator.Text(key, humanText(path)))
+		return err
+	})
 }
 
 func parseStrictBool(raw, flagName string) (bool, error) {
@@ -482,7 +479,7 @@ func parseStrictBool(raw, flagName string) (bool, error) {
 	case "false":
 		return false, nil
 	default:
-		return false, fmt.Errorf("invalid %s %q: expected true or false", flagName, raw)
+		return false, usageError("invalid %s %q: expected true or false", flagName, raw)
 	}
 }
 

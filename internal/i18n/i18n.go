@@ -104,6 +104,13 @@ const (
 	ResourcesFlag                  Key = "resources_flag"
 	ProjectFlag                    Key = "project_flag"
 	LanguageFlag                   Key = "language_flag"
+	PrettyFlag                     Key = "pretty_flag"
+	FieldsFlag                     Key = "fields_flag"
+	LimitFlag                      Key = "limit_flag"
+	OffsetFlag                     Key = "offset_flag"
+	ConfirmDeleteFlag              Key = "confirm_delete_flag"
+	VersionFlag                    Key = "version_flag"
+	SchemaShort                    Key = "schema_short"
 	ListShort                      Key = "list_short"
 	EmitJSONFlag                   Key = "emit_json_flag"
 	SkillHeader                    Key = "skill_header"
@@ -541,6 +548,13 @@ var messages = map[Language]map[Key]string{
 		ResourcesFlag:                  "agent resources root (default ~/.agents/resources)",
 		ProjectFlag:                    "project directory (default current directory)",
 		LanguageFlag:                   "interface language: auto, en, or zh",
+		PrettyFlag:                     "emit plain human-readable text even off a TTY",
+		FieldsFlag:                     "comma-separated JSON fields to project on data (or each list item)",
+		LimitFlag:                      "maximum number of items to return (0 for unlimited)",
+		OffsetFlag:                     "number of items to skip before returning results",
+		ConfirmDeleteFlag:              "confirm irreversible SSOT deletion by repeating the exact target id",
+		VersionFlag:                    "print version information",
+		SchemaShort:                    "Print offline machine-readable CLI schema and error exit-code map",
 		ListShort:                      "List catalog skills and projection state",
 		EmitJSONFlag:                   "emit JSON",
 		SkillHeader:                    "SKILL",
@@ -721,7 +735,7 @@ var messages = map[Language]map[Key]string{
 		MCPServersAdded:                "added %d MCP servers",
 		MCPServerAdded:                 "Added MCP server %s",
 		MCPTransportAmbiguous:          "cannot infer transport; pass --command for stdio or --url for http",
-		DeleteNeedsConfirmation:        "%s will be permanently deleted from disk; re-run with --yes to confirm",
+		DeleteNeedsConfirmation:        "%s will be permanently deleted from disk; re-run with --confirm %[1]s",
 		DeleteUnknownTarget:            "unknown Skill or source: %s",
 		DeleteVendorViaSourceRemove:    "%s is a vendor source; use `sources remove` instead",
 		SkillsCommandShort:             "List, adopt, show, enable, disable, create, or delete catalog skills",
@@ -972,6 +986,13 @@ var messages = map[Language]map[Key]string{
 		ResourcesFlag:                  "Agent 资源根目录（默认 ~/.agents/resources）",
 		ProjectFlag:                    "项目目录（默认当前目录）",
 		LanguageFlag:                   "界面语言：auto、en 或 zh",
+		PrettyFlag:                     "即使不在终端中也输出纯文本（不含 ANSI）",
+		FieldsFlag:                     "逗号分隔的 JSON 字段投影（作用于 data 或每个列表项）",
+		LimitFlag:                      "最多返回的条目数（0 表示不限制）",
+		OffsetFlag:                     "返回结果前跳过的条目数",
+		ConfirmDeleteFlag:              "重复输入精确的目标 ID 以确认不可逆的 SSOT 删除",
+		VersionFlag:                    "输出版本信息",
+		SchemaShort:                    "离线输出机器可读的 CLI schema 与错误退出码表",
 		ListShort:                      "列出目录 Skills 及投影状态",
 		EmitJSONFlag:                   "输出 JSON",
 		SkillHeader:                    "SKILL",
@@ -1152,7 +1173,7 @@ var messages = map[Language]map[Key]string{
 		MCPServersAdded:                "已添加 %d 个 MCP 服务器",
 		MCPServerAdded:                 "已添加 MCP 服务器 %s",
 		MCPTransportAmbiguous:          "无法推断 transport;stdio 用 --command,http 用 --url",
-		DeleteNeedsConfirmation:        "%s 将从磁盘永久删除;请加 --yes 确认",
+		DeleteNeedsConfirmation:        "%s 将从磁盘永久删除;请加 --confirm %[1]s 确认",
 		DeleteUnknownTarget:            "未知的技能或来源:%s",
 		DeleteVendorViaSourceRemove:    "%s 是 vendor 来源,请改用 `sources remove`",
 		SkillsCommandShort:             "列出、纳管、查看、启用、停用、创建或删除目录技能",

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/est7/agentrig/internal/atomicfile"
 	"github.com/est7/agentrig/internal/catalog"
 	"github.com/est7/agentrig/internal/client"
 )
@@ -32,7 +33,13 @@ func (GitCommander) Output(ctx context.Context, directory string, arguments ...s
 	command.Dir = directory
 	output, err := command.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(arguments, " "), err, strings.TrimSpace(string(output)))
+		rawOut := strings.TrimSpace(string(output))
+		safeArgs := strings.Join(sanitizeGitArgs(arguments), " ")
+		safeOut := SanitizeOutput(rawOut)
+		if isGitAuthFailure(rawOut) {
+			return nil, fmt.Errorf("%w: git %s: %s", ErrAuthRequired, safeArgs, safeOut)
+		}
+		return nil, fmt.Errorf("git %s: %w: %s", safeArgs, err, safeOut)
 	}
 	return output, nil
 }
@@ -111,7 +118,15 @@ func (m Manager) Add(ctx context.Context, request AddRequest) (returnErr error) 
 	if err := catalog.ValidateSourceRegistration(m.SkillsRoot, sourceID); err != nil {
 		return err
 	}
-	relativePath, err := filepath.Rel(repositoryRoot, targetPath)
+	resolvedRepoRoot := repositoryRoot
+	if canonical, symErr := atomicfile.CanonicalPath(repositoryRoot); symErr == nil {
+		resolvedRepoRoot = canonical
+	}
+	resolvedTarget := targetPath
+	if canonical, symErr := atomicfile.CanonicalPath(targetPath); symErr == nil {
+		resolvedTarget = canonical
+	}
+	relativePath, err := filepath.Rel(resolvedRepoRoot, resolvedTarget)
 	if err != nil || strings.HasPrefix(relativePath, "..") {
 		return fmt.Errorf("skills root must be inside repository root %s: %s", repositoryRoot, m.SkillsRoot)
 	}
@@ -640,7 +655,7 @@ func (m Manager) rejectRegisteredRemote(ctx context.Context, repositoryRoot, url
 		if id == "" {
 			continue
 		}
-		return fmt.Errorf("repository %s is already registered as %s at %s", url, id,
+		return fmt.Errorf("repository %s is already registered as %s at %s", SanitizeURL(url), id,
 			filepath.Join(repositoryRoot, filepath.FromSlash(module.Path)))
 	}
 	return nil

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -24,15 +25,12 @@ func auditFixture(t *testing.T, malformed bool) (hookstest.Fixture, []string) {
 	return f, []string{"--resources", f.Resources, "--project", f.Project}
 }
 
-// runSplit runs the root command with stdout and stderr kept apart.
+// runSplit runs the root command through the single-emitter CLI pipeline with
+// stdout and stderr kept apart.
 func runSplit(t *testing.T, args ...string) (string, string, error) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	command := NewRootCommand("test")
-	command.SetOut(&stdout)
-	command.SetErr(&stderr)
-	command.SetArgs(args)
-	err := command.Execute()
+	_, err := executeInternal(context.Background(), "test", args, strings.NewReader(""), &stdout, &stderr)
 	return stdout.String(), stderr.String(), err
 }
 
@@ -57,12 +55,23 @@ func TestHooksAuditJSONExitCodes(t *testing.T) {
 				t.Fatalf("stderr = %q, want nothing", stderr)
 			}
 			var report hooks.Report
-			if err := json.Unmarshal([]byte(stdout), &report); err != nil {
-				t.Fatalf("stdout is not one JSON report: %v\n%s", err, stdout)
+			if tt.malformed {
+				cliErr, partial := decodeFailureData[hooks.Report](t, []byte(stdout))
+				if cliErr.Code != ErrCodeIncomplete {
+					t.Fatalf("incomplete error code = %q, want %q", cliErr.Code, ErrCodeIncomplete)
+				}
+				report = partial
+			} else {
+				report = decodeJSON[hooks.Report](t, []byte(stdout))
 			}
 			if report.Complete != !tt.malformed || report.Version != hooks.ReportVersion {
 				t.Fatalf("report complete = %t version = %d", report.Complete, report.Version)
 			}
+			reportBytes, err := json.MarshalIndent(report, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reportBytes = append(reportBytes, '\n')
 			golden := "audit-four-client-complete.golden.json"
 			if tt.malformed {
 				golden = "audit-four-client-incomplete.golden.json"
@@ -71,8 +80,8 @@ func TestHooksAuditJSONExitCodes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := f.Normalize([]byte(stdout)); !bytes.Equal(got, want) {
-				t.Fatalf("hooks audit --json differs from %s:\n%s", golden, got)
+			if got := f.Normalize(reportBytes); !bytes.Equal(got, want) {
+				t.Fatalf("hooks audit --json data differs from %s:\n%s", golden, got)
 			}
 			if after := f.TreeHash(t); after != before {
 				t.Fatal("hooks audit changed the fixture tree")
@@ -94,12 +103,12 @@ func TestHooksAuditHumanViewIsLocalized(t *testing.T) {
 	} {
 		t.Run(tt.lang, func(t *testing.T) {
 			_, base := auditFixture(t, true)
-			stdout, stderr, err := runSplit(t, append(base, "--lang", tt.lang, "hooks", "audit")...)
+			stdout, stderr, err := runSplit(t, append(base, "--lang", tt.lang, "--pretty", "hooks", "audit")...)
 			if code := ExitCode(err); code != ExitIncomplete {
 				t.Fatalf("exit code = %d (err %v), want %d", code, err, ExitIncomplete)
 			}
-			if stderr != "" {
-				t.Fatalf("stderr = %q, want nothing", stderr)
+			if !strings.Contains(stderr, "error [incomplete]:") {
+				t.Fatalf("stderr = %q, want incomplete diagnostic", stderr)
 			}
 			for _, want := range append(tt.want,
 				"CODEX", "CLAUDE", "AGY", "PI",
@@ -123,7 +132,7 @@ func TestHooksAuditHumanViewIsLocalized(t *testing.T) {
 	}
 }
 
-func TestHooksAuditFatalErrorsExitOne(t *testing.T) {
+func TestHooksAuditFatalErrorsUseSemanticExitCodes(t *testing.T) {
 	f, base := auditFixture(t, false)
 	notDir := filepath.Join(f.Project, ".claude", "settings.json")
 	badRegistry := t.TempDir()
@@ -131,25 +140,29 @@ func TestHooksAuditFatalErrorsExitOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tt := range []struct {
-		name string
-		args []string
-		want string
+		name     string
+		args     []string
+		wantCode int
+		want     string
 	}{
-		{name: "unknown client", args: append(base, "hooks", "audit", "--client", "cursor"), want: `unknown client "cursor"`},
-		{name: "client without user hooks", args: []string{"--resources", writeRegistry(t, "  extra:\n    projectHooksDir: .extra/hooks\n"), "--project", f.Project, "hooks", "audit", "--client", "extra"}, want: "client extra has no user hook adapter"},
-		{name: "missing project", args: []string{"--resources", f.Resources, "--project", filepath.Join(f.Root, "nowhere"), "hooks", "audit"}, want: "nowhere"},
-		{name: "project is a file", args: []string{"--resources", f.Resources, "--project", notDir, "hooks", "audit"}, want: "is not a directory"},
-		{name: "unreadable registry", args: []string{"--resources", badRegistry, "--project", f.Project, "hooks", "audit"}, want: "unsupported client registry version"},
-		{name: "invalid language", args: append(base, "--lang", "fr", "hooks", "audit"), want: "unsupported language"},
-		{name: "unknown flag", args: append(base, "hooks", "audit", "--bogus"), want: "unknown flag"},
+		{name: "unknown client", args: append(base, "hooks", "audit", "--client", "cursor"), wantCode: ExitUsage, want: `unknown client "cursor"`},
+		{name: "client without user hooks", args: []string{"--resources", writeRegistry(t, "  extra:\n    projectHooksDir: .extra/hooks\n"), "--project", f.Project, "hooks", "audit", "--client", "extra"}, wantCode: ExitConflict, want: "client extra has no user hook adapter"},
+		{name: "missing project", args: []string{"--resources", f.Resources, "--project", filepath.Join(f.Root, "nowhere"), "hooks", "audit"}, wantCode: ExitNotFound, want: "nowhere"},
+		{name: "project is a file", args: []string{"--resources", f.Resources, "--project", notDir, "hooks", "audit"}, wantCode: ExitUsage, want: "is not a directory"},
+		{name: "unreadable registry", args: []string{"--resources", badRegistry, "--project", f.Project, "hooks", "audit"}, wantCode: ExitRuntime, want: "unsupported client registry version"},
+		{name: "invalid language", args: append(base, "--lang", "fr", "hooks", "audit"), wantCode: ExitUsage, want: "unsupported --lang"},
+		{name: "unknown flag", args: append(base, "hooks", "audit", "--bogus"), wantCode: ExitUsage, want: "unknown flag"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			stdout, _, err := runSplit(t, tt.args...)
-			if code := ExitCode(err); code != 1 || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("exit code = %d err = %v, want 1 and %q", code, err, tt.want)
+			stdout, stderr, err := runSplit(t, append([]string{"--pretty"}, tt.args...)...)
+			if code := ExitCode(err); code != tt.wantCode || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("exit code = %d err = %v, want %d and %q", code, err, tt.wantCode, tt.want)
 			}
 			if stdout != "" {
-				t.Fatalf("a fatal error still wrote a report:\n%s", stdout)
+				t.Fatalf("a fatal error in --pretty mode still wrote stdout:\n%s", stdout)
+			}
+			if !strings.Contains(stderr, tt.want) {
+				t.Fatalf("stderr = %q, want %q", stderr, tt.want)
 			}
 		})
 	}
@@ -201,19 +214,26 @@ func TestHooksAuditProcessExitCodes(t *testing.T) {
 		t.Fatalf("build: %v\n%s", err, output)
 	}
 	for _, tt := range []struct {
-		name      string
-		malformed bool
-		extra     []string
-		code      int
-		stderr    string
+		name       string
+		malformed  bool
+		extra      []string
+		pretty     bool
+		code       int
+		stderrWant string
+		stdoutWant string
 	}{
 		{name: "incomplete", malformed: true, code: ExitIncomplete},
 		{name: "complete", code: 0},
-		{name: "fatal", extra: []string{"--client", "cursor"}, code: 1, stderr: `unknown client "cursor"`},
+		{name: "fatal json", extra: []string{"--client", "cursor"}, code: ExitUsage, stdoutWant: `unknown client "cursor"`},
+		{name: "fatal pretty", extra: []string{"--client", "cursor"}, pretty: true, code: ExitUsage, stderrWant: `unknown client "cursor"`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := hookstest.Build(t, tt.malformed)
-			command := exec.Command(binary, append([]string{"--resources", f.Resources, "--project", f.Project, "hooks", "audit", "--json"}, tt.extra...)...)
+			formatFlag := "--json"
+			if tt.pretty {
+				formatFlag = "--pretty"
+			}
+			command := exec.Command(binary, append([]string{"--resources", f.Resources, "--project", f.Project, "hooks", "audit", formatFlag}, tt.extra...)...)
 			command.Env = append(os.Environ(), "HOME="+f.Home, "RIG_RESOURCES=", "RIG_LANG=en")
 			var stdout, stderr bytes.Buffer
 			command.Stdout, command.Stderr = &stdout, &stderr
@@ -226,17 +246,36 @@ func TestHooksAuditProcessExitCodes(t *testing.T) {
 				t.Fatal(err)
 			}
 			if code != tt.code {
-				t.Fatalf("exit code = %d, want %d\nstderr: %s", code, tt.code, stderr.String())
+				t.Fatalf("exit code = %d, want %d\nstdout: %s\nstderr: %s", code, tt.code, stdout.String(), stderr.String())
 			}
-			if !strings.Contains(stderr.String(), tt.stderr) || (tt.stderr == "" && stderr.Len() > 0) {
-				t.Fatalf("stderr = %q, want %q", stderr.String(), tt.stderr)
+			if tt.pretty {
+				if stdout.Len() != 0 || !strings.Contains(stderr.String(), tt.stderrWant) {
+					t.Fatalf("pretty error streams: stdout=%q stderr=%q, want empty stdout and %q", stdout.String(), stderr.String(), tt.stderrWant)
+				}
+				return
 			}
-			if tt.code == 1 {
+			if stderr.Len() != 0 {
+				t.Fatalf("stderr = %q, want empty in JSON mode", stderr.String())
+			}
+			if tt.code == ExitUsage {
+				cliErr, _ := decodeFailureData[any](t, stdout.Bytes())
+				if cliErr.Code != ErrCodeUsage || !strings.Contains(cliErr.Message, tt.stdoutWant) {
+					t.Fatalf("json failure = %+v, want usage containing %q", cliErr, tt.stdoutWant)
+				}
 				return
 			}
 			var report hooks.Report
-			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil || report.Complete != (tt.code == 0) {
-				t.Fatalf("stdout report complete = %t err = %v:\n%s", report.Complete, err, stdout.String())
+			if tt.code == ExitIncomplete {
+				cliErr, partial := decodeFailureData[hooks.Report](t, stdout.Bytes())
+				if cliErr.Code != ErrCodeIncomplete {
+					t.Fatalf("error code = %q, want %q", cliErr.Code, ErrCodeIncomplete)
+				}
+				report = partial
+			} else {
+				report = decodeJSON[hooks.Report](t, stdout.Bytes())
+			}
+			if report.Complete != (tt.code == 0) {
+				t.Fatalf("stdout report complete = %t:\n%s", report.Complete, stdout.String())
 			}
 		})
 	}
@@ -244,7 +283,7 @@ func TestHooksAuditProcessExitCodes(t *testing.T) {
 
 func TestHooksAuditHelpIsLocalized(t *testing.T) {
 	for lang, want := range map[string]string{"en": "Audit every hook each client can run", "zh": "只读审计各客户端可运行的全部 Hook"} {
-		output, err := execute(t, "--lang", lang, "hooks", "--help")
+		output, err := execute(t, "--lang", lang, "--pretty", "hooks", "--help")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,7 +291,7 @@ func TestHooksAuditHelpIsLocalized(t *testing.T) {
 			t.Fatalf("%s hooks help lacks %q:\n%s", lang, want, output)
 		}
 	}
-	output, err := execute(t, "--lang", "zh", "hooks", "audit", "--help")
+	output, err := execute(t, "--lang", "zh", "--pretty", "hooks", "audit", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,12 +342,21 @@ func TestUserResourceHooksListJSONGolden(t *testing.T) {
 	if err != nil || stderr != "" {
 		t.Fatalf("hooks list --json: err = %v stderr = %q", err, stderr)
 	}
+	listed := decodeJSON[userResourceListOutput](t, []byte(stdout))
+	if listed.Kind != "hook" || listed.Total != 3 || listed.Truncated {
+		t.Fatalf("hooks list wrapper = %+v", listed)
+	}
+	itemsBytes, err := json.MarshalIndent(listed.Items, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemsBytes = append(itemsBytes, '\n')
 	want, err := os.ReadFile(filepath.Join("testdata", "hooks-list.golden.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stdout != string(want) {
-		t.Fatalf("hooks list --json changed:\n%s", stdout)
+	if !bytes.Equal(itemsBytes, want) {
+		t.Fatalf("hooks list --json items changed:\n%s", itemsBytes)
 	}
 }
 
@@ -406,7 +454,7 @@ func TestHooksAuditHumanViewNeverPrintsSecretsOrControls(t *testing.T) {
 	write(filepath.Join(f.Home, ".pi", "agent", "settings.json"), `{"packages": ["`+secretURL+`", "git:https://ci:s3cret-pw@example.invalid/team/missing.git?token=s3cret-tok"]}`)
 	write(filepath.Join(f.Home, ".pi", "agent", "git", "example.invalid", "team", "utility", "extensions", "x.ts"), "export default () => {}\n")
 
-	human, _, err := runSplit(t, append(base, "--lang", "en", "hooks", "audit")...)
+	human, _, err := runSplit(t, append(base, "--lang", "en", "--pretty", "hooks", "audit")...)
 	if ExitCode(err) != ExitIncomplete {
 		t.Fatalf("exit code = %d (err %v), want %d", ExitCode(err), err, ExitIncomplete)
 	}
@@ -476,7 +524,7 @@ func TestHooksAuditHumanViewFailsClosedOnRoundTwoEdges(t *testing.T) {
 	write(filepath.Join(f.Home, ".pi", "agent", "settings.json"), `{"packages": ["`+installed+`", "`+missing+`"]}`)
 	write(filepath.Join(f.Home, ".pi", "agent", "git", "example.invalid", "team", "utility", "extensions", "x.ts"), "export default () => {}\n")
 
-	human, _, err := runSplit(t, append(base, "--lang", "en", "hooks", "audit")...)
+	human, _, err := runSplit(t, append(base, "--lang", "en", "--pretty", "hooks", "audit")...)
 	if ExitCode(err) != ExitIncomplete {
 		t.Fatalf("exit code = %d (err %v), want %d (the missing package)", ExitCode(err), err, ExitIncomplete)
 	}
@@ -491,10 +539,7 @@ func TestHooksAuditHumanViewFailsClosedOnRoundTwoEdges(t *testing.T) {
 		}
 	}
 	raw, _, _ := runSplit(t, append(base, "hooks", "audit", "--json")...)
-	var report hooks.Report
-	if err := json.Unmarshal([]byte(raw), &report); err != nil {
-		t.Fatal(err)
-	}
+	_, report := decodeFailureData[hooks.Report](t, []byte(raw))
 	natives := map[string]bool{}
 	for _, item := range report.Items {
 		natives[item.Command], natives[item.Source.Package] = true, true

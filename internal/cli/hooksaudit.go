@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"errors"
+	"bytes"
 	"fmt"
 	"io"
 	"net/url"
@@ -10,6 +10,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/est7/agentrig/internal/client"
 	"github.com/est7/agentrig/internal/hooks"
 	"github.com/est7/agentrig/internal/i18n"
@@ -23,15 +24,14 @@ import (
 // takes no lock and creates nothing.
 func newHooksAuditCommand(options *rootOptions) *cobra.Command {
 	var clients []string
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "audit",
 		Short: "Audit every hook each client can run, read-only",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			translator, err := i18n.FromEnvironment(options.language)
 			if err != nil {
-				return err
+				return usageError("%s", err.Error())
 			}
 			resourcesRoot, err := resolveResourcesRoot(options.resourcesRoot)
 			if err != nil {
@@ -57,9 +57,6 @@ func newHooksAuditCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// A managed row naming another rig than the one on
-			// PATH is drift. Without a usable one on PATH there is nothing
-			// to compare against, which is no reason to fail the audit.
 			program, err := hooks.RunnerProgram()
 			if err != nil {
 				program = ""
@@ -75,47 +72,51 @@ func newHooksAuditCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if outputJSON {
-				err = writeJSON(command, report)
-			} else {
-				err = renderHooksAudit(command.OutOrStdout(), report, auditPaths{home: userHome, project: projectRoot}, translator)
+			if report.Complete {
+				return emitSuccess(command, options, report, emitOptions{complete: true}, func(w io.Writer) error {
+					return renderHooksAudit(w, report, auditPaths{home: userHome, project: projectRoot}, translator)
+				})
 			}
-			if err != nil {
-				return err
+			erroredCount := 0
+			for _, src := range report.Sources {
+				if src.State == hooks.SourceError {
+					erroredCount++
+				}
 			}
-			if !report.Complete {
-				return &ExitError{Code: ExitIncomplete}
+			msg := translator.Text(i18n.HooksAuditIncomplete, erroredCount)
+			if resolveFormat(command, options) == FormatText {
+				var buf bytes.Buffer
+				if err := renderHooksAudit(&buf, report, auditPaths{home: userHome, project: projectRoot}, translator); err != nil {
+					return err
+				}
+				if err := emitRaw(command, []byte(ansi.Strip(buf.String())), nil); err != nil {
+					return err
+				}
+				return incompleteError(msg, report, true)
 			}
-			return nil
+			return incompleteError(msg, report, false)
 		},
 	}
 	command.Flags().StringSliceVar(&clients, "client", nil, "client to audit (repeatable; default every client with a user hook adapter)")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
-// parseUserHookClients checks each --client against the registry; none
-// means every client with a user hook adapter.
 func parseUserHookClients(values []string, registry client.Registry, translator i18n.Translator) ([]client.ID, error) {
 	ids := make([]client.ID, 0, len(values))
 	for _, value := range values {
 		id := client.ID(value)
 		if !registry.Has(id) {
-			return nil, errors.New(translator.Text(i18n.UnknownClient, value))
+			return nil, usageError("%s", translator.Text(i18n.UnknownClient, value)).
+				WithHint("check registered clients with `rig status`")
 		}
 		if !registry.Supports(id, client.CapabilityUserHooks) {
-			return nil, errors.New(translator.Text(i18n.ClientLacksUserHooks, value))
+			return nil, preconditionError("%s", translator.Text(i18n.ClientLacksUserHooks, value))
 		}
 		ids = append(ids, id)
 	}
 	return ids, nil
 }
 
-// resolveAuditProject returns the directory the audit reads project hooks
-// from: an explicit --project exactly as given, which must be a directory,
-// or the working directory. Each client walks up from it to its own
-// project root, so a nested directory is kept rather than raised to the Git
-// root.
 func resolveAuditProject(configured string, translator i18n.Translator) (string, error) {
 	if configured == "" {
 		directory, err := os.Getwd()
@@ -130,19 +131,17 @@ func resolveAuditProject(configured string, translator i18n.Translator) (string,
 	}
 	info, err := os.Stat(directory)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return "", notFoundError("project directory not found: %s", directory)
+		}
 		return "", err
 	}
 	if !info.IsDir() {
-		return "", errors.New(translator.Text(i18n.ProjectNotDirectory, directory))
+		return "", usageError("%s", translator.Text(i18n.ProjectNotDirectory, directory))
 	}
 	return directory, nil
 }
 
-// renderHooksAudit writes the human view: one table per client, then the
-// sources that could not be read and the diagnostics. It names what each
-// hook runs without printing its command line, URL, or body, which can
-// carry credentials, and passes every config-derived cell through
-// humanText; --json carries the native fields.
 func renderHooksAudit(out io.Writer, report hooks.Report, paths auditPaths, translator i18n.Translator) error {
 	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	items := map[client.ID][]hooks.Item{}
@@ -217,8 +216,6 @@ func renderHooksAudit(out io.Writer, report hooks.Report, paths auditPaths, tran
 	return writer.Flush()
 }
 
-// hookSourceLabel names where an item comes from: its plugin or package
-// and version, its Antigravity named hook, or its file.
 func hookSourceLabel(source hooks.ItemSource, paths auditPaths) string {
 	label := paths.short(source.Path)
 	switch {
@@ -242,11 +239,6 @@ func hookEventLabel(item hooks.Item) string {
 	return item.Event + " (" + *item.Matcher + ")"
 }
 
-// hookTarget names what an item runs without what it is given: the
-// executable or module of a command, without its environment assignments
-// and arguments, or a placeholder when only the shell could tell; the host
-// of an HTTP hook; an MCP tool's server and tool; the
-// catalog file of a legacy projection.
 func hookTarget(item hooks.Item, paths auditPaths) string {
 	switch item.Type {
 	case hooks.TypeCommand, hooks.TypeModule:
@@ -281,8 +273,6 @@ func hookReasons(causes []hooks.Cause) string {
 	return strings.Join(reasons, "; ")
 }
 
-// auditPaths shortens the paths the human view prints: ./ for the audited
-// project directory, ~/ for the user's home.
 type auditPaths struct {
 	home    string
 	project string
@@ -299,7 +289,6 @@ func (p auditPaths) short(path string) string {
 	return path
 }
 
-// humanRow writes one indented table row, each cell made safe to print.
 func humanRow(writer io.Writer, cells ...string) {
 	for index, cell := range cells {
 		cells[index] = humanText(cell)

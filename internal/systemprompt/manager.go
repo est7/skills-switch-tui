@@ -75,21 +75,37 @@ func (m Manager) GeneratedPath(group Group) string {
 }
 
 func (m Manager) SetEnabled(groups []Group, enabled bool) error {
+	_, err := m.SetEnabledWithResult(groups, enabled)
+	return err
+}
+
+// SetEnabledWithResult enables or disables groups and reports whether any
+// generated prompt or symlink changed.
+func (m Manager) SetEnabledWithResult(groups []Group, enabled bool) (bool, error) {
+	changed := false
 	if enabled {
 		for _, group := range groups {
 			if group.Mode == client.PromptConcat {
-				if _, err := m.Build(group); err != nil {
-					return err
+				built, err := m.Build(group)
+				if err != nil {
+					return false, err
+				}
+				if built.Changed {
+					changed = true
 				}
 			}
 		}
 	}
 	files, err := m.projectionFiles(groups)
 	if err != nil {
-		return err
+		return false, err
 	}
 	links := linkprojection.Manager{Label: "system prompt"}
-	return links.SetEnabled(files, enabled)
+	linksChanged, err := links.SetEnabledWithResult(files, enabled)
+	if err != nil {
+		return false, err
+	}
+	return changed || linksChanged, nil
 }
 
 func (m Manager) projectionFiles(groups []Group) ([]linkprojection.File, error) {

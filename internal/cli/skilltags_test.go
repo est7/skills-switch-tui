@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,10 +35,7 @@ func TestSkillsTagLifecycleListFilterAndBatchToggle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skills tag add: %v\n%s", err, out)
 	}
-	var added tagListItem
-	if err := json.Unmarshal(out, &added); err != nil {
-		t.Fatalf("decode tag add JSON: %v\n%s", err, out)
-	}
+	added := decodeJSON[tagListItem](t, out)
 	if added.Name != "ui" || added.SkillCount != 3 || added.Description != "UI polish skills" {
 		t.Fatalf("added tag = %#v", added)
 	}
@@ -49,11 +45,8 @@ func TestSkillsTagLifecycleListFilterAndBatchToggle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skills tag list: %v", err)
 	}
-	var listed []tagListItem
-	if err := json.Unmarshal(listOut, &listed); err != nil {
-		t.Fatalf("decode tag list JSON: %v\n%s", err, listOut)
-	}
-	if len(listed) != 1 || listed[0].Name != "ui" || len(listed[0].Resolved) != 3 {
+	listed := decodeJSON[tagListOutput](t, listOut)
+	if len(listed.Items) != 1 || listed.Items[0].Name != "ui" || len(listed.Items[0].Resolved) != 3 {
 		t.Fatalf("tag list = %#v", listed)
 	}
 
@@ -62,10 +55,7 @@ func TestSkillsTagLifecycleListFilterAndBatchToggle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skills tag show: %v", err)
 	}
-	var shown tagShowOutput
-	if err := json.Unmarshal(showOut, &shown); err != nil {
-		t.Fatalf("decode tag show JSON: %v\n%s", err, showOut)
-	}
+	shown := decodeJSON[tagShowOutput](t, showOut)
 	if shown.Name != "ui" || len(shown.Resolved) != 3 {
 		t.Fatalf("tag show = %#v", shown)
 	}
@@ -75,14 +65,11 @@ func TestSkillsTagLifecycleListFilterAndBatchToggle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skills list --tag ui: %v", err)
 	}
-	var skillsList listOutput
-	if err := json.Unmarshal(filteredOut, &skillsList); err != nil {
-		t.Fatalf("decode skills list JSON: %v\n%s", err, filteredOut)
+	skillsList := decodeJSON[listOutput](t, filteredOut)
+	if len(skillsList.Items) != 3 {
+		t.Fatalf("filtered skills count = %d, want 3: %#v", len(skillsList.Items), skillsList.Items)
 	}
-	if len(skillsList.Skills) != 3 {
-		t.Fatalf("filtered skills count = %d, want 3: %#v", len(skillsList.Skills), skillsList.Skills)
-	}
-	for _, skill := range skillsList.Skills {
+	for _, skill := range skillsList.Items {
 		if !slices.Contains(skill.Tags, "ui") {
 			t.Fatalf("skill %s missing ui tag: %v", skill.ID, skill.Tags)
 		}
@@ -97,10 +84,7 @@ func TestSkillsTagLifecycleListFilterAndBatchToggle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skills enable --tag ui: %v\n%s", err, enableOut)
 	}
-	var toggleOut skillToggleOutput
-	if err := json.Unmarshal(enableOut, &toggleOut); err != nil {
-		t.Fatalf("decode enable JSON: %v\n%s", err, enableOut)
-	}
+	toggleOut := decodeJSON[skillToggleOutput](t, enableOut)
 	if len(toggleOut.Applied) != 1 || len(toggleOut.Applied[0].Skills) != 2 {
 		t.Fatalf("applied = %#v, want 2 project skills", toggleOut.Applied)
 	}
@@ -120,7 +104,7 @@ func TestSkillsTagLifecycleListFilterAndBatchToggle(t *testing.T) {
 	}
 
 	// Deleting a tagged local skill cleans its tag reference so doctor stays healthy.
-	if _, err := execute(t, append(base, "skills", "delete", "local-shared/solo/solo", "--yes")...); err != nil {
+	if _, err := execute(t, append(base, "skills", "delete", "local-shared/solo/solo", "--confirm", "local-shared/solo/solo")...); err != nil {
 		t.Fatalf("skills delete solo: %v", err)
 	}
 	if doctorOut, err := execute(t, append(base, "doctor", "--json")...); err != nil {
@@ -141,10 +125,7 @@ func TestSkillsTagLifecycleListFilterAndBatchToggle(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected doctor failure for dangling tag reference:\n%s", doctorOut)
 	}
-	var report doctorOutput
-	if err := json.Unmarshal(doctorOut, &report); err != nil {
-		t.Fatalf("decode doctor JSON: %v\n%s", err, doctorOut)
-	}
+	_, report := decodeFailureDetails[doctorOutput](t, doctorOut)
 	foundGhost := false
 	for _, issue := range report.Issues {
 		if issue.Kind == "tag" && issue.Resource == "ghost" && issue.State == "missing-skill" {
@@ -165,7 +146,7 @@ func TestSkillsTagLifecycleListFilterAndBatchToggle(t *testing.T) {
 }
 
 func TestSkillsTagHelpIsLocalized(t *testing.T) {
-	help, err := execute(t, "--lang", "zh", "skills", "tag", "--help")
+	help, err := execute(t, "--lang", "zh", "--pretty", "skills", "tag", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,14 +157,14 @@ func TestSkillsTagHelpIsLocalized(t *testing.T) {
 	}
 
 	// Verify remove --exclude help describes lifting exclusions (not adding exclusions) in EN & ZH.
-	enRemoveHelp, err := execute(t, "--lang", "en", "skills", "tag", "remove", "--help")
+	enRemoveHelp, err := execute(t, "--lang", "en", "--pretty", "skills", "tag", "remove", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(enRemoveHelp), "skill ID to remove from exclusions") || strings.Contains(string(enRemoveHelp), "exclude from source inheritance") {
 		t.Fatalf("EN skills tag remove --help has wrong --exclude text:\n%s", enRemoveHelp)
 	}
-	zhRemoveHelp, err := execute(t, "--lang", "zh", "skills", "tag", "remove", "--help")
+	zhRemoveHelp, err := execute(t, "--lang", "zh", "--pretty", "skills", "tag", "remove", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +183,7 @@ func TestSkillsTagHelpIsLocalized(t *testing.T) {
 		{"zh", "enable", "Skill、来源或标签"},
 		{"zh", "disable", "Skill、来源或标签"},
 	} {
-		out, err := execute(t, "--lang", tc.lang, "skills", tc.verb, "--help")
+		out, err := execute(t, "--lang", tc.lang, "--pretty", "skills", tc.verb, "--help")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -234,7 +215,7 @@ func TestSkillsDeleteStandaloneAndLastGroupSkillPrunesTagSource(t *testing.T) {
 	}
 
 	// Delete standalone local skill -> source disappears -> tag source ref must be pruned.
-	if _, err := execute(t, append(base, "skills", "delete", "local-shared/solo/solo", "--yes")...); err != nil {
+	if _, err := execute(t, append(base, "skills", "delete", "local-shared/solo/solo", "--confirm", "local-shared/solo/solo")...); err != nil {
 		t.Fatalf("delete standalone local skill: %v", err)
 	}
 	if doctorOut, err := execute(t, append(base, "doctor", "--json")...); err != nil {
@@ -242,7 +223,7 @@ func TestSkillsDeleteStandaloneAndLastGroupSkillPrunesTagSource(t *testing.T) {
 	}
 
 	// Delete last skill in a 1-skill local group -> empty group disappears -> tag source ref must be pruned.
-	if _, err := execute(t, append(base, "skills", "delete", "local-shared/design/layout", "--yes")...); err != nil {
+	if _, err := execute(t, append(base, "skills", "delete", "local-shared/design/layout", "--confirm", "local-shared/design/layout")...); err != nil {
 		t.Fatalf("delete last group skill: %v", err)
 	}
 	if doctorOut, err := execute(t, append(base, "doctor", "--json")...); err != nil {
@@ -278,17 +259,17 @@ func TestSkillsTagStateDuplicateDisableSymmetryBrokenPeerAndEmptyListJSON(t *tes
 		t.Fatal(err)
 	}
 
-	// Empty --tag intersection JSON must emit "skills": [] instead of null.
+	// Empty --tag intersection JSON must emit "items": [] instead of null.
 	emptyJSON, err := execute(t, append(base, "skills", "list", "--tag", "ui", "--tag", "other", "--json")...)
 	if err != nil {
 		t.Fatalf("skills list empty intersection: %v", err)
 	}
-	if strings.Contains(string(emptyJSON), `"skills": null`) || !strings.Contains(string(emptyJSON), `"skills": []`) {
-		t.Fatalf("expected empty skills array [], got:\n%s", emptyJSON)
+	if strings.Contains(string(emptyJSON), `"items": null`) || !strings.Contains(string(emptyJSON), `"items": []`) {
+		t.Fatalf("expected empty items array [], got:\n%s", emptyJSON)
 	}
 
 	// Chinese tag show localizes sources/exclude labels.
-	zhShow, err := execute(t, append(base, "--lang", "zh", "skills", "tag", "show", "ui")...)
+	zhShow, err := execute(t, append(base, "--lang", "zh", "--pretty", "skills", "tag", "show", "ui")...)
 	if err != nil {
 		t.Fatalf("zh skills tag show: %v", err)
 	}
@@ -313,10 +294,7 @@ func TestSkillsTagStateDuplicateDisableSymmetryBrokenPeerAndEmptyListJSON(t *tes
 	if err != nil {
 		t.Fatalf("enable --tag with StateDuplicate failed: %v\n%s", err, enableOut)
 	}
-	var enableRes skillToggleOutput
-	if err := json.Unmarshal(enableOut, &enableRes); err != nil {
-		t.Fatal(err)
-	}
+	enableRes := decodeJSON[skillToggleOutput](t, enableOut)
 	if len(enableRes.SkippedGlobal) != 2 {
 		t.Fatalf("expected solo skippedGlobal on both codex and agy, got %#v", enableRes.SkippedGlobal)
 	}
@@ -329,10 +307,7 @@ func TestSkillsTagStateDuplicateDisableSymmetryBrokenPeerAndEmptyListJSON(t *tes
 	if err != nil {
 		t.Fatalf("disable --tag with StateDuplicate failed: %v\n%s", err, disableDupOut)
 	}
-	var disableDupRes skillToggleOutput
-	if err := json.Unmarshal(disableDupOut, &disableDupRes); err != nil {
-		t.Fatal(err)
-	}
+	disableDupRes := decodeJSON[skillToggleOutput](t, disableDupOut)
 	// On codex, solo was StateDuplicate so it IS disabled in project scope (2 skills).
 	if len(disableDupRes.Applied) == 0 || !slices.Contains(disableDupRes.Applied[0].Skills, "local-shared/solo/solo") {
 		t.Fatalf("expected duplicate solo included in codex disable applied, got %#v", disableDupRes.Applied)
@@ -347,10 +322,7 @@ func TestSkillsTagStateDuplicateDisableSymmetryBrokenPeerAndEmptyListJSON(t *tes
 	if err != nil {
 		t.Fatalf("disable --tag global-only symmetry JSON: %v\n%s", err, disableSymJSON)
 	}
-	var disableSymRes skillToggleOutput
-	if err := json.Unmarshal(disableSymJSON, &disableSymRes); err != nil {
-		t.Fatal(err)
-	}
+	disableSymRes := decodeJSON[skillToggleOutput](t, disableSymJSON)
 	if len(disableSymRes.Applied) != 1 || !slices.Equal(disableSymRes.Applied[0].Skills, []string{"local-shared/design/layout"}) {
 		t.Fatalf("disable --tag should omit global-only solo from applied, got %#v", disableSymRes.Applied)
 	}
@@ -358,7 +330,7 @@ func TestSkillsTagStateDuplicateDisableSymmetryBrokenPeerAndEmptyListJSON(t *tes
 	if _, err := execute(t, append(base, "skills", "enable", "--tag", "ui", "--client", "codex")...); err != nil {
 		t.Fatal(err)
 	}
-	disableHuman, err := execute(t, append(base, "--lang", "en", "skills", "disable", "--tag", "ui", "--client", "codex")...)
+	disableHuman, err := execute(t, append(base, "--lang", "en", "--pretty", "skills", "disable", "--tag", "ui", "--client", "codex")...)
 	if err != nil {
 		t.Fatalf("disable --tag human: %v", err)
 	}
