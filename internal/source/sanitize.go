@@ -26,25 +26,23 @@ func SanitizeURL(raw string) string {
 		return raw
 	}
 	if strings.Contains(trimmed, "://") {
-		if parsed, err := url.Parse(trimmed); err == nil && parsed.Host != "" {
-			parsed.User = nil
-			parsed.RawQuery = ""
-			parsed.Fragment = ""
-			return parsed.String()
-		}
-		// Malformed scheme URL with userinfo: drop userinfo conservatively.
-		if scheme, rest, ok := strings.Cut(trimmed, "://"); ok {
-			if at := strings.Index(rest, "@"); at >= 0 {
-				rest = rest[at+1:]
+		if !strings.ContainsAny(trimmed, " \t\r\n") {
+			if parsed, err := url.Parse(trimmed); err == nil && parsed.Host != "" && !strings.Contains(parsed.Host, "@") {
+				parsed.User = nil
+				parsed.RawQuery = ""
+				parsed.Fragment = ""
+				return parsed.String()
 			}
-			if idx := strings.IndexAny(rest, "?#"); idx >= 0 {
-				rest = rest[:idx]
-			}
-			return scheme + "://" + rest
 		}
+		// Fail closed on malformed or whitespace-containing scheme URLs so
+		// password fragments containing extra '@' or spaces can never survive.
+		return "<redacted-url>"
 	}
 	// Strip user:pass@ in SCP-style remotes while keeping harmless git@host:path.
 	if before, after, ok := strings.Cut(trimmed, "@"); ok && strings.Contains(before, ":") && !strings.ContainsAny(before, "/\\") {
+		if strings.ContainsAny(trimmed, " \t\r\n") || strings.Contains(after, "@") {
+			return "<redacted-url>"
+		}
 		return after
 	}
 	return raw

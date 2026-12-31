@@ -197,13 +197,28 @@ func lookupCommandShorthand(cmd *cobra.Command, ch string) *pflagFlag {
 	return nil
 }
 
+// resolveTargetCommand resolves the leaf command using Cobra's own Find so
+// pre-leaf option values (e.g., `rig mcp --arg --json add ...`) use the target
+// leaf's actual flag definitions rather than the parent group's.
+func resolveTargetCommand(root *cobra.Command, args []string) *cobra.Command {
+	if root == nil {
+		return nil
+	}
+	target, _, err := root.Find(args)
+	if err == nil && target != nil {
+		return target
+	}
+	return root
+}
+
 // parseOutputFormatFlags interprets --json[=bool], --pretty[=bool], and
-// --fields[=val] using root's actual Cobra/pflag flag definitions so separate
-// option values (e.g., `--arg --json` or `--project --json`) are never mistaken
-// for output-format flags.
+// --fields[=val] using the resolved leaf command's actual Cobra/pflag flag
+// definitions so separate option values (both before and after the leaf token,
+// e.g. `rig mcp --arg --json add ...` or `rig version --project --json`) are
+// never mistaken for output-format flags.
 func parseOutputFormatFlags(root *cobra.Command, args []string) parsedFormatFlags {
 	var out parsedFormatFlags
-	cur := root
+	target := resolveTargetCommand(root, args)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -238,7 +253,7 @@ func parseOutputFormatFlags(root *cobra.Command, args []string) parsedFormatFlag
 				}
 			default:
 				if !hasEq {
-					if f := lookupCommandFlag(cur, name); f != nil && f.Value.Type() != "bool" && i+1 < len(args) {
+					if f := lookupCommandFlag(target, name); f != nil && f.Value.Type() != "bool" && i+1 < len(args) {
 						i++
 					}
 				}
@@ -247,16 +262,11 @@ func parseOutputFormatFlags(root *cobra.Command, args []string) parsedFormatFlag
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
 			if len(a) == 2 {
-				if f := lookupCommandShorthand(cur, a[1:]); f != nil && f.Value.Type() != "bool" && i+1 < len(args) {
+				if f := lookupCommandShorthand(target, a[1:]); f != nil && f.Value.Type() != "bool" && i+1 < len(args) {
 					i++
 				}
 			}
 			continue
-		}
-		if cur != nil {
-			if child := findDirectSubcommand(cur, a); child != nil {
-				cur = child
-			}
 		}
 	}
 	return out
@@ -288,41 +298,10 @@ func activeFieldsForError(opts *rootOptions, parsed parsedFormatFlags) []string 
 }
 
 // isHooksRunArgs reports whether args target the native hook pass-through
-// command `hooks run`, respecting actual Cobra/pflag value boundaries.
+// command `hooks run`, using Cobra's own command resolution.
 func isHooksRunArgs(root *cobra.Command, args []string) bool {
-	cur := root
-	var words []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			break
-		}
-		if strings.HasPrefix(a, "--") {
-			name, _, hasEq := strings.Cut(strings.TrimPrefix(a, "--"), "=")
-			if !hasEq {
-				if f := lookupCommandFlag(cur, name); f != nil && f.Value.Type() != "bool" && i+1 < len(args) {
-					i++
-				}
-			}
-			continue
-		}
-		if strings.HasPrefix(a, "-") && len(a) > 1 {
-			if len(a) == 2 {
-				if f := lookupCommandShorthand(cur, a[1:]); f != nil && f.Value.Type() != "bool" && i+1 < len(args) {
-					i++
-				}
-			}
-			continue
-		}
-		if cur != nil {
-			if child := findDirectSubcommand(cur, a); child != nil {
-				cur = child
-			}
-		}
-		words = append(words, a)
-		if len(words) >= 2 {
-			break
-		}
+	if target := resolveTargetCommand(root, args); target != nil && commandContractKey(target) == "hooks run" {
+		return true
 	}
-	return len(words) >= 2 && words[0] == "hooks" && words[1] == "run"
+	return false
 }

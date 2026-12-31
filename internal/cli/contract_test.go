@@ -807,6 +807,21 @@ func TestFormatPreScanRespectsSeparateFlagValues(t *testing.T) {
 		t.Fatalf("mcp.json missing literal --json arg: err=%v\n%s", err, raw)
 	}
 
+	// Pre-leaf separate option values (`rig mcp --arg --json add ... --pretty` and mirrored `--arg --pretty ... --json`)
+	// must resolve the leaf's flags rather than misclassifying the value as a format flag.
+	stdout, stderr, err = runSplit(t, append(base, "mcp", "--arg", "--json", "add", "preleaf-json", "--command", "echo", "--pretty")...)
+	if err != nil || stderr != "" || !strings.Contains(stdout, "preleaf-json") {
+		t.Fatalf("pre-leaf --arg --json --pretty: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+	stdout, stderr, err = runSplit(t, append(base, "mcp", "--arg", "--pretty", "add", "preleaf-pretty", "--command", "echo", "--json")...)
+	if err != nil || stderr != "" {
+		t.Fatalf("pre-leaf --arg --pretty --json: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+	added := decodeJSON[mcpAddOutput](t, []byte(stdout))
+	if len(added.Added) != 1 || added.Added[0] != "preleaf-pretty" {
+		t.Fatalf("pre-leaf added = %+v", added)
+	}
+
 	// `--project --json` supplies "--json" as the value of persistent flag --project.
 	stdout, stderr, err = runSplit(t, "version", "--project", "--json", "--pretty")
 	if err != nil || stderr != "" || !strings.HasPrefix(stdout, "rig test") {
@@ -815,27 +830,49 @@ func TestFormatPreScanRespectsSeparateFlagValues(t *testing.T) {
 }
 
 func TestMalformedCredentialedURLNeverLeaksPasswordInValidationError(t *testing.T) {
-	badURL := "https://ci:synth-pw-777@example.invalid/owner/../repo.git"
-	// JSON mode
-	stdout, stderr, err := runSplit(t, "sources", "add", badURL)
-	if ExitCode(err) != ExitUsage || stderr != "" {
-		t.Fatalf("malformed URL json: code=%d err=%v stderr=%q stdout=%q", ExitCode(err), err, stderr, stdout)
+	cases := []struct {
+		name   string
+		badURL string
+		secret string
+	}{
+		{
+			name:   "plain userinfo with traversal",
+			badURL: "https://ci:synth-pw-777@example.invalid/owner/../repo.git",
+			secret: "synth-pw-777",
+		},
+		{
+			name:   "unescaped at-sign and space in password",
+			badURL: "https://ci:synth-pw-111@suffix-leak-222 part@example.invalid/owner/../repo.git",
+			secret: "suffix-leak-222",
+		},
+		{
+			name:   "malformed percent escape with multiple at-signs",
+			badURL: "https://ci:bad%ZZpw-333@second-secret-444@example.invalid/owner/../repo.git",
+			secret: "second-secret-444",
+		},
 	}
-	if strings.Contains(stdout, "synth-pw-777") {
-		t.Fatalf("malformed URL json leaked password:\n%s", stdout)
-	}
-	cliErr, _ := decodeFailureData[any](t, []byte(stdout))
-	if cliErr.Code != ErrCodeInvalidInput {
-		t.Fatalf("error code = %q, want %q", cliErr.Code, ErrCodeInvalidInput)
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, err := runSplit(t, "sources", "add", tc.badURL)
+			if ExitCode(err) != ExitUsage || stderr != "" {
+				t.Fatalf("malformed URL json: code=%d err=%v stderr=%q stdout=%q", ExitCode(err), err, stderr, stdout)
+			}
+			if strings.Contains(stdout, tc.secret) {
+				t.Fatalf("malformed URL json leaked %q:\n%s", tc.secret, stdout)
+			}
+			cliErr, _ := decodeFailureData[any](t, []byte(stdout))
+			if cliErr.Code != ErrCodeInvalidInput {
+				t.Fatalf("error code = %q, want %q", cliErr.Code, ErrCodeInvalidInput)
+			}
 
-	// --pretty mode
-	stdout, stderr, err = runSplit(t, "sources", "add", badURL, "--pretty")
-	if ExitCode(err) != ExitUsage || stdout != "" || stderr == "" {
-		t.Fatalf("malformed URL pretty: code=%d stdout=%q stderr=%q", ExitCode(err), stdout, stderr)
-	}
-	if strings.Contains(stderr, "synth-pw-777") {
-		t.Fatalf("malformed URL pretty stderr leaked password:\n%s", stderr)
+			stdout, stderr, err = runSplit(t, "sources", "add", tc.badURL, "--pretty")
+			if ExitCode(err) != ExitUsage || stdout != "" || stderr == "" {
+				t.Fatalf("malformed URL pretty: code=%d stdout=%q stderr=%q", ExitCode(err), stdout, stderr)
+			}
+			if strings.Contains(stderr, tc.secret) {
+				t.Fatalf("malformed URL pretty stderr leaked %q:\n%s", tc.secret, stderr)
+			}
+		})
 	}
 }
 
@@ -920,5 +957,26 @@ func TestSkillsDeleteDryRunChecksReadOnlyStagingParentPermission(t *testing.T) {
 	cliErr, _ := decodeFailureData[any](t, []byte(stdout))
 	if cliErr.Code != ErrCodePermissionDenied {
 		t.Fatalf("error code = %q, want %q", cliErr.Code, ErrCodePermissionDenied)
+	}
+
+	// Restore staging parent and make the target skill directory itself 0555:
+	// cross-parent staging rename updates target/.. and fails EACCES on POSIX,
+	// so --dry-run must reject with exit 3 permission_denied too.
+	if err := os.Chmod(parentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetDir := filepath.Join(parentDir, "alpha")
+	if err := os.Chmod(targetDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(targetDir, 0o755) })
+
+	stdout, stderr, err = runSplit(t, append(base, "skills", "delete", "local-shared/core/alpha", "--dry-run")...)
+	if ExitCode(err) != ExitAuth || stderr != "" {
+		t.Fatalf("dry-run with 0555 target dir: code=%d err=%v stderr=%q stdout=%q", ExitCode(err), err, stderr, stdout)
+	}
+	cliErr, _ = decodeFailureData[any](t, []byte(stdout))
+	if cliErr.Code != ErrCodePermissionDenied {
+		t.Fatalf("0555 target dir error code = %q, want %q", cliErr.Code, ErrCodePermissionDenied)
 	}
 }

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -102,7 +103,19 @@ func safeQuoteInput(v string) string {
 
 func safeQuoteForKind(v string, kind InputKind) string {
 	if kind == KindURL {
-		v = source.SanitizeURL(v)
+		// Fail closed on URL validation errors: emit only a cleanly parsed
+		// host/path without userinfo/query/fragment, or a fixed placeholder.
+		if !strings.ContainsAny(v, " \t\r\n") && strings.Contains(v, "://") {
+			if parsed, err := url.Parse(v); err == nil && parsed.Host != "" && !strings.Contains(parsed.Host, "@") && !strings.Contains(v, "%") {
+				clean := &url.URL{
+					Scheme: parsed.Scheme,
+					Host:   parsed.Host,
+					Path:   parsed.Path,
+				}
+				return safeQuoteInput(clean.String())
+			}
+		}
+		return `"<url>"`
 	}
 	return safeQuoteInput(v)
 }

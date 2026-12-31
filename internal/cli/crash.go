@@ -53,6 +53,7 @@ func redactCrashStack(s string) string {
 // "<redacted>" so structured payloads such as inline MCP JSON never reach crash
 // reports.
 func redactCrashArgs(root *cobra.Command, args []string) []string {
+	target := resolveTargetCommand(root, args)
 	cur := root
 	out := make([]string, 0, len(args))
 	expectValue := false
@@ -80,7 +81,7 @@ func redactCrashArgs(root *cobra.Command, args []string) []string {
 				out = append(out, name)
 				continue
 			}
-			f := lookupCommandFlag(cur, flagName)
+			f := lookupCommandFlag(target, flagName)
 			switch {
 			case f != nil && f.Value.Type() == "bool":
 				out = append(out, name)
@@ -100,7 +101,7 @@ func redactCrashArgs(root *cobra.Command, args []string) []string {
 			if arg == "-h" || arg == "-y" {
 				out = append(out, arg)
 			} else if len(arg) == 2 {
-				if f := lookupCommandShorthand(cur, arg[1:]); f != nil {
+				if f := lookupCommandShorthand(target, arg[1:]); f != nil {
 					out = append(out, arg)
 					if f.Value.Type() != "bool" {
 						expectValue = true

@@ -468,6 +468,9 @@ func validateRemoveLocalResource(resourcesRoot, targetPath string) (absTarget, p
 	if err := checkDirWritable(parentDir); err != nil {
 		return "", "", fmt.Errorf("stage delete target: %w", err)
 	}
+	if err := checkDirWritable(absTarget); err != nil {
+		return "", "", fmt.Errorf("remove local resource: %w", err)
+	}
 	return absTarget, parentDir, nil
 }
 
