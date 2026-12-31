@@ -141,6 +141,7 @@ func newRootCommandWithOptions(version string) (*cobra.Command, *rootOptions) {
 	command.Flags().BoolVar(&options.showVersion, "version", false, translator.Text(i18n.VersionFlag))
 
 	command.AddCommand(newSkillsCommand(options))
+	command.AddCommand(newSkillCommand(options))
 	command.AddCommand(newResolveCommand(options))
 	command.AddCommand(newStatusCommand(options))
 	command.AddCommand(newInitCommand(options))
@@ -886,6 +887,9 @@ func localizeCommandTree(root *cobra.Command, translator i18n.Translator) {
 		case "skills":
 			command.Short = translator.Text(i18n.SkillsCommandShort)
 			localizeSkillsCommands(command, translator)
+		case "skill":
+			command.Short = translator.Text(i18n.SkillGuideCommandShort)
+			localizeSkillGuideCommands(command, translator)
 		case "resolve":
 			command.Short = translator.Text(i18n.ResolveShort)
 		case "mcp":
@@ -955,6 +959,32 @@ func localizeSkillsCommands(command *cobra.Command, translator i18n.Translator) 
 			localizeOutputFlags(child, translator)
 		case "tag":
 			localizeSkillTagCommands(child, translator)
+		}
+	}
+}
+
+func localizeSkillGuideCommands(command *cobra.Command, translator i18n.Translator) {
+	for _, child := range command.Commands() {
+		switch child.Name() {
+		case "list":
+			child.Short = translator.Text(i18n.SkillGuideListShort)
+			localizeOutputFlags(child, translator)
+			if flag := child.Flags().Lookup("text"); flag != nil {
+				flag.Usage = translator.Text(i18n.SkillGuideTextFlag)
+			}
+		case "show":
+			child.Short = translator.Text(i18n.SkillGuideShowShort)
+			if flag := child.Flags().Lookup("text"); flag != nil {
+				flag.Usage = translator.Text(i18n.SkillGuideTextFlag)
+			}
+		case "install":
+			child.Short = translator.Text(i18n.SkillGuideInstallShort)
+			if flag := child.Flags().Lookup("dir"); flag != nil {
+				flag.Usage = translator.Text(i18n.SkillGuideDirFlag)
+			}
+			if flag := child.Flags().Lookup("dry-run"); flag != nil {
+				flag.Usage = translator.Text(i18n.SkillGuideDryRunFlag)
+			}
 		}
 	}
 }

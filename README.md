@@ -136,7 +136,7 @@ make check # what a change must pass before it lands
 
 ## Usage
 
-Every mutating capability is a first-class CLI subcommand grouped under its resource noun — `skills`, `mcp`, `sources`, `commands`, `hooks`, `agents`, `output-styles`, `prompts`, `plugins` — alongside the top-level `resolve`, `init`, `status`, `doctor`, `tui`, `schema`, and `version`. Project commands act on the nearest Git root or an explicit `--project`; global operations (`mcp --scope global`, `commands --scope global`, `agents`, `output-styles`, `prompts`, `hooks bundle`, and global-only `plugins`) do not require a Git project; `resolve` also works in non-Git directories. The TUI exposes the same mutation surfaces.
+Every mutating capability is a first-class CLI subcommand grouped under its resource noun — `skills`, `mcp`, `sources`, `commands`, `hooks`, `agents`, `output-styles`, `prompts`, `plugins` — alongside the top-level `resolve`, `skill`, `init`, `status`, `doctor`, `tui`, `schema`, and `version`. Project commands act on the nearest Git root or an explicit `--project`; global operations (`mcp --scope global`, `commands --scope global`, `agents`, `output-styles`, `prompts`, `hooks bundle`, and global-only `plugins`) do not require a Git project; `resolve` also works in non-Git directories; `skill`, `schema`, and `version` work offline with empty `HOME` and no config. The TUI exposes the same mutation surfaces.
 
 ### Agent-CLI contract
 
@@ -194,6 +194,24 @@ Author a local Skill instead of vendoring one, then enable it like any other:
 ```sh
 rig skills create make-goal --description "Draft a project goal."
 rig skills enable local-shared/make-goal/make-goal --client claude
+```
+
+### Embedded operator skill (`rig skill`) and reverse resolution (`rig resolve`)
+
+AgentRig ships a version-locked, topic-based operator guide inside the `rig` binary (no self-referential vendor submodule):
+
+```sh
+# Read the embedded topic index or a single topic as raw markdown (offline, no config required)
+rig skill list --text
+rig skill show resolve --text
+
+# Install the thin SKILL.md stub (defaults to ~/.agents/resources/skills/local/shared when present, else ~/.agents/skills)
+rig skill install --dry-run
+rig skill install
+
+# Resolve any catalog ID, short name, or projection path to authoritative SSOT ownership before editing
+rig resolve .agents/skills/demo/SKILL.md
+rig resolve demo
 ```
 
 The sections below detail each surface: vendor source registration and discovery, non-interactive operations, and TUI keys.

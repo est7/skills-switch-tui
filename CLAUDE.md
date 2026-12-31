@@ -45,7 +45,8 @@ Build the CLI path first, then wrap it in UI. A capability that exists only in t
 ## Code Map
 
 - `cmd/rig`: executable entry point and build-time version variable.
-- `internal/resolve`: read-only reverse and source resolution (`rig resolve <target>`) mapping catalog IDs, short names, symlinks, managed copies (`.rig-managed.json`), generated prompts, and unmanaged paths to ownership (`local|vendor|archived|unmanaged`), editability, offline sanitized vendor `remoteUrl`, active projections, and actionable `nextAction`.
+- `internal/guide`: version-locked, topic-based embedded operator skill (`//go:embed topics/*.md`, `MaxTopic = 8 << 10`, `MaxIndex = 1536`, `StubMarker = "rig-stub"`, thin `SKILL.md` stub front-loading the locate-before-edit SOP, and atomic non-clobbering `Install` for `rig skill list|show|install`).
+- `internal/resolve`: read-only reverse and source resolution (`rig resolve <target>`) mapping catalog IDs, short names, symlinks, managed copies (`.rig-managed.json`), generated prompts, live materialized MCP/hook configs, and unmanaged paths to ownership (`local|vendor|archived|unmanaged`), editability, offline sanitized vendor `remoteUrl`, active projections, and actionable `nextAction`.
 - `internal/cli`: Cobra commands, dual-audience single stdout emitter (`envelope.go`), pre-I/O zero-trust input validation (`validate.go`), single-source command contracts (`contract.go`), offline `schema`/`version` (`schema.go`), semantic exit codes (`exitcode.go`), and top-level panic recovery with redacted crash dumps (`execute.go`, `crash.go`).
 - `scripts/cli-contract.env`: tracked black-box contract gate profile for `verify-cli-contract.sh`.
 - `internal/bootstrap`: idempotent `rig init` orchestration.
