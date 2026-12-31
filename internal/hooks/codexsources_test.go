@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // The cases in this file name the hooks Codex loads from a layout. The audit

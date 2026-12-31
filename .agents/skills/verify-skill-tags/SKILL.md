@@ -23,9 +23,9 @@ Unit tests check fixed scenarios, whereas these two compact TLA+ models exhausti
 | `NoEmptyGhostTag` | An existing tag with no description always carries at least one configured source, skill, or exclude reference. | Empty zombie tags cluttering `skills tag list` and the TUI after removing all members. |
 | `BidirectionalResolution` | `resolveTags` attaches `skill.Tags` and `source.Tags` in exact bidirectional agreement with `(Sources ∪ Skills) \ Exclude` over live catalog entries. | Tag filtering, TUI grouping, and `skills tag show` disagreeing on which skills belong to a tag. |
 | `NoOrphanExclude` | Every skill in `tag.Exclude` belongs to a source currently attached in `tag.Sources`. | Zero-skill tags surviving on orphan excludes and silently hiding skills if their source is attached later. |
-| `NoDanglingLocalSourceRef` | Every local source in `tag.Sources` still exists in the loaded catalog (even after deleting its last skill). | `skills-switch doctor` failing with `missing-source` after deleting a local skill. |
-| `NoDanglingVendorSourceRef` | Every vendor source in `tag.Sources` matches its current registration and checkout path across `Migrate` (and rollback) and `Remove`. | `skills-switch doctor` failing with `missing-source` after vendor migration or removal. |
-| `NoDanglingSkillOrExcludeRef` | Every skill ID in `tag.Skills ∪ tag.Exclude` exists in the loaded catalog. | `skills-switch doctor` failing with `missing-skill` or `missing-exclude` after tag edits. |
+| `NoDanglingLocalSourceRef` | Every local source in `tag.Sources` still exists in the loaded catalog (even after deleting its last skill). | `rig doctor` failing with `missing-source` after deleting a local skill. |
+| `NoDanglingVendorSourceRef` | Every vendor source in `tag.Sources` matches its current registration and checkout path across `Migrate` (and rollback) and `Remove`. | `rig doctor` failing with `missing-source` after vendor migration or removal. |
+| `NoDanglingSkillOrExcludeRef` | Every skill ID in `tag.Skills ∪ tag.Exclude` exists in the loaded catalog. | `rig doctor` failing with `missing-skill` or `missing-exclude` after tag edits. |
 
 ### Model 2: `SkillTagsToggle.tla`
 

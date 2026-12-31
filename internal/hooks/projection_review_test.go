@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // The tests in this file pin codex-23's round 1 review findings S2-1..S2-4

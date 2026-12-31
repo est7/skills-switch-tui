@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // Options is one audit's inputs. ProjectRoot and ResourcesRoot are optional:
@@ -17,7 +17,7 @@ import (
 // resources root it reports no legacy projections and judges no managed
 // hooks. Only narrows the audit to those client IDs; empty means every
 // client the registry declares user hooks for. RunnerProgram is the
-// skills-switch a managed hook should run (RunnerProgram()); when it is
+// rig a managed hook should run (RunnerProgram()); when it is
 // set, a managed row naming another program is drift.
 type Options struct {
 	UserHome      string
@@ -198,7 +198,7 @@ func (a *audit) recordManifest(clientID client.ID, path string, problems []error
 
 // legacyProjections reports links under the client's v0.20.0 project hooks
 // directory that resolve into the SSOT hooks catalog. Other files there are
-// not skills-switch's and are left out.
+// not rig's and are left out.
 func (a *audit) legacyProjections(definition client.Definition) {
 	if a.options.ProjectRoot == "" || a.options.ResourcesRoot == "" || definition.ProjectHooksDir == "" {
 		return

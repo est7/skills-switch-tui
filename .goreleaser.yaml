@@ -1,12 +1,12 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/goreleaser/goreleaser/v2.17.0/www/docs/static/schema.json
 version: 2
 
-project_name: skills-switch
+project_name: agentrig
 
 builds:
-  - id: skills-switch
-    main: ./cmd/skills-switch
-    binary: skills-switch
+  - id: agentrig
+    main: ./cmd/rig
+    binary: rig
     env:
       - CGO_ENABLED=0
     flags:
@@ -23,7 +23,7 @@ builds:
 
 archives:
   - ids:
-      - skills-switch
+      - agentrig
     formats:
       - tar.gz
     format_overrides:

@@ -8,17 +8,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
 )
 
-func TestInitializeCreatesResourceSkeletonAndRegistersBundledSkillIdempotently(t *testing.T) {
+func TestInitializeCreatesResourceSkeletonIdempotentlyWithoutSelfSubmodule(t *testing.T) {
 	agentsRoot := filepath.Join(t.TempDir(), ".agents")
 	resourcesRoot := filepath.Join(agentsRoot, "resources")
 	git := &bootstrapGit{repositoryRoot: agentsRoot}
 	manager := Manager{
 		ResourcesRoot: resourcesRoot,
-		RepositoryURL: "https://github.com/est7/skills-switch-tui.git",
 		Git:           git,
 	}
 
@@ -26,13 +25,17 @@ func TestInitializeCreatesResourceSkeletonAndRegistersBundledSkillIdempotently(t
 	if err != nil {
 		t.Fatalf("first initialize: %v", err)
 	}
-	if !first.SourceAdded {
-		t.Fatal("first initialize did not register the bundled source")
+	if !first.Created {
+		t.Fatal("first initialize reported Created=false, want true")
+	}
+	if git.submoduleAdds != 0 {
+		t.Fatalf("submodule adds = %d, want 0 (init must not register a self-referential submodule)", git.submoduleAdds)
 	}
 	for _, path := range []string{
 		filepath.Join(resourcesRoot, "skills", "local", "shared"),
 		filepath.Join(resourcesRoot, "skills", "archived", "shared"),
 		filepath.Join(resourcesRoot, "skills", "vendor", "shared"),
+		filepath.Join(resourcesRoot, "skills", "catalog.yaml"),
 		filepath.Join(resourcesRoot, "mcp", "mcp.json"),
 		filepath.Join(resourcesRoot, "system-prompts"),
 		filepath.Join(resourcesRoot, "plugins"),
@@ -51,8 +54,8 @@ func TestInitializeCreatesResourceSkeletonAndRegistersBundledSkillIdempotently(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := loaded.Skill(BundledSkillID); !ok {
-		t.Fatalf("bundled Skill %q was not discovered", BundledSkillID)
+	if len(loaded.Sources) != 0 {
+		t.Fatalf("loaded sources = %d, want 0", len(loaded.Sources))
 	}
 
 	customMCP := []byte("{\"mcpServers\":{\"keep\":{\"command\":\"keep\"}}}\n")
@@ -63,11 +66,11 @@ func TestInitializeCreatesResourceSkeletonAndRegistersBundledSkillIdempotently(t
 	if err != nil {
 		t.Fatalf("second initialize: %v", err)
 	}
-	if second.SourceAdded {
-		t.Fatal("second initialize registered the bundled source again")
+	if second.Created {
+		t.Fatal("second initialize reported Created=true, want false")
 	}
-	if git.submoduleAdds != 1 {
-		t.Fatalf("submodule adds = %d, want 1", git.submoduleAdds)
+	if git.submoduleAdds != 0 {
+		t.Fatalf("submodule adds = %d, want 0", git.submoduleAdds)
 	}
 	data, err := os.ReadFile(filepath.Join(resourcesRoot, "mcp", "mcp.json"))
 	if err != nil {
@@ -83,11 +86,13 @@ func TestEnsureGitIgnoreEntryPreservesExistingContentAndIsIdempotent(t *testing.
 	if err := os.WriteFile(path, []byte("generated/"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureGitIgnoreEntry(path, "/skills/"); err != nil {
-		t.Fatal(err)
+	changed, err := ensureGitIgnoreEntry(path, "/skills/")
+	if err != nil || !changed {
+		t.Fatalf("first ensureGitIgnoreEntry = %v, %v; want true, nil", changed, err)
 	}
-	if err := ensureGitIgnoreEntry(path, "/skills/"); err != nil {
-		t.Fatal(err)
+	changed, err = ensureGitIgnoreEntry(path, "/skills/")
+	if err != nil || changed {
+		t.Fatalf("second ensureGitIgnoreEntry = %v, %v; want false, nil", changed, err)
 	}
 	contents, err := os.ReadFile(path)
 	if err != nil {
@@ -100,13 +105,10 @@ func TestEnsureGitIgnoreEntryPreservesExistingContentAndIsIdempotent(t *testing.
 
 func TestEnsureGitIgnoreEntryMigratesLegacySpellingsInPlace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".gitignore")
-	// The unanchored skills/ that earlier releases wrote also ignored
-	// resources/skills/, blocking vendor submodule adds; it must be rewritten
-	// even when the anchored entry is already present.
 	if err := os.WriteFile(path, []byte("generated/\n/skills/\nskills/\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureGitIgnoreEntry(path, "/skills/", "skills/"); err != nil {
+	if _, err := ensureGitIgnoreEntry(path, "/skills/", "skills/"); err != nil {
 		t.Fatal(err)
 	}
 	contents, err := os.ReadFile(path)
@@ -120,7 +122,7 @@ func TestEnsureGitIgnoreEntryMigratesLegacySpellingsInPlace(t *testing.T) {
 	if err := os.WriteFile(path, []byte("generated/\nskills/\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureGitIgnoreEntry(path, "/skills/", "skills/"); err != nil {
+	if _, err := ensureGitIgnoreEntry(path, "/skills/", "skills/"); err != nil {
 		t.Fatal(err)
 	}
 	contents, err = os.ReadFile(path)
@@ -130,8 +132,9 @@ func TestEnsureGitIgnoreEntryMigratesLegacySpellingsInPlace(t *testing.T) {
 	if got, want := string(contents), "generated/\n/skills/\n"; got != want {
 		t.Fatalf(".gitignore = %q, want %q", got, want)
 	}
-	if err := ensureGitIgnoreEntry(path, "/skills/", "skills/"); err != nil {
-		t.Fatal(err)
+	changed, err := ensureGitIgnoreEntry(path, "/skills/", "skills/")
+	if err != nil || changed {
+		t.Fatalf("repeat ensureGitIgnoreEntry = %v, %v; want false, nil", changed, err)
 	}
 	contents, err = os.ReadFile(path)
 	if err != nil {
@@ -148,7 +151,7 @@ type bootstrapGit struct {
 	submoduleAdds  int
 }
 
-func (g *bootstrapGit) Output(_ context.Context, directory string, arguments ...string) ([]byte, error) {
+func (g *bootstrapGit) Output(_ context.Context, _ string, arguments ...string) ([]byte, error) {
 	command := strings.Join(arguments, " ")
 	switch {
 	case command == "rev-parse --show-toplevel":
@@ -159,47 +162,10 @@ func (g *bootstrapGit) Output(_ context.Context, directory string, arguments ...
 	case command == "init":
 		g.initialized = true
 		return nil, nil
-	case command == "rev-parse --git-common-dir":
-		return []byte(".git\n"), nil
-	case strings.HasPrefix(command, "rev-parse --git-path "):
-		return []byte(".git/" + arguments[len(arguments)-1] + "\n"), nil
-	case strings.HasPrefix(command, "clone "):
-		target := filepath.Join(directory, filepath.FromSlash(arguments[len(arguments)-1]))
-		if err := writeBootstrapFile(filepath.Join(target, ".agents", "plugins", "marketplace.json"), `{
-  "name": "skills-switch",
-  "plugins": [{"name": "skills-switch", "source": {"source": "local", "path": "."}}]
-}`); err != nil {
-			return nil, err
-		}
-		if err := writeBootstrapFile(filepath.Join(target, "skills", "skills-switch", "SKILL.md"), `---
-name: skills-switch
-description: Manage skills-switch resources.
----
-`); err != nil {
-			return nil, err
-		}
-		return nil, nil
 	case strings.HasPrefix(command, "submodule add "):
 		g.submoduleAdds++
-		return nil, nil
-	case strings.HasPrefix(command, "submodule absorbgitdirs "):
-		return nil, nil
-	case strings.HasPrefix(command, "config --file .gitmodules "):
-		return nil, nil
-	case command == "add -- .gitmodules":
-		return nil, nil
-	case strings.HasPrefix(command, "sparse-checkout "):
-		return nil, nil
-	case strings.HasPrefix(command, "rm -- "):
-		return nil, nil
+		return nil, errors.New("init must not add submodules")
 	default:
 		return nil, errors.New("unexpected git command: " + command)
 	}
-}
-
-func writeBootstrapFile(path, content string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(content), 0o644)
 }

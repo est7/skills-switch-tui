@@ -406,10 +406,10 @@ func TestPiEndToEndCLI(t *testing.T) {
 	}
 
 	// System prompt: build + enable pi-prompt -> ~/.pi/agent/AGENTS.md.
-	if _, err := execute(t, append(base, "prompt", "build", "pi-prompt")...); err != nil {
+	if _, err := execute(t, append(base, "prompts", "build", "pi-prompt")...); err != nil {
 		t.Fatalf("prompt build pi-prompt: %v", err)
 	}
-	if _, err := execute(t, append(base, "prompt", "enable", "pi-prompt")...); err != nil {
+	if _, err := execute(t, append(base, "prompts", "enable", "pi-prompt")...); err != nil {
 		t.Fatalf("prompt enable pi-prompt: %v", err)
 	}
 	if _, err := os.Readlink(filepath.Join(userHome, ".pi", "agent", "AGENTS.md")); err != nil {

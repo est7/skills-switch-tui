@@ -9,7 +9,7 @@ check: build vet lint cli-docs test-short
 gate: build vet lint cli-docs test
 
 build:
-	go build -o dist/skills-switch ./cmd/skills-switch
+	go build -o dist/rig ./cmd/rig
 
 vet:
 	go vet ./...

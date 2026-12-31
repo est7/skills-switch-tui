@@ -111,7 +111,7 @@ func TestWindowsSymlinkLeafSafetyAndSourceResolution(t *testing.T) {
 			t.Fatalf("isSafeSymlinkLeaf(%q) = true, want false", unsafe)
 		}
 	}
-	for _, safe := range []string{"skill", ".skills-switch-link-1234.tmp", "my.skill"} {
+	for _, safe := range []string{"skill", ".rig-link-1234.tmp", "my.skill"} {
 		if !isSafeSymlinkLeaf(safe) {
 			t.Fatalf("isSafeSymlinkLeaf(%q) = false, want true", safe)
 		}

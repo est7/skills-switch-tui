@@ -9,8 +9,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
-	"github.com/est7/skills-switch-tui/internal/catalog"
+	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/est7/agentrig/internal/catalog"
 )
 
 type globalLockCheck struct {
@@ -785,7 +785,7 @@ func restoreOriginalSlot(path string, expected slotSpec, stashPath string) error
 }
 
 func reserveStashPath(dir string) (string, error) {
-	file, err := os.CreateTemp(dir, ".skills-switch-stash-*")
+	file, err := os.CreateTemp(dir, ".rig-stash-*")
 	if err != nil {
 		return "", err
 	}
@@ -1021,5 +1021,5 @@ func cleanupSingleCreatedDir(dir createdDir) error {
 }
 
 func isStagingEntryName(name string) bool {
-	return strings.HasPrefix(name, ".skills-switch-copy-") || strings.HasPrefix(name, ".skills-switch-stash-")
+	return strings.HasPrefix(name, ".rig-copy-") || strings.HasPrefix(name, ".rig-stash-")
 }

@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // childScript is every runner test's bundle handler. Each mode is one

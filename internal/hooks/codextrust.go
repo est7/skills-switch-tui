@@ -19,7 +19,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // Codex 0.180.0 approves a hook by hashing a normalized declaration

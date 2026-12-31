@@ -17,11 +17,11 @@ linters:
             - "**/internal/tui/**"
             - "!$test"
           deny:
-            - pkg: github.com/est7/skills-switch-tui/internal/linktransaction
+            - pkg: github.com/est7/agentrig/internal/linktransaction
               desc: drive mutations through the core managers, not the raw link transaction engine
-            - pkg: github.com/est7/skills-switch-tui/internal/linkprojection
+            - pkg: github.com/est7/agentrig/internal/linkprojection
               desc: drive mutations through the core managers, not the raw file projection adapter
-            - pkg: github.com/est7/skills-switch-tui/internal/filelock
+            - pkg: github.com/est7/agentrig/internal/filelock
               desc: locking belongs to core catalog mutations, not to presentation
   exclusions:
     presets:

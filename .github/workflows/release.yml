@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  BINARY: skills-switch
+  BINARY: rig
 
 jobs:
   verify:

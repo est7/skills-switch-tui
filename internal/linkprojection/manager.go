@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
-	"github.com/est7/skills-switch-tui/internal/linktransaction"
+	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/est7/agentrig/internal/linktransaction"
 )
 
 type State string
@@ -612,7 +612,7 @@ func canonicalSourceKey(sourcePath string) string {
 
 func dirIsCaseInsensitive(canonDir string) bool {
 	for idx := range 16 {
-		probe := fmt.Sprintf(".skills-switch-case-probe-%d-A", idx)
+		probe := fmt.Sprintf(".rig-case-probe-%d-A", idx)
 		candidate := filepath.Join(canonDir, probe)
 		if _, err := os.Lstat(candidate); !errors.Is(err, os.ErrNotExist) {
 			continue

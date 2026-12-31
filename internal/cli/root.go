@@ -10,16 +10,16 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/project"
-	"github.com/est7/skills-switch-tui/internal/projection"
-	"github.com/est7/skills-switch-tui/internal/resource"
-	"github.com/est7/skills-switch-tui/internal/source"
-	"github.com/est7/skills-switch-tui/internal/systemprompt"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/project"
+	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/resource"
+	"github.com/est7/agentrig/internal/source"
+	"github.com/est7/agentrig/internal/systemprompt"
+	"github.com/est7/agentrig/internal/userresource"
 	"github.com/spf13/cobra"
 )
 
@@ -82,14 +82,14 @@ type catalogRuntime struct {
 }
 
 func NewRootCommand(version string) *cobra.Command {
-	defaultLanguage := os.Getenv("SKILLS_SWITCH_LANG")
+	defaultLanguage := os.Getenv("RIG_LANG")
 	if defaultLanguage == "" {
 		defaultLanguage = "auto"
 	}
 	options := &rootOptions{language: defaultLanguage}
 	translator, _ := i18n.FromEnvironment(defaultLanguage)
 	command := &cobra.Command{
-		Use:           "skills-switch",
+		Use:           "rig",
 		Short:         translator.Text(i18n.RootShort),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -728,7 +728,7 @@ func resolveResourcesRoot(configured string) (string, error) {
 	if configured != "" {
 		return filepath.Abs(configured)
 	}
-	if fromEnvironment := os.Getenv("SKILLS_SWITCH_RESOURCES"); fromEnvironment != "" {
+	if fromEnvironment := os.Getenv("RIG_RESOURCES"); fromEnvironment != "" {
 		return filepath.Abs(fromEnvironment)
 	}
 	home, err := os.UserHomeDir()
@@ -810,7 +810,7 @@ func localizeCommandTree(root *cobra.Command, translator i18n.Translator) {
 			localizeOutputFlags(command, translator)
 		case "tui":
 			command.Short = translator.Text(i18n.TUIShort)
-		case "source":
+		case "sources":
 			command.Short = translator.Text(i18n.SourceCommandShort)
 			localizeSourceCommands(command, translator)
 		case "skills":
@@ -819,10 +819,10 @@ func localizeCommandTree(root *cobra.Command, translator i18n.Translator) {
 		case "mcp":
 			command.Short = translator.Text(i18n.MCPCommandShort)
 			localizeResourceCommands(command, translator)
-		case "prompt":
+		case "prompts":
 			command.Short = translator.Text(i18n.PromptCommandShort)
 			localizeResourceCommands(command, translator)
-		case "plugin":
+		case "plugins":
 			command.Short = translator.Text(i18n.PluginCommandShort)
 			localizePluginCommands(command, translator)
 		case "help":
@@ -961,13 +961,13 @@ func localizeResourceCommands(command *cobra.Command, translator i18n.Translator
 				}
 			case "mcp/remove":
 				child.Short = translator.Text(i18n.MCPRemoveShort)
-			case "prompt/list":
+			case "prompts/list":
 				child.Short = translator.Text(i18n.PromptListShort)
-			case "prompt/enable":
+			case "prompts/enable":
 				child.Short = translator.Text(i18n.PromptEnableShort)
-			case "prompt/disable":
+			case "prompts/disable":
 				child.Short = translator.Text(i18n.PromptDisableShort)
-			case "prompt/build":
+			case "prompts/build":
 				child.Short = translator.Text(i18n.PromptBuildShort)
 			}
 		}

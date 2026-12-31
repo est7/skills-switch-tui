@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 type fourClientFixture struct {
@@ -30,7 +30,7 @@ type fourClientFixture struct {
 }
 
 const agyPluginManifestFixture = `{
-  "name": "skills-switch-guard",
+  "name": "rig-guard",
   "version": "1.2.3",
   "description": "Managed guard hooks"
 }
@@ -540,7 +540,7 @@ func TestProjectionAgyConflictAndConcurrentSafety(t *testing.T) {
 				writeFile(t, filepath.Join(dir, "plugin.json"), agyPluginManifestFixture)
 				writeFile(t, filepath.Join(dir, "hooks.json"), agyHooksFixture)
 			},
-			reason: "missing .skills-switch-managed.json marker",
+			reason: "missing .rig-managed.json marker",
 		},
 		{
 			name: "altered plugin.json",
@@ -600,7 +600,7 @@ func TestProjectionAgyConflictAndConcurrentSafety(t *testing.T) {
 	t.Run("runner binary path drift", func(t *testing.T) {
 		f := newFourClientFixture(t)
 		f.mustApply("guard", true, client.Agy)
-		moved, err := NewBundleManager(f.home, f.resources, client.DefaultRegistry(), "/usr/local/bin/skills-switch")
+		moved, err := NewBundleManager(f.home, f.resources, client.DefaultRegistry(), "/usr/local/bin/rig")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -609,7 +609,7 @@ func TestProjectionAgyConflictAndConcurrentSafety(t *testing.T) {
 		}
 		_, err = f.apply(moved, "guard", true, client.Agy)
 		var conflict *ConflictError
-		if !errors.As(err, &conflict) || !strings.Contains(err.Error(), "runner program "+testProgram+" is not /usr/local/bin/skills-switch") {
+		if !errors.As(err, &conflict) || !strings.Contains(err.Error(), "runner program "+testProgram+" is not /usr/local/bin/rig") {
 			t.Fatalf("Apply error = %v, want runner drift conflict", err)
 		}
 	})
@@ -639,7 +639,7 @@ func TestProjectionAgyConflictAndConcurrentSafety(t *testing.T) {
 			t.Fatalf("Apply error = %v, want concurrent change error", err)
 		}
 		for _, dir := range []string{dirA, dirB} {
-			if _, statErr := os.Lstat(filepath.Join(dir, "skills-switch-guard")); !errors.Is(statErr, os.ErrNotExist) {
+			if _, statErr := os.Lstat(filepath.Join(dir, "rig-guard")); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("plugin unexpectedly written to %s", dir)
 			}
 		}
@@ -759,7 +759,7 @@ func TestProjectionPiConflictAndConcurrentSafety(t *testing.T) {
 			t.Fatalf("Apply error = %v, want concurrent change error", err)
 		}
 		for _, dir := range []string{dirA, dirB} {
-			if _, statErr := os.Lstat(filepath.Join(dir, "skills-switch-guard.ts")); !errors.Is(statErr, os.ErrNotExist) {
+			if _, statErr := os.Lstat(filepath.Join(dir, "rig-guard.ts")); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("extension link unexpectedly written to %s", dir)
 			}
 		}
@@ -841,7 +841,7 @@ func TestProjectionAuditParityAgyAndPi(t *testing.T) {
 		t.Fatalf("agy pre-bash item = %+v", agyPre)
 	}
 	agyStop := find(t, report, func(item Item) bool {
-		return item.Client == client.Agy && item.Event == "Stop" && item.Source.Plugin == "skills-switch-guard"
+		return item.Client == client.Agy && item.Event == "Stop" && item.Source.Plugin == "rig-guard"
 	}, "agy stop item")
 	if agyStop.Owner != OwnerManaged || agyStop.Policy["enabled"] != "false" {
 		t.Fatalf("agy stop item = %+v", agyStop)
@@ -864,12 +864,12 @@ func TestProjectionAuditParityAgyAndPi(t *testing.T) {
 		ResourcesRoot: f.resources,
 		Clients:       client.DefaultRegistry(),
 		Only:          []client.ID{client.Agy},
-		RunnerProgram: "/usr/local/bin/skills-switch",
+		RunnerProgram: "/usr/local/bin/rig",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !hasDriftDiagnostic(movedReport, client.Agy, "drift", f.agyPluginDir("guard"), "runner program "+testProgram+" is not /usr/local/bin/skills-switch") {
+	if !hasDriftDiagnostic(movedReport, client.Agy, "drift", f.agyPluginDir("guard"), "runner program "+testProgram+" is not /usr/local/bin/rig") {
 		t.Fatalf("moved binary agy diagnostics = %+v, want runner drift", movedReport.Diagnostics)
 	}
 
@@ -940,7 +940,7 @@ func TestProjectionAgyDisableAtomicBackupAndReadOnlyRollback(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, entry := range entries {
-				if strings.HasPrefix(entry.Name(), ".skills-switch-") {
+				if strings.HasPrefix(entry.Name(), ".rig-") {
 					t.Fatalf("leftover backup/staging entry in %s: %s", dir, entry.Name())
 				}
 			}
@@ -1003,7 +1003,7 @@ func TestProjectionAgyDisableAtomicBackupAndReadOnlyRollback(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, entry := range entries {
-				if strings.HasPrefix(entry.Name(), ".skills-switch-") {
+				if strings.HasPrefix(entry.Name(), ".rig-") {
 					t.Fatalf("leftover backup dir in %s after rollback: %s", dir, entry.Name())
 				}
 			}
@@ -1072,7 +1072,7 @@ func TestProjectionAgyPostCommitCleanupWarningAndAuditQuarantine(t *testing.T) {
 	t.Run("fallback leftover backup inside plugins dir is skipped as plugin and diagnosed", func(t *testing.T) {
 		f := newFourClientFixture(t)
 		f.mustApply("guard", true, client.Agy)
-		fallbackDir := filepath.Join(f.agyRoot, ".skills-switch-disable-guard-deadbeef")
+		fallbackDir := filepath.Join(f.agyRoot, ".rig-disable-guard-deadbeef")
 		if err := os.Rename(f.agyPluginDir("guard"), fallbackDir); err != nil {
 			t.Fatal(err)
 		}
@@ -1120,7 +1120,7 @@ func TestProjectionAuditReportsDriftForConflictedAgyAndPiSlots(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !hasDriftDiagnostic(report, client.Agy, "drift", f.agyPluginDir("guard"), "missing .skills-switch-managed.json marker") {
+		if !hasDriftDiagnostic(report, client.Agy, "drift", f.agyPluginDir("guard"), "missing .rig-managed.json marker") {
 			t.Fatalf("diagnostics = %+v, want agy missing-marker drift", report.Diagnostics)
 		}
 		pre := find(t, report, byCommand(runner(t, testProgram, client.Agy, "pre-bash")), "agy runner row")

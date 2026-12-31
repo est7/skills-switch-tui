@@ -8,10 +8,10 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/systemprompt"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/systemprompt"
 	"github.com/spf13/cobra"
 )
 
@@ -367,10 +367,9 @@ func newMCPToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 
 func newPromptCommand(options *rootOptions) *cobra.Command {
 	command := &cobra.Command{
-		Use:     "prompt",
-		Aliases: []string{"system-prompt"},
-		Short:   "Manage user-global system prompt files",
-		Args:    cobra.NoArgs,
+		Use:   "prompts",
+		Short: "Manage user-global system prompt files",
+		Args:  cobra.NoArgs,
 	}
 	command.AddCommand(newPromptListCommand(options))
 	command.AddCommand(newPromptBuildCommand(options))

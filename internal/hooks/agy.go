@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // agyCustomizationDirs are the workspace customization roots Antigravity

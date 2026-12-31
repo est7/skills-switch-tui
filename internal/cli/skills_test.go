@@ -151,7 +151,7 @@ func TestSkillsAdoptJSONMovesUnmanagedSkillAndReportsStableResult(t *testing.T) 
 	if info, err := os.Lstat(original); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		t.Fatalf("adopted .agents/skills projection = info=%v err=%v; want managed copy dir", info, err)
 	}
-	if _, err := os.Stat(filepath.Join(original, ".skills-switch-managed.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(original, ".rig-managed.json")); err != nil {
 		t.Fatalf("adopted .agents/skills projection missing managed copy marker: %v", err)
 	}
 }
@@ -343,7 +343,7 @@ func TestSkillsDeleteSurfacesStagingCleanupWarnings(t *testing.T) {
 		t.Fatalf("skills delete group --json with cleanup warning failed: %v\n%s", err, out)
 	}
 	deleted := decodeJSON[skillDeleteOutput](t, out)
-	if !deleted.Group || len(deleted.Warnings) != 1 || !strings.Contains(deleted.Warnings[0], ".skills-switch-rm-") {
+	if !deleted.Group || len(deleted.Warnings) != 1 || !strings.Contains(deleted.Warnings[0], ".rig-rm-") {
 		t.Fatalf("expected staging cleanup warning in JSON output, got %+v", deleted)
 	}
 	if _, err := os.Stat(groupDir); !os.IsNotExist(err) {
@@ -482,7 +482,7 @@ clients:
 
 func TestSourceAddRequiresDerivableNameOrExplicitFlag(t *testing.T) {
 	resourceRoot := t.TempDir()
-	_, err := execute(t, "--resources", resourceRoot, "source", "add", "https://example.com/")
+	_, err := execute(t, "--resources", resourceRoot, "sources", "add", "https://example.com/")
 	if err == nil {
 		t.Fatal("source add with no derivable name must fail")
 	}

@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/filelock"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/filelock"
 )
 
 // RemoveWithProjections retires every enabled project and global projection

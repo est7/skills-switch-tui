@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 	"gopkg.in/yaml.v3"
 )
 
@@ -487,7 +487,7 @@ func readClaudeFragment(path string) ([]fragmentCommand, error) {
 					return nil, fmt.Errorf("%s: type %q is not a command hook", where, kind)
 				}
 				if _, set := fields["timeout"]; set {
-					return nil, fmt.Errorf("%s: timeout is fixed by skills-switch; set it in %s", where, PolicyFile)
+					return nil, fmt.Errorf("%s: timeout is fixed by rig; set it in %s", where, PolicyFile)
 				}
 				if err := claudeShellForm(fields); err != nil {
 					return nil, fmt.Errorf("%s: %w", where, err)
@@ -558,7 +558,7 @@ func readCodexFragment(path string) ([]fragmentCommand, error) {
 					return nil, fmt.Errorf("%s: type %q is not a command hook", where, handler.Type)
 				}
 				if handler.Timeout != nil {
-					return nil, fmt.Errorf("%s: timeout is fixed by skills-switch; set it in %s", where, PolicyFile)
+					return nil, fmt.Errorf("%s: timeout is fixed by rig; set it in %s", where, PolicyFile)
 				}
 				if handler.codex.commandWindows != nil {
 					// The projection rewrites only command, so a Windows

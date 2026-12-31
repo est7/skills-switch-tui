@@ -7,17 +7,17 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/project"
-	"github.com/est7/skills-switch-tui/internal/projection"
-	"github.com/est7/skills-switch-tui/internal/source"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/project"
+	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/source"
 	"github.com/spf13/cobra"
 )
 
 func newSourceCommand(options *rootOptions) *cobra.Command {
 	command := &cobra.Command{
-		Use:   "source",
+		Use:   "sources",
 		Short: "Manage catalog source repositories",
 		Args:  cobra.NoArgs,
 	}

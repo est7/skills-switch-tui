@@ -7,19 +7,18 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/projection"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/projection"
 	"github.com/spf13/cobra"
 )
 
 func newSkillsCommand(options *rootOptions) *cobra.Command {
 	command := &cobra.Command{
-		Use:     "skills",
-		Aliases: []string{"skill"},
-		Short:   "List catalog skills and delete local skills or groups",
-		Args:    cobra.NoArgs,
+		Use:   "skills",
+		Short: "List catalog skills and delete local skills or groups",
+		Args:  cobra.NoArgs,
 	}
 	command.AddCommand(newListCommand(options))
 	command.AddCommand(newSkillDiscoverCommand(options))

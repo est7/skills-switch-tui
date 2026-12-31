@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/est7/skills-switch-tui/internal/cli"
+	"github.com/est7/agentrig/internal/cli"
 	"github.com/spf13/cobra/doc"
 )
 
@@ -28,7 +28,7 @@ func generate(outputDir string) error {
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return fmt.Errorf("create CLI reference directory %s: %w", outputDir, err)
 	}
-	if err := os.Setenv("SKILLS_SWITCH_LANG", "en"); err != nil {
+	if err := os.Setenv("RIG_LANG", "en"); err != nil {
 		return fmt.Errorf("select English CLI reference language: %w", err)
 	}
 	command := cli.NewRootCommand("dev")

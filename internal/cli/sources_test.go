@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/source"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/source"
 )
 
 // linkCodexSkill creates a managed-style projection symlink in the codex target
@@ -36,7 +36,7 @@ func TestMissingConfiguredSourceRemainsVisibleAndDoctorExplainsIt(t *testing.T) 
 		t.Fatal(err)
 	}
 	base := []string{"--resources", resourceRoot, "--project", projectRoot}
-	out, err := execute(t, append(base, "source", "list", "--json")...)
+	out, err := execute(t, append(base, "sources", "list", "--json")...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestMissingConfiguredSourceRemainsVisibleAndDoctorExplainsIt(t *testing.T) 
 	if err == nil {
 		t.Fatal("doctor reported healthy for a missing configured checkout")
 	}
-	for _, fragment := range []string{"vendor-shared/missing", "checkout-missing", "run source update vendor-shared/missing"} {
+	for _, fragment := range []string{"vendor-shared/missing", "checkout-missing", "run sources update vendor-shared/missing"} {
 		if !strings.Contains(string(out), fragment) {
 			t.Fatalf("doctor omitted %q:\n%s", fragment, out)
 		}

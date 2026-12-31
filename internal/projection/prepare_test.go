@@ -12,9 +12,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/filelock"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/filelock"
 )
 
 func readDirTreeBytes(t *testing.T, root string) map[string][]byte {
@@ -51,11 +51,11 @@ func assertHasStashEntry(t *testing.T, dir string) {
 		t.Fatalf("read %s: %v", dir, err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".skills-switch-stash-") {
+		if strings.HasPrefix(entry.Name(), ".rig-stash-") {
 			return
 		}
 	}
-	t.Fatalf("expected retained .skills-switch-stash-* entry in %s before Finalize", dir)
+	t.Fatalf("expected retained .rig-stash-* entry in %s before Finalize", dir)
 }
 
 func TestPreparedApplySymlinksAndManagedCopiesRollbackAndFinalize(t *testing.T) {
@@ -870,7 +870,7 @@ func TestRetireAndRemoveCommitsStageAndWarnsWhenCleanupFailsWithoutDanglingSibli
 	if err != nil {
 		t.Fatalf("RetireAndRemove() error = %v, want nil with warning", err)
 	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0], ".skills-switch-rm-") {
+	if len(warnings) != 1 || !strings.Contains(warnings[0], ".rig-rm-") {
 		t.Fatalf("RetireAndRemove() warnings = %v, want warning naming staging dir", warnings)
 	}
 

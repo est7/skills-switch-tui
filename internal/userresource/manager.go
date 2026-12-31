@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/filelock"
-	"github.com/est7/skills-switch-tui/internal/linkprojection"
-	"github.com/est7/skills-switch-tui/internal/linktransaction"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/filelock"
+	"github.com/est7/agentrig/internal/linkprojection"
+	"github.com/est7/agentrig/internal/linktransaction"
 )
 
 type State string

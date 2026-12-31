@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // The native contract of each (adapter, event) pair the runner speaks for:

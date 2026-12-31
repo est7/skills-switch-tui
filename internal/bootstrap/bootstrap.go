@@ -8,38 +8,22 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/resource"
-	"github.com/est7/skills-switch-tui/internal/source"
-	"github.com/est7/skills-switch-tui/internal/userresource"
-)
-
-const (
-	DefaultRepositoryURL = "https://github.com/est7/skills-switch-tui.git"
-	BundledSourceName    = "est7/skills-switch-tui"
-	BundledSourceID      = "vendor-shared/" + BundledSourceName
-	BundledSkillID       = BundledSourceID + "/skills/skills-switch"
-
-	// legacyBundledSourceID is where init registered this repository before
-	// vendor checkouts gained their owner level. A catalog keeps that
-	// registration until `source migrate` moves it, and init must recognize it
-	// rather than add the same remote a second time.
-	legacyBundledSourceID = "vendor-shared/skills-switch-tui"
-	legacyBundledSkillID  = legacyBundledSourceID + "/skills/skills-switch"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/resource"
+	"github.com/est7/agentrig/internal/source"
+	"github.com/est7/agentrig/internal/userresource"
 )
 
 type Manager struct {
 	ResourcesRoot string
-	RepositoryURL string
 	Git           source.Commander
 }
 
 type Result struct {
 	ResourcesRoot string `json:"resourcesRoot"`
-	SourceID      string `json:"source"`
-	SkillID       string `json:"skill"`
-	SourceAdded   bool   `json:"sourceAdded"`
+	Created       bool   `json:"created"`
 }
 
 func (m Manager) Initialize(ctx context.Context) (Result, error) {
@@ -47,7 +31,8 @@ func (m Manager) Initialize(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := initializeResourceFiles(layout); err != nil {
+	filesCreated, err := initializeResourceFiles(layout)
+	if err != nil {
 		return Result{}, err
 	}
 
@@ -56,14 +41,17 @@ func (m Manager) Initialize(ctx context.Context) (Result, error) {
 		git = source.GitCommander{}
 	}
 	repositoryRoot := filepath.Dir(layout.Root)
-	if err := ensureRepository(ctx, git, repositoryRoot); err != nil {
+	repoCreated, err := ensureRepository(ctx, git, repositoryRoot)
+	if err != nil {
 		return Result{}, err
 	}
+	ignoreChanged := false
 	if filepath.Base(repositoryRoot) == ".agents" && filepath.Base(layout.Root) == "resources" {
 		// Anchor the derived-projection ignore to the repository root: the
-		// unanchored "skills/" this tool used to write also ignored
+		// unanchored "skills/" earlier versions wrote also ignored
 		// resources/skills/, which blocks every vendor submodule add.
-		if err := ensureGitIgnoreEntry(filepath.Join(repositoryRoot, ".gitignore"), "/skills/", "skills/"); err != nil {
+		ignoreChanged, err = ensureGitIgnoreEntry(filepath.Join(repositoryRoot, ".gitignore"), "/skills/", "skills/")
+		if err != nil {
 			return Result{}, err
 		}
 	}
@@ -72,53 +60,20 @@ func (m Manager) Initialize(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	loaded, err := catalog.Load(layout.SkillsRoot(), clients)
-	if err != nil {
+	if _, err := catalog.Load(layout.SkillsRoot(), clients); err != nil {
 		return Result{}, err
 	}
-	result := Result{
-		ResourcesRoot: layout.Root,
-		SourceID:      BundledSourceID,
-		SkillID:       BundledSkillID,
-	}
-	for _, registered := range []struct{ sourceID, skillID string }{
-		{BundledSourceID, BundledSkillID},
-		{legacyBundledSourceID, legacyBundledSkillID},
-	} {
-		if _, exists := loaded.Source(registered.sourceID); !exists {
-			continue
-		}
-		if _, skillExists := loaded.Skill(registered.skillID); !skillExists {
-			return Result{}, fmt.Errorf("bundled source %s exists but Skill %s is not discoverable", registered.sourceID, registered.skillID)
-		}
-		result.SourceID = registered.sourceID
-		result.SkillID = registered.skillID
-		return result, nil
+	if _, err := mcp.LoadCatalog(layout.MCPCatalogFile()); err != nil {
+		return Result{}, err
 	}
 
-	repositoryURL := strings.TrimSpace(m.RepositoryURL)
-	if repositoryURL == "" {
-		repositoryURL = DefaultRepositoryURL
-	}
-	sourceManager := source.Manager{
-		RepositoryRoot: repositoryRoot,
-		SkillsRoot:     layout.SkillsRoot(),
-		Git:            git,
-		Clients:        clients,
-	}
-	if err := sourceManager.Add(ctx, source.AddRequest{
-		Name:   BundledSourceName,
-		URL:    repositoryURL,
-		Branch: "main",
-		Scope:  "shared",
-	}); err != nil {
-		return Result{}, fmt.Errorf("register bundled Skill source: %w", err)
-	}
-	result.SourceAdded = true
-	return result, nil
+	return Result{
+		ResourcesRoot: layout.Root,
+		Created:       filesCreated || repoCreated || ignoreChanged,
+	}, nil
 }
 
-func initializeResourceFiles(layout resource.Layout) error {
+func initializeResourceFiles(layout resource.Layout) (bool, error) {
 	directories := []string{
 		filepath.Join(layout.SkillsRoot(), "local", "shared"),
 		filepath.Join(layout.SkillsRoot(), "archived", "shared"),
@@ -130,9 +85,13 @@ func initializeResourceFiles(layout resource.Layout) error {
 	for _, descriptor := range userresource.Descriptors() {
 		directories = append(directories, filepath.Join(layout.UserResourceRoot(descriptor.Directory), descriptor.BootstrapScope))
 	}
+	created := false
 	for _, directory := range directories {
+		if _, err := os.Stat(directory); errors.Is(err, os.ErrNotExist) {
+			created = true
+		}
 		if err := os.MkdirAll(directory, 0o755); err != nil {
-			return fmt.Errorf("create resource directory %s: %w", directory, err)
+			return false, fmt.Errorf("create resource directory %s: %w", directory, err)
 		}
 	}
 	files := []struct {
@@ -143,50 +102,54 @@ func initializeResourceFiles(layout resource.Layout) error {
 		{path: layout.MCPCatalogFile(), content: "{\n  \"version\": 1,\n  \"mcpServers\": {}\n}\n"},
 	}
 	for _, file := range files {
-		if err := writeFileIfAbsent(file.path, file.content); err != nil {
-			return err
+		wrote, err := writeFileIfAbsent(file.path, file.content)
+		if err != nil {
+			return false, err
+		}
+		if wrote {
+			created = true
 		}
 	}
-	return nil
+	return created, nil
 }
 
-func writeFileIfAbsent(path, content string) error {
+func writeFileIfAbsent(path, content string) (bool, error) {
 	file, err := os.CreateTemp(filepath.Dir(path), ".resource-init-*")
 	if err != nil {
-		return fmt.Errorf("create temporary resource file for %s: %w", path, err)
+		return false, fmt.Errorf("create temporary resource file for %s: %w", path, err)
 	}
 	temporaryPath := file.Name()
 	defer os.Remove(temporaryPath)
 	if _, err := file.WriteString(content); err != nil {
 		file.Close()
-		return fmt.Errorf("write resource file %s: %w", path, err)
+		return false, fmt.Errorf("write resource file %s: %w", path, err)
 	}
 	if err := file.Chmod(0o644); err != nil {
 		file.Close()
-		return fmt.Errorf("set resource file permissions %s: %w", path, err)
+		return false, fmt.Errorf("set resource file permissions %s: %w", path, err)
 	}
 	if err := file.Sync(); err != nil {
 		file.Close()
-		return fmt.Errorf("sync resource file %s: %w", path, err)
+		return false, fmt.Errorf("sync resource file %s: %w", path, err)
 	}
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("close resource file %s: %w", path, err)
+		return false, fmt.Errorf("close resource file %s: %w", path, err)
 	}
 	if err := os.Link(temporaryPath, path); errors.Is(err, os.ErrExist) {
-		return nil
+		return false, nil
 	} else if err != nil {
-		return fmt.Errorf("install resource file %s: %w", path, err)
+		return false, fmt.Errorf("install resource file %s: %w", path, err)
 	}
-	return nil
+	return true, nil
 }
 
 // ensureGitIgnoreEntry guarantees path contains an exact entry line. A line
 // matching one of legacyEntries — an earlier spelling this tool wrote — is
 // rewritten to entry in place instead of accumulating alongside it.
-func ensureGitIgnoreEntry(path, entry string, legacyEntries ...string) error {
+func ensureGitIgnoreEntry(path, entry string, legacyEntries ...string) (bool, error) {
 	contents, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read Git ignore file %s: %w", path, err)
+		return false, fmt.Errorf("read Git ignore file %s: %w", path, err)
 	}
 	legacy := make(map[string]bool, len(legacyEntries))
 	for _, spelling := range legacyEntries {
@@ -213,12 +176,12 @@ func ensureGitIgnoreEntry(path, entry string, legacyEntries ...string) error {
 	}
 	if migrated {
 		if err := os.WriteFile(path, []byte(strings.Join(kept, "\n")), 0o644); err != nil {
-			return fmt.Errorf("write Git ignore file %s: %w", path, err)
+			return false, fmt.Errorf("write Git ignore file %s: %w", path, err)
 		}
-		return nil
+		return true, nil
 	}
 	if found {
-		return nil
+		return false, nil
 	}
 	prefix := ""
 	if len(contents) > 0 && contents[len(contents)-1] != '\n' {
@@ -226,28 +189,45 @@ func ensureGitIgnoreEntry(path, entry string, legacyEntries ...string) error {
 	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
 	if err != nil {
-		return fmt.Errorf("open Git ignore file %s: %w", path, err)
+		return false, fmt.Errorf("open Git ignore file %s: %w", path, err)
 	}
 	if _, err := file.WriteString(prefix + entry + "\n"); err != nil {
 		file.Close()
-		return fmt.Errorf("write Git ignore file %s: %w", path, err)
+		return false, fmt.Errorf("write Git ignore file %s: %w", path, err)
 	}
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("close Git ignore file %s: %w", path, err)
+		return false, fmt.Errorf("close Git ignore file %s: %w", path, err)
 	}
-	return nil
+	return true, nil
 }
 
-func ensureRepository(ctx context.Context, git source.Commander, repositoryRoot string) error {
+func ensureRepository(ctx context.Context, git source.Commander, repositoryRoot string) (bool, error) {
 	if err := os.MkdirAll(repositoryRoot, 0o755); err != nil {
-		return fmt.Errorf("create catalog repository root: %w", err)
+		return false, fmt.Errorf("create catalog repository root: %w", err)
 	}
 	output, err := git.Output(ctx, repositoryRoot, "rev-parse", "--show-toplevel")
-	if err == nil && filepath.Clean(strings.TrimSpace(string(output))) == filepath.Clean(repositoryRoot) {
-		return nil
+	if err == nil && sameDirectoryPath(strings.TrimSpace(string(output)), repositoryRoot) {
+		return false, nil
 	}
 	if _, err := git.Output(ctx, repositoryRoot, "init"); err != nil {
-		return fmt.Errorf("initialize catalog Git repository: %w", err)
+		return false, fmt.Errorf("initialize catalog Git repository: %w", err)
 	}
-	return nil
+	return true, nil
+}
+
+func sameDirectoryPath(left, right string) bool {
+	if left == "" || right == "" {
+		return false
+	}
+	cleanLeft := filepath.Clean(left)
+	cleanRight := filepath.Clean(right)
+	if cleanLeft == cleanRight {
+		return true
+	}
+	leftInfo, leftErr := os.Stat(cleanLeft)
+	rightInfo, rightErr := os.Stat(cleanRight)
+	if leftErr == nil && rightErr == nil {
+		return os.SameFile(leftInfo, rightInfo)
+	}
+	return false
 }

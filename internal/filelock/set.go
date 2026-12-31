@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
+	"github.com/est7/agentrig/internal/atomicfile"
 )
 
 // WithExclusive serializes a read-modify-write transaction across processes.
@@ -44,7 +44,7 @@ func WithExclusiveSet(targets []string, operation func() error) error {
 	}
 	sort.Strings(canonicalTargets)
 
-	lockRoot := filepath.Join(os.TempDir(), "skills-switch-locks")
+	lockRoot := filepath.Join(os.TempDir(), "rig-locks")
 	if err := os.MkdirAll(lockRoot, 0o700); err != nil {
 		return fmt.Errorf("create lock directory: %w", err)
 	}

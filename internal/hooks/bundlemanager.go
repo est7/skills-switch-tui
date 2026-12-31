@@ -7,9 +7,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/filelock"
+	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/filelock"
 )
 
 // BundleState is a bundle's projection state on one client (spec §8).
@@ -46,7 +46,7 @@ type OperationResult struct {
 
 // IndexShift is a Codex matcher group whose index a removal moved. Codex
 // keys approvals by group index, so the hook at the new index needs review
-// again (spec §5); skills-switch never rewrites config.toml for it.
+// again (spec §5); rig never rewrites config.toml for it.
 type IndexShift struct {
 	Path  string `json:"path"`
 	Event string `json:"event"`
@@ -165,7 +165,7 @@ type BundleManager struct {
 }
 
 // NewBundleManager returns a manager that writes program, the absolute
-// skills-switch RunnerProgram resolves, into every runner command.
+// rig RunnerProgram resolves, into every runner command.
 func NewBundleManager(userHome, resourcesRoot string, clients client.Registry, program string) (BundleManager, error) {
 	if err := CheckRunnerProgram(program); err != nil {
 		return BundleManager{}, err
@@ -191,7 +191,7 @@ func (m BundleManager) State(bundleID string, clientID client.ID) (BundleState, 
 // opening each client target once. When program is non-empty it must pass
 // CheckRunnerProgram and is used to detect runner binary path drift; when
 // program is empty, any valid runner program is accepted for read-only
-// inspection (as Audit does when skills-switch is not on PATH).
+// inspection (as Audit does when rig is not on PATH).
 func InspectStates(userHome, resourcesRoot string, clients client.Registry, program string, bundles []Bundle, clientIDs []client.ID) (map[string]map[client.ID]BundleState, error) {
 	if program != "" {
 		if err := CheckRunnerProgram(program); err != nil {

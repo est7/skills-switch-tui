@@ -62,8 +62,8 @@ esac
 // handler's exit code, stdout, and stderr reach the client with nothing
 // added, and a fail-closed timeout exits 2 with the runner's message.
 func TestHooksRunProcessExitCodes(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "skills-switch")
-	build := exec.Command("go", "build", "-o", binary, "github.com/est7/skills-switch-tui/cmd/skills-switch")
+	binary := filepath.Join(t.TempDir(), "rig")
+	build := exec.Command("go", "build", "-o", binary, "github.com/est7/agentrig/cmd/rig")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
 	}
@@ -77,12 +77,12 @@ func TestHooksRunProcessExitCodes(t *testing.T) {
 	}{
 		{target: "guard/block", code: 2, stderr: "blocked: rm is not allowed\n"},
 		{target: "guard/decide", code: 0, stdout: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"}}`},
-		{target: "guard/hang", code: 2, stderr: "skills-switch hooks run: guard/hang on claude PreToolUse: timed out after 200ms; failMode closed denies the action\n"},
+		{target: "guard/hang", code: 2, stderr: "rig hooks run: guard/hang on claude PreToolUse: timed out after 200ms; failMode closed denies the action\n"},
 		{target: "guard/absent", code: 1, stderr: "hook bundle guard has no handler \"absent\"\n"},
 	} {
 		t.Run(tt.target, func(t *testing.T) {
 			command := exec.Command(binary, "--resources", resources, "hooks", "run", "--client", "claude", tt.target)
-			command.Env = append(os.Environ(), "HOME="+home, "SKILLS_SWITCH_LANG=en")
+			command.Env = append(os.Environ(), "HOME="+home, "RIG_LANG=en")
 			command.Stdin = strings.NewReader(`{"hook_event_name":"PreToolUse","cwd":"/","tool_name":"Bash"}`)
 			var stdout, stderr bytes.Buffer
 			command.Stdout, command.Stderr = &stdout, &stderr
@@ -105,8 +105,8 @@ func TestHooksRunProcessExitCodes(t *testing.T) {
 // field outside the schema stops the hook with exit 1 and an actionable
 // error on stderr, and the handler never runs.
 func TestHooksRunRejectsAnUnknownPolicyField(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "skills-switch")
-	build := exec.Command("go", "build", "-o", binary, "github.com/est7/skills-switch-tui/cmd/skills-switch")
+	binary := filepath.Join(t.TempDir(), "rig")
+	build := exec.Command("go", "build", "-o", binary, "github.com/est7/agentrig/cmd/rig")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
 	}
@@ -149,7 +149,7 @@ func TestHooksRunRejectsAnUnknownPolicyField(t *testing.T) {
 				t.Fatal(err)
 			}
 			command := exec.Command(binary, "--resources", resources, "hooks", "run", "--client", "claude", "guard/block")
-			command.Env = append(os.Environ(), "HOME="+t.TempDir(), "SKILLS_SWITCH_LANG=en")
+			command.Env = append(os.Environ(), "HOME="+t.TempDir(), "RIG_LANG=en")
 			command.Stdin = strings.NewReader(`{"hook_event_name":"PreToolUse","cwd":"/","tool_name":"Bash"}`)
 			var stdout, stderr bytes.Buffer
 			command.Stdout, command.Stderr = &stdout, &stderr

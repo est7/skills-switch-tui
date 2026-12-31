@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // claudeSettings is the part of a Claude Code settings file that decides

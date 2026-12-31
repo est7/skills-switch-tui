@@ -14,7 +14,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
+	"github.com/est7/agentrig/internal/atomicfile"
 )
 
 type action int
@@ -564,7 +564,7 @@ func createTempSymlinkWith(create func(name string) (string, error)) (string, er
 		if _, err := rand.Read(raw[:]); err != nil {
 			return "", fmt.Errorf("generate temporary symlink name: %w", err)
 		}
-		name := ".skills-switch-link-" + hex.EncodeToString(raw[:]) + ".tmp"
+		name := ".rig-link-" + hex.EncodeToString(raw[:]) + ".tmp"
 		path, err := create(name)
 		if err == nil {
 			return path, nil

@@ -27,7 +27,7 @@ const CodexTrustedHash = "sha256:3341f90308569bddacd7ff0b361d4ab84356405ebeb00b0
 const SecretArgument = "s3cret"
 
 // Fixture is a temp root holding a user HOME, a Git PROJECT that no client
-// trusts, and a skills-switch RESOURCES catalog. Every path is canonical,
+// trusts, and a rig RESOURCES catalog. Every path is canonical,
 // so reports carry these exact prefixes on macOS too.
 type Fixture struct {
 	Root      string
@@ -48,7 +48,7 @@ type Fixture struct {
 // hook turned off, a Pi extension a settings glob excludes, Codex hooks
 // whose approvals are trusted, missing, and stale, a configured Codex plugin
 // that is not installed, project hooks for every client in an untrusted
-// project, and a legacy skills-switch projection. With malformed, one agy
+// project, and a legacy rig projection. With malformed, one agy
 // plugin's hooks.json is not JSON.
 func Build(t testing.TB, malformed bool) Fixture {
 	t.Helper()

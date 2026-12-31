@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/projection"
+	"github.com/est7/agentrig/internal/projection"
 )
 
 func TestCLIAgySkillsMCPAndDoctorEndToEnd(t *testing.T) {

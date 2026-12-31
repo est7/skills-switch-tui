@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/plugin"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/plugin"
 )
 
 func writePluginTestFile(t *testing.T, path, content string) {
@@ -24,7 +24,7 @@ func writePluginTestFile(t *testing.T, path, content string) {
 func setupFakeRunner(t *testing.T) {
 	t.Helper()
 	binDir := t.TempDir()
-	fakeBin := filepath.Join(binDir, "skills-switch")
+	fakeBin := filepath.Join(binDir, "rig")
 	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ resources:
 `)
 
 	// 1. plugin list --json + human.
-	out, err := execute(t, append(base, "plugin", "list", "--json")...)
+	out, err := execute(t, append(base, "plugins", "list", "--json")...)
 	if err != nil {
 		t.Fatalf("plugin list --json: %v", err)
 	}
@@ -108,13 +108,13 @@ resources:
 	if listed.Plugins[0].ID != "dev-kit" || listed.Plugins[0].ResourceCount != 5 || listed.Plugins[0].Clients[client.Claude] != plugin.StateDisabled {
 		t.Fatalf("dev-kit list item = %+v", listed.Plugins[0])
 	}
-	humanList, err := execute(t, append(base, "plugin", "list")...)
+	humanList, err := execute(t, append(base, "plugins", "list")...)
 	if err != nil || !strings.Contains(string(humanList), "dev-kit") || !strings.Contains(string(humanList), "Full developer kit") {
 		t.Fatalf("human plugin list = %s, err=%v", humanList, err)
 	}
 
 	// 2. plugin show dev-kit --json + human.
-	out, err = execute(t, append(base, "plugin", "show", "dev-kit", "--json")...)
+	out, err = execute(t, append(base, "plugins", "show", "dev-kit", "--json")...)
 	if err != nil {
 		t.Fatalf("plugin show --json: %v", err)
 	}
@@ -125,13 +125,13 @@ resources:
 	if got := inspected.SharedWith["skill:local-shared/core/alpha"]; len(got) != 1 || got[0] != "shared-kit" {
 		t.Fatalf("sharedWith = %+v, want shared-kit", inspected.SharedWith)
 	}
-	humanShow, err := execute(t, append(base, "plugin", "show", "dev-kit")...)
+	humanShow, err := execute(t, append(base, "plugins", "show", "dev-kit")...)
 	if err != nil || !strings.Contains(string(humanShow), "shared-kit") || !strings.Contains(string(humanShow), "claude-only/concise.md") {
 		t.Fatalf("human plugin show = %s, err=%v", humanShow, err)
 	}
 
 	// 3. plugin validate --json.
-	out, err = execute(t, append(base, "plugin", "validate", "--json")...)
+	out, err = execute(t, append(base, "plugins", "validate", "--json")...)
 	if err != nil {
 		t.Fatalf("plugin validate --json: %v", err)
 	}
@@ -141,7 +141,7 @@ resources:
 	}
 
 	// 4. plugin enable --dry-run touches nothing on disk.
-	out, err = execute(t, append(base, "plugin", "enable", "dev-kit", "--dry-run", "--json")...)
+	out, err = execute(t, append(base, "plugins", "enable", "dev-kit", "--dry-run", "--json")...)
 	if err != nil {
 		t.Fatalf("plugin enable --dry-run: %v", err)
 	}
@@ -154,7 +154,7 @@ resources:
 	}
 
 	// 5. Real atomic enable across all 4 clients.
-	out, err = execute(t, append(base, "plugin", "enable", "dev-kit", "--json")...)
+	out, err = execute(t, append(base, "plugins", "enable", "dev-kit", "--json")...)
 	if err != nil {
 		t.Fatalf("plugin enable --json: %v", err)
 	}
@@ -171,7 +171,7 @@ resources:
 		filepath.Join(projectRoot, ".codex", "prompts", "build.md"),
 		filepath.Join(projectRoot, ".pi", "prompts", "build.md"),
 		filepath.Join(userHome, ".claude", "output-styles", "concise.md"),
-		filepath.Join(userHome, ".pi", "agent", "extensions", "skills-switch-guard.ts"),
+		filepath.Join(userHome, ".pi", "agent", "extensions", "rig-guard.ts"),
 	} {
 		if _, err := os.Readlink(link); err != nil {
 			t.Fatalf("missing enabled symlink %s: %v", link, err)
@@ -208,7 +208,7 @@ resources:
 	var stdout, stderr strings.Builder
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
-	cmd.SetArgs(append(base, "plugin", "disable", "dev-kit"))
+	cmd.SetArgs(append(base, "plugins", "disable", "dev-kit"))
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("plugin disable dev-kit: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
@@ -257,7 +257,7 @@ resources:
 	base := []string{"--resources", resourceRoot}
 
 	// plugin list outside a Git repo lists both, marking project-only as requiresProject.
-	out, err := execute(t, append(base, "plugin", "list", "--json")...)
+	out, err := execute(t, append(base, "plugins", "list", "--json")...)
 	if err != nil {
 		t.Fatalf("plugin list --json outside git repo: %v", err)
 	}
@@ -271,13 +271,13 @@ resources:
 	if listed.Plugins[1].ID != "project-only" || !listed.Plugins[1].RequiresProject {
 		t.Fatalf("project-only item = %+v", listed.Plugins[1])
 	}
-	humanList, err := execute(t, append(base, "plugin", "list")...)
+	humanList, err := execute(t, append(base, "plugins", "list")...)
 	if err != nil || !strings.Contains(string(humanList), "needs-project") {
 		t.Fatalf("human list outside git repo missing needs-project:\n%s, err=%v", humanList, err)
 	}
 
 	// Enabling global-only succeeds outside any Git repo and with empty PATH.
-	out, err = execute(t, append(base, "plugin", "enable", "global-only", "--client", "claude", "--json")...)
+	out, err = execute(t, append(base, "plugins", "enable", "global-only", "--client", "claude", "--json")...)
 	if err != nil {
 		t.Fatalf("enable global-only outside git repo: %v", err)
 	}
@@ -290,7 +290,7 @@ resources:
 	}
 
 	// Enabling project-only outside a Git repo fails cleanly with ErrProjectRootRequired.
-	if _, err := execute(t, append(base, "plugin", "enable", "project-only", "--client", "claude")...); err == nil || !strings.Contains(err.Error(), "project root is required") {
+	if _, err := execute(t, append(base, "plugins", "enable", "project-only", "--client", "claude")...); err == nil || !strings.Contains(err.Error(), "project root is required") {
 		t.Fatalf("expected project root required error, got: %v", err)
 	}
 }
@@ -310,7 +310,7 @@ resources:
 	writePluginTestFile(t, filepath.Join(resourceRoot, "plugins", "bad-syntax.yaml"), "version: [broken\n")
 
 	// plugin validate --json outputs full report AND exits with code 1.
-	out, err := execute(t, append(base, "plugin", "validate", "--json")...)
+	out, err := execute(t, append(base, "plugins", "validate", "--json")...)
 	if ExitCode(err) != 1 {
 		t.Fatalf("plugin validate exit code = %d (err=%v), want 1", ExitCode(err), err)
 	}
@@ -430,7 +430,7 @@ resources:
 	writePluginTestFile(t, notADir, "not a directory\n")
 
 	// plugin list --project <valid-non-git-dir> --json succeeds and falls back to no-project mode.
-	out, err := execute(t, "--resources", resourceRoot, "--project", nonGitDir, "plugin", "list", "--json")
+	out, err := execute(t, "--resources", resourceRoot, "--project", nonGitDir, "plugins", "list", "--json")
 	if err != nil {
 		t.Fatalf("plugin list --project <non-git-dir> --json failed: %v\n%s", err, out)
 	}
@@ -455,10 +455,10 @@ resources:
 	}
 
 	// Invalid --project paths (non-existent or non-directory) MUST still fail.
-	if _, err := execute(t, "--resources", resourceRoot, "--project", missingDir, "plugin", "list", "--json"); err == nil {
+	if _, err := execute(t, "--resources", resourceRoot, "--project", missingDir, "plugins", "list", "--json"); err == nil {
 		t.Fatal("expected error for non-existent --project on plugin list")
 	}
-	if _, err := execute(t, "--resources", resourceRoot, "--project", notADir, "plugin", "list", "--json"); err == nil {
+	if _, err := execute(t, "--resources", resourceRoot, "--project", notADir, "plugins", "list", "--json"); err == nil {
 		t.Fatal("expected error for non-directory --project on plugin list")
 	}
 	if _, err := execute(t, "--resources", resourceRoot, "--project", missingDir, "mcp", "list", "--scope", "global", "--json"); err == nil {

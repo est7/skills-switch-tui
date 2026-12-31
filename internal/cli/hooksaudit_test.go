@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/hooks/hookstest"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/hooks/hookstest"
 )
 
 // auditFixture builds the shared four-client fixture, points HOME at it,
@@ -20,7 +20,7 @@ func auditFixture(t *testing.T, malformed bool) (hookstest.Fixture, []string) {
 	t.Helper()
 	f := hookstest.Build(t, malformed)
 	t.Setenv("HOME", f.Home)
-	t.Setenv("SKILLS_SWITCH_RESOURCES", "")
+	t.Setenv("RIG_RESOURCES", "")
 	return f, []string{"--resources", f.Resources, "--project", f.Project}
 }
 
@@ -195,8 +195,8 @@ func TestHooksAuditOnUninitializedHomeWritesNothing(t *testing.T) {
 // TestHooksAuditProcessExitCodes runs the real binary, so the exit code
 // and the stream split are what a caller sees.
 func TestHooksAuditProcessExitCodes(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "skills-switch")
-	build := exec.Command("go", "build", "-o", binary, "github.com/est7/skills-switch-tui/cmd/skills-switch")
+	binary := filepath.Join(t.TempDir(), "rig")
+	build := exec.Command("go", "build", "-o", binary, "github.com/est7/agentrig/cmd/rig")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
 	}
@@ -214,7 +214,7 @@ func TestHooksAuditProcessExitCodes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := hookstest.Build(t, tt.malformed)
 			command := exec.Command(binary, append([]string{"--resources", f.Resources, "--project", f.Project, "hooks", "audit", "--json"}, tt.extra...)...)
-			command.Env = append(os.Environ(), "HOME="+f.Home, "SKILLS_SWITCH_RESOURCES=", "SKILLS_SWITCH_LANG=en")
+			command.Env = append(os.Environ(), "HOME="+f.Home, "RIG_RESOURCES=", "RIG_LANG=en")
 			var stdout, stderr bytes.Buffer
 			command.Stdout, command.Stderr = &stdout, &stderr
 			err := command.Run()

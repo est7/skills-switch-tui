@@ -10,12 +10,12 @@ import (
 	"path/filepath"
 	"reflect"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/est7/agentrig/internal/client"
 	"github.com/matthewmueller/jsonc"
 )
 
-// newHooksFileMode is the mode of a user hook config skills-switch creates:
+// newHooksFileMode is the mode of a user hook config rig creates:
 // Claude settings can hold credentials in env.
 const newHooksFileMode = 0o600
 

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/i18n"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/i18n"
 	"github.com/spf13/cobra"
 )
 

@@ -1,4 +1,4 @@
-module github.com/est7/skills-switch-tui
+module github.com/est7/agentrig
 
 go 1.25.8
 

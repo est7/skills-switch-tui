@@ -8,14 +8,14 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/filelock"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/projection"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/filelock"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/userresource"
 )
 
 // ApplyRequest describes one atomic composite plugin enable or disable request.
@@ -1113,9 +1113,9 @@ func (m Manager) collectTransactionSlots(
 		}
 		switch adapter {
 		case client.UserHooksPiExtension:
-			addSlot(filepath.Join(targetRoot, "skills-switch-"+op.Bundle+".ts"), slotHookExtension, KindHookBundle, op.Bundle, op.Client)
+			addSlot(filepath.Join(targetRoot, "rig-"+op.Bundle+".ts"), slotHookExtension, KindHookBundle, op.Bundle, op.Client)
 		case client.UserHooksAgyPluginDir:
-			addSlot(filepath.Join(targetRoot, "skills-switch-"+op.Bundle), slotHookPluginDir, KindHookBundle, op.Bundle, op.Client)
+			addSlot(filepath.Join(targetRoot, "rig-"+op.Bundle), slotHookPluginDir, KindHookBundle, op.Bundle, op.Client)
 		}
 	}
 
@@ -1447,7 +1447,7 @@ func splitRawParentAndBase(rawPath string) (string, string, bool) {
 
 func probeDirCaseInsensitive(canonDir string) (bool, error) {
 	for idx := range 16 {
-		probe := fmt.Sprintf(".skills-switch-case-probe-%d-A", idx)
+		probe := fmt.Sprintf(".rig-case-probe-%d-A", idx)
 		candidate := filepath.Join(canonDir, probe)
 		if _, err := os.Lstat(candidate); err == nil {
 			continue
@@ -1870,9 +1870,9 @@ func (m Manager) plannedSkillAndHookSlots(
 		}
 		switch adapter {
 		case client.UserHooksPiExtension:
-			addPath(filepath.Join(targetRoot, "skills-switch-"+op.Bundle+".ts"))
+			addPath(filepath.Join(targetRoot, "rig-"+op.Bundle+".ts"))
 		case client.UserHooksAgyPluginDir:
-			addPath(filepath.Join(targetRoot, "skills-switch-"+op.Bundle))
+			addPath(filepath.Join(targetRoot, "rig-"+op.Bundle))
 		}
 	}
 	configSpecs, _ := m.configTargetSpecs(batches, mcpPrepared, hooksPrepared)

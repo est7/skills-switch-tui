@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/projection"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/projection"
 )
 
 func TestLifecycleUpdateRefreshesCleanManagedCopyAndPrunesRemovedCopy(t *testing.T) {
@@ -150,7 +150,7 @@ func TestLifecycleRemoveRestoresOriginalCopyFromStashOnDirtyFailure(t *testing.T
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".skills-switch-stash-") {
+		if strings.HasPrefix(entry.Name(), ".rig-stash-") {
 			t.Fatalf("stash survived restore: %s", entry.Name())
 		}
 	}
@@ -174,7 +174,7 @@ func TestLifecycleRemoveRestoresOriginalCopyFromStashOnDirtyFailure(t *testing.T
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".skills-switch-stash-") {
+		if strings.HasPrefix(entry.Name(), ".rig-stash-") {
 			t.Fatalf("stash survived clean removal Commit(): %s", entry.Name())
 		}
 	}

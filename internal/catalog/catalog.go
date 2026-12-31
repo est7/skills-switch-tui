@@ -14,10 +14,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 	"gopkg.in/yaml.v3"
 
-	"github.com/est7/skills-switch-tui/internal/filelock"
+	"github.com/est7/agentrig/internal/filelock"
 )
 
 type Client = client.ID
@@ -179,7 +179,7 @@ var skillNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 // it, so a run interrupted mid-move never leaves a phantom source behind.
 const StagingPrefix = ".migrating-"
 
-const deleteStagingPrefix = ".skills-switch-rm-"
+const deleteStagingPrefix = ".rig-rm-"
 
 // vendorSourceNamePattern accepts the scope-relative path a vendor checkout
 // occupies: owner/repo, or a bare repository name for a remote with no owner
