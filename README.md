@@ -136,7 +136,7 @@ make check # what a change must pass before it lands
 
 ## Usage
 
-Every mutating capability is a first-class CLI subcommand grouped under its resource noun — `skills`, `mcp`, `sources`, `commands`, `hooks`, `agents`, `output-styles`, `prompts`, `plugins` — alongside the top-level `init`, `status`, `doctor`, `tui`, `schema`, and `version`. Project commands act on the nearest Git root or an explicit `--project`; global operations (`mcp --scope global`, `commands --scope global`, `agents`, `output-styles`, `prompts`, `hooks bundle`, and global-only `plugins`) do not require a Git project. The TUI exposes the same mutation surfaces.
+Every mutating capability is a first-class CLI subcommand grouped under its resource noun — `skills`, `mcp`, `sources`, `commands`, `hooks`, `agents`, `output-styles`, `prompts`, `plugins` — alongside the top-level `resolve`, `init`, `status`, `doctor`, `tui`, `schema`, and `version`. Project commands act on the nearest Git root or an explicit `--project`; global operations (`mcp --scope global`, `commands --scope global`, `agents`, `output-styles`, `prompts`, `hooks bundle`, and global-only `plugins`) do not require a Git project; `resolve` also works in non-Git directories. The TUI exposes the same mutation surfaces.
 
 ### Agent-CLI contract
 
@@ -313,6 +313,8 @@ Common non-interactive commands:
 
 ```sh
 rig skills list
+rig resolve .agents/skills/demo/SKILL.md # locate SSOT source, ownership, editability, active projections
+rig resolve demo                         # short name lookup (returns all candidates if ambiguous)
 rig skills show vendor-shared/max-sixty/worktrunk/plugins/worktrunk/skills/worktrunk
 rig skills create make-goal --description "Draft a goal."
 rig skills delete local-shared/make-goal/make-goal --dry-run

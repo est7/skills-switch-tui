@@ -141,6 +141,7 @@ func newRootCommandWithOptions(version string) (*cobra.Command, *rootOptions) {
 	command.Flags().BoolVar(&options.showVersion, "version", false, translator.Text(i18n.VersionFlag))
 
 	command.AddCommand(newSkillsCommand(options))
+	command.AddCommand(newResolveCommand(options))
 	command.AddCommand(newStatusCommand(options))
 	command.AddCommand(newInitCommand(options))
 	command.AddCommand(newSourceCommand(options))
@@ -885,6 +886,8 @@ func localizeCommandTree(root *cobra.Command, translator i18n.Translator) {
 		case "skills":
 			command.Short = translator.Text(i18n.SkillsCommandShort)
 			localizeSkillsCommands(command, translator)
+		case "resolve":
+			command.Short = translator.Text(i18n.ResolveShort)
 		case "mcp":
 			command.Short = translator.Text(i18n.MCPCommandShort)
 			localizeResourceCommands(command, translator)
