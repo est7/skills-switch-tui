@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/mcp"
 	"github.com/est7/agentrig/internal/resource"
 	"github.com/est7/agentrig/internal/source"
 	"github.com/est7/agentrig/internal/userresource"
@@ -51,6 +54,17 @@ func (m Manager) Initialize(ctx context.Context) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
+	}
+
+	clients, err := client.LoadRegistry(layout.RegistryFile())
+	if err != nil {
+		return Result{}, err
+	}
+	if _, err := catalog.Load(layout.SkillsRoot(), clients); err != nil {
+		return Result{}, err
+	}
+	if _, err := mcp.LoadCatalog(layout.MCPCatalogFile()); err != nil {
+		return Result{}, err
 	}
 
 	return Result{
@@ -192,11 +206,28 @@ func ensureRepository(ctx context.Context, git source.Commander, repositoryRoot 
 		return false, fmt.Errorf("create catalog repository root: %w", err)
 	}
 	output, err := git.Output(ctx, repositoryRoot, "rev-parse", "--show-toplevel")
-	if err == nil && filepath.Clean(strings.TrimSpace(string(output))) == filepath.Clean(repositoryRoot) {
+	if err == nil && sameDirectoryPath(strings.TrimSpace(string(output)), repositoryRoot) {
 		return false, nil
 	}
 	if _, err := git.Output(ctx, repositoryRoot, "init"); err != nil {
 		return false, fmt.Errorf("initialize catalog Git repository: %w", err)
 	}
 	return true, nil
+}
+
+func sameDirectoryPath(left, right string) bool {
+	if left == "" || right == "" {
+		return false
+	}
+	cleanLeft := filepath.Clean(left)
+	cleanRight := filepath.Clean(right)
+	if cleanLeft == cleanRight {
+		return true
+	}
+	leftInfo, leftErr := os.Stat(cleanLeft)
+	rightInfo, rightErr := os.Stat(cleanRight)
+	if leftErr == nil && rightErr == nil {
+		return os.SameFile(leftInfo, rightInfo)
+	}
+	return false
 }

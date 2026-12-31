@@ -146,7 +146,7 @@ clients:
 	legacy := `version: 1
 clients:
   claude-code-fiction-ai:
-    userPromptDir: .rig/system-prompts/claude-code-fiction-ai
+    userPromptDir: .cache/skills-switch/system-prompts/claude-code-fiction-ai
     userPromptMode: tree
 `
 	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
@@ -155,6 +155,9 @@ clients:
 	registry, err = LoadRegistry(path)
 	if err != nil {
 		t.Fatalf("LoadRegistry(legacy): %v", err)
+	}
+	if got, err := registry.UserPromptTargetDir("/tmp/home", "claude-code-fiction-ai"); err != nil || got != filepath.Join("/tmp/home", ".cache", "skills-switch", "system-prompts", "claude-code-fiction-ai") {
+		t.Fatalf("legacy custom UserPromptTargetDir = %q, %v", got, err)
 	}
 	if got, format, err := registry.MCPUserFile("/tmp/home", Claude); err != nil || got != filepath.Join("/tmp/home", ".claude.json") || format != MCPClaudeJSON {
 		t.Fatalf("legacy Claude MCPUserFile = %q %q, %v", got, format, err)

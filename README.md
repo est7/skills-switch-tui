@@ -105,25 +105,25 @@ sources:
       - skills-dir
 ```
 
-Override the complete resource root with `--resources` or `RIG_RESOURCES`. Runtime state (such as crash dumps) lives under `~/.rig` (override `RIG_STATE_DIR`).
+Override the complete resource root with `--resources` or `RIG_RESOURCES`.
 
 When `defaults.targets` is omitted, shared local and vendor Skills support every registered client. A physical scope directory named after a client with a Skill adapter supports only that client (including built-in `pi`), so `local/pi`, `vendor/pi`, and `archived/pi` are valid scopes whose logical IDs become `local-pi-only`, `vendor-pi-only/*`, and `archived-pi-only/*`. Unknown scope directories fail catalog loading instead of being ignored. Per-Skill overrides remain available for exceptions within a shared source. A new MCP serialization format still requires a Go adapter.
 
-## Install and build
+## Build and install
 
-Install the released binary from the third-party Homebrew tap:
-
-```sh
-brew install est7/tap/agentrig
-rig init
-```
-
-`rig init` is an idempotent bootstrap. It creates the default `~/.agents/resources` skeleton, initializes `~/.agents` as the catalog Git repository when needed, and writes the anchored `/skills/` `.gitignore` entry. Re-running `init` preserves existing catalogs and configuration.
-
-For local development, Go 1.25 or newer is required:
+Build locally with Go 1.25 or newer and add `dist` to `PATH`:
 
 ```sh
 make build # dist/rig
+export PATH="$PWD/dist:$PATH"
+rig init
+```
+
+`rig init` is an idempotent bootstrap. It creates the default `~/.agents/resources` skeleton, initializes `~/.agents` as the catalog Git repository when needed, validates `registry.yaml`, `catalog.yaml`, and `mcp.json`, and writes the anchored `/skills/` `.gitignore` entry. Re-running `init` preserves existing catalogs and configuration.
+
+Run the commit-stage check before landing changes:
+
+```sh
 make check # what a change must pass before it lands
 ```
 
@@ -141,8 +141,9 @@ Every mutating capability is a first-class CLI subcommand grouped under its reso
 A complete end-to-end flow, from an empty machine to enabled resources:
 
 ```sh
-# 1. install and bootstrap the ~/.agents/resources catalog (idempotent)
-brew install est7/tap/agentrig
+# 1. build dist/rig, put it on PATH, and bootstrap ~/.agents/resources (idempotent)
+make build
+export PATH="$PWD/dist:$PATH"
 rig init
 
 # 2. register an upstream Skill repository — owner/repo shorthand is enough

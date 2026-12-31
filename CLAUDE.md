@@ -15,7 +15,6 @@
 Related paths (the commands in this file run from the root of a checkout of this repository):
 
 - resource SSOT: `~/.agents/resources`
-- runtime state directory: `~/.rig` (override `RIG_STATE_DIR`)
 - Homebrew tap: the repository `est7/homebrew-tap`; Homebrew's own clone of it is at `brew --repository est7/tap`
 
 ## Architecture Order

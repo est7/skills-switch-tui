@@ -471,6 +471,57 @@ func TestInitCommandIsProjectIndependentAndLocalized(t *testing.T) {
 	}
 }
 
+func TestInitIdempotentThroughSymlinkedHomeAndRejectsOccupiedCatalog(t *testing.T) {
+	realRoot := t.TempDir()
+	realHome := filepath.Join(realRoot, "real-home")
+	if err := os.MkdirAll(realHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkHome := filepath.Join(realRoot, "link-home")
+	if err := os.Symlink(realHome, linkHome); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", linkHome)
+
+	firstRaw, err := execute(t, "init", "--json")
+	if err != nil {
+		t.Fatalf("first init --json: %v", err)
+	}
+	var first struct {
+		ResourcesRoot string `json:"resourcesRoot"`
+		Created       bool   `json:"created"`
+	}
+	if err := json.Unmarshal(firstRaw, &first); err != nil {
+		t.Fatalf("decode first init output %q: %v", firstRaw, err)
+	}
+	if !first.Created {
+		t.Fatalf("first init through symlinked HOME reported created=false: %s", firstRaw)
+	}
+
+	secondRaw, err := execute(t, "init", "--json")
+	if err != nil {
+		t.Fatalf("second init --json: %v", err)
+	}
+	var second struct {
+		ResourcesRoot string `json:"resourcesRoot"`
+		Created       bool   `json:"created"`
+	}
+	if err := json.Unmarshal(secondRaw, &second); err != nil {
+		t.Fatalf("decode second init output %q: %v", secondRaw, err)
+	}
+	if second.Created {
+		t.Fatalf("second init through symlinked HOME reported created=true: %s", secondRaw)
+	}
+
+	brokenRoot := filepath.Join(t.TempDir(), ".agents", "resources")
+	if err := os.MkdirAll(filepath.Join(brokenRoot, "skills", "catalog.yaml"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := execute(t, "--resources", brokenRoot, "init", "--json"); err == nil {
+		t.Fatal("init succeeded when skills/catalog.yaml was occupied by a directory")
+	}
+}
+
 func TestChineseLanguageLocalizesHelpAndHumanListHeaders(t *testing.T) {
 	resourceRoot := t.TempDir()
 	sourcesRoot := filepath.Join(resourceRoot, "skills")
