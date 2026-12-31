@@ -458,6 +458,6 @@ Accepted values are `auto`, `en`, and `zh`. JSON field names, client IDs, skill 
 
 A release goes through a candidate. The tag `vX.Y.Z-rc.N` makes `full.yml` run the full suite on Linux and macOS, run what Windows can, and build the archives, which already carry the version `X.Y.Z`. It has no permission to publish them. The tag `vX.Y.Z` goes on the commit of the highest candidate, once that is green; its message becomes the release notes. `release.yml` checks this with `scripts/verify-promote.sh` and publishes the candidate's files unchanged.
 
-A release holds six archives, `SHA256SUMS`, and `checksums.txt`, a copy of `SHA256SUMS` under the name that `loaful/homebrew-tap` reads. The tap follows the latest stable release by itself, without a cross-repository token.
+A release holds six archives, `SHA256SUMS` (which `loaful/homebrew-tap` reads), and an identical `checksums.txt` copy. The tap follows the latest stable release by itself, without a cross-repository token.
 
 With GoReleaser v2.17.0 on `PATH`, `make dist VERSION=vX.Y.Z` builds the same files into `dist/`.
