@@ -23,11 +23,75 @@ func mutationFixture(t *testing.T) (resourceRoot, projectRoot string, base []str
 
 func decodeJSON[T any](t *testing.T, data []byte) T {
 	t.Helper()
-	var value T
-	if err := json.Unmarshal(data, &value); err != nil {
-		t.Fatalf("invalid JSON output %q: %v", data, err)
+	var env struct {
+		OK   bool `json:"ok"`
+		Data T    `json:"data"`
+		Meta Meta `json:"meta"`
 	}
-	return value
+	if err := json.Unmarshal(data, &env); err != nil {
+		t.Fatalf("invalid JSON envelope %q: %v", data, err)
+	}
+	if !env.OK {
+		t.Fatalf("expected ok=true envelope, got %s", data)
+	}
+	if env.Meta.Command == "" {
+		t.Fatalf("missing meta.command in envelope %s", data)
+	}
+	return env.Data
+}
+
+func decodeFailureDetails[T any](t *testing.T, data []byte) (*CLIError, T) {
+	t.Helper()
+	var env struct {
+		OK    bool `json:"ok"`
+		Error *struct {
+			Code       ErrorCode       `json:"code"`
+			Message    string          `json:"message"`
+			Retryable  bool            `json:"retryable"`
+			Hint       string          `json:"hint,omitempty"`
+			NextAction string          `json:"next_action,omitempty"`
+			Details    json.RawMessage `json:"details,omitempty"`
+		} `json:"error"`
+		Meta Meta `json:"meta"`
+	}
+	if err := json.Unmarshal(data, &env); err != nil {
+		t.Fatalf("invalid failure JSON envelope %q: %v", data, err)
+	}
+	if env.OK || env.Error == nil {
+		t.Fatalf("expected ok=false failure envelope, got %s", data)
+	}
+	var details T
+	if len(env.Error.Details) > 0 {
+		if err := json.Unmarshal(env.Error.Details, &details); err != nil {
+			t.Fatalf("decode error.details %q: %v", env.Error.Details, err)
+		}
+	}
+	cliErr := &CLIError{
+		Code:       env.Error.Code,
+		Message:    env.Error.Message,
+		Retryable:  env.Error.Retryable,
+		Hint:       env.Error.Hint,
+		NextAction: env.Error.NextAction,
+		Details:    details,
+	}
+	return cliErr, details
+}
+
+func decodeFailureData[T any](t *testing.T, data []byte) (*CLIError, T) {
+	t.Helper()
+	var env struct {
+		OK    bool      `json:"ok"`
+		Data  T         `json:"data"`
+		Error *CLIError `json:"error"`
+		Meta  Meta      `json:"meta"`
+	}
+	if err := json.Unmarshal(data, &env); err != nil {
+		t.Fatalf("invalid failure JSON envelope %q: %v", data, err)
+	}
+	if env.OK || env.Error == nil {
+		t.Fatalf("expected ok=false failure envelope, got %s", data)
+	}
+	return env.Error, env.Data
 }
 
 func TestSkillsToggleJSONReportsAppliedOperations(t *testing.T) {
@@ -63,13 +127,13 @@ func TestSkillsToggleJSONReportsAppliedOperations(t *testing.T) {
 func TestSkillsDeleteJSONReportsRemovedTarget(t *testing.T) {
 	resourceRoot, _, base := mutationFixture(t)
 
-	out, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha", "--yes", "--json")...)
+	out, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha", "--confirm", "local-shared/core/alpha", "--json")...)
 	if err != nil {
 		t.Fatalf("skills delete --json: %v", err)
 	}
 	deleted := decodeJSON[skillDeleteOutput](t, out)
 	wantPath := filepath.Join(resourceRoot, "skills", "local", "shared", "core", "alpha")
-	if deleted.ID != "local-shared/core/alpha" || deleted.Group || deleted.Path != wantPath {
+	if deleted.ID != "local-shared/core/alpha" || deleted.Group || deleted.Path != wantPath || !deleted.Changed {
 		t.Fatalf("delete output = %#v", deleted)
 	}
 	if _, err := os.Stat(wantPath); !os.IsNotExist(err) {

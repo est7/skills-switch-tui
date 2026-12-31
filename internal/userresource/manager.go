@@ -1,6 +1,7 @@
 package userresource
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 
@@ -25,6 +26,12 @@ type Operation struct {
 	Client   client.ID
 	Enabled  bool
 	Scope    Scope
+}
+
+// IsConflictError reports whether err is a user-resource projection conflict.
+func IsConflictError(err error) bool {
+	var conflict *linkprojection.ConflictError
+	return errors.As(err, &conflict)
 }
 
 type Manager struct {

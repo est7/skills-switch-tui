@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"os"
 
 	"github.com/est7/agentrig/internal/client"
@@ -12,17 +11,17 @@ import (
 
 // newHooksRunCommand is the stable command every managed native hook entry
 // runs: it applies policy.yaml and runs the bundle handler. Its stdout,
-// stderr, and exit code are the hook's own, so it prints nothing else and
-// returns an ExitError carrying the handler's exit code.
+// stderr, and exit code are the hook's own, so it forwards raw bytes via
+// emitRaw and returns an ExitError carrying the handler's exit code.
 func newHooksRunCommand(options *rootOptions) *cobra.Command {
 	var clientID string
 	command := &cobra.Command{
 		Use:   "run --client <id> <bundle>/<handler>",
 		Short: "Run a hook bundle handler under policy.yaml (the command native hook config calls)",
-		Args:  cobra.ExactArgs(1),
+		Args:  exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			if clientID == "" {
-				return errors.New("--client is required")
+				return usageError("--client is required")
 			}
 			resourcesRoot, err := resolveResourcesRoot(options.resourcesRoot)
 			if err != nil {
@@ -47,10 +46,7 @@ func newHooksRunCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, err := command.OutOrStdout().Write(outcome.Stdout); err != nil {
-				return err
-			}
-			if _, err := command.ErrOrStderr().Write(outcome.Stderr); err != nil {
+			if err := emitRaw(command, outcome.Stdout, outcome.Stderr); err != nil {
 				return err
 			}
 			if outcome.Code != 0 {

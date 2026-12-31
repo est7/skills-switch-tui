@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,7 +18,10 @@ func newMCPCommand(options *rootOptions) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "mcp",
 		Short: "Manage project and user-global MCP servers",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
+		RunE: func(command *cobra.Command, _ []string) error {
+			return runGroupDefault(command, options)
+		},
 	}
 	command.AddCommand(newMCPListCommand(options))
 	command.AddCommand(newMCPToggleCommand(options, true))
@@ -47,11 +49,10 @@ type resourceToggleOutput struct {
 
 func newMCPImportCommand(options *rootOptions) *cobra.Command {
 	var file, name string
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "import [json]",
 		Short: "Add MCP servers from a pasted JSON definition",
-		Args:  cobra.MaximumNArgs(1),
+		Args:  maxArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadMCPRuntime(options, mcp.ScopeGlobal)
 			if err != nil {
@@ -63,46 +64,43 @@ func newMCPImportCommand(options *rootOptions) *cobra.Command {
 			}
 			servers, err := mcp.ParseServers(data)
 			if err != nil {
-				return err
+				return usageError("%s", err.Error())
 			}
 			for index := range servers {
 				if servers[index].Name == "" {
 					if name == "" {
-						return errors.New(runtime.translator.Text(i18n.MCPImportNameRequired))
+						return usageError("%s", runtime.translator.Text(i18n.MCPImportNameRequired))
 					}
 					servers[index].Name = name
 				}
 			}
-			// Preflight every name so a mid-list conflict never leaves a partial import.
 			for _, server := range servers {
 				if _, exists := runtime.mcpCatalog.Server(server.Name); exists {
-					return errors.New(runtime.translator.Text(i18n.MCPServerExists, server.Name))
+					return conflictError("%s", runtime.translator.Text(i18n.MCPServerExists, server.Name))
 				}
 			}
 			if err := mcp.AddServers(runtime.mcpCatalog.Path, servers); err != nil {
 				return err
 			}
-			if outputJSON {
-				added := make([]string, 0, len(servers))
-				for _, server := range servers {
-					added = append(added, server.Name)
-				}
-				return writeJSON(command, mcpAddOutput{Added: added})
-			}
+			added := make([]string, 0, len(servers))
 			for _, server := range servers {
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.MCPServerAdded, server.Name))
+				added = append(added, server.Name)
 			}
-			return nil
+			return emitSuccess(command, options, mcpAddOutput{Added: added}, emitOptions{complete: true}, func(w io.Writer) error {
+				for _, server := range servers {
+					if _, err := fmt.Fprintln(w, runtime.translator.Text(i18n.MCPServerAdded, server.Name)); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
 		},
 	}
 	command.Flags().StringVar(&file, "file", "", "read the JSON definition from a file")
 	command.Flags().StringVar(&name, "name", "", "server name for a bare (unkeyed) object")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
-// readImportJSON reads the pasted MCP definition from a positional argument, a
-// --file path, or standard input (in that order of precedence).
 func readImportJSON(command *cobra.Command, args []string, file string) ([]byte, error) {
 	if len(args) == 1 {
 		return []byte(args[0]), nil
@@ -110,13 +108,24 @@ func readImportJSON(command *cobra.Command, args []string, file string) ([]byte,
 	if file != "" {
 		data, err := os.ReadFile(file)
 		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, notFoundError("MCP definition file not found: %s", file)
+			}
 			return nil, fmt.Errorf("read MCP definition file: %w", err)
 		}
 		return data, nil
 	}
+	if isTerminalReader(command.InOrStdin()) {
+		return nil, usageError("provide inline JSON, --file <path>, or pipe JSON on stdin").
+			WithNextAction("rig mcp import --help")
+	}
 	data, err := io.ReadAll(command.InOrStdin())
 	if err != nil {
 		return nil, fmt.Errorf("read MCP definition from stdin: %w", err)
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil, usageError("empty MCP JSON input; provide inline JSON, --file <path>, or pipe JSON on stdin").
+			WithNextAction("rig mcp import --help")
 	}
 	return data, nil
 }
@@ -124,11 +133,10 @@ func readImportJSON(command *cobra.Command, args []string, file string) ([]byte,
 func newMCPAddCommand(options *rootOptions) *cobra.Command {
 	var commandLine, url, cwd, transport string
 	var commandArgs, env, headers []string
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "add <name>",
 		Short: "Register a new MCP server in the catalog",
-		Args:  cobra.ExactArgs(1),
+		Args:  exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadMCPRuntime(options, mcp.ScopeGlobal)
 			if err != nil {
@@ -159,20 +167,18 @@ func newMCPAddCommand(options *rootOptions) *cobra.Command {
 				case url != "" && commandLine == "":
 					server.Transport = mcp.TransportHTTP
 				default:
-					return errors.New(runtime.translator.Text(i18n.MCPTransportAmbiguous))
+					return usageError("%s", runtime.translator.Text(i18n.MCPTransportAmbiguous))
 				}
 			}
 			if err := mcp.AddServer(runtime.mcpCatalog.Path, server); err != nil {
 				return err
 			}
-			if outputJSON {
-				return writeJSON(command, mcpAddOutput{Added: []string{args[0]}})
-			}
-			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.MCPServerAdded, args[0]))
-			return nil
+			return emitSuccess(command, options, mcpAddOutput{Added: []string{args[0]}}, emitOptions{complete: true}, func(w io.Writer) error {
+				_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.MCPServerAdded, args[0]))
+				return err
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	command.Flags().StringVar(&commandLine, "command", "", "stdio command executable")
 	command.Flags().StringSliceVar(&commandArgs, "arg", nil, "stdio command argument (repeatable)")
 	command.Flags().StringSliceVar(&env, "env", nil, "stdio environment KEY=VALUE (repeatable)")
@@ -184,12 +190,11 @@ func newMCPAddCommand(options *rootOptions) *cobra.Command {
 }
 
 func newMCPRemoveCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:     "remove <name>",
 		Aliases: []string{"delete", "del", "rm"},
 		Short:   "Remove an MCP server from the catalog",
-		Args:    cobra.ExactArgs(1),
+		Args:    exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadMCPRuntime(options, mcp.ScopeGlobal)
 			if err != nil {
@@ -197,19 +202,18 @@ func newMCPRemoveCommand(options *rootOptions) *cobra.Command {
 			}
 			name := args[0]
 			if _, ok := runtime.mcpCatalog.Server(name); !ok {
-				return errors.New(runtime.translator.Text(i18n.UnknownMCPServer, name))
+				return notFoundError("%s", runtime.translator.Text(i18n.UnknownMCPServer, name)).
+					WithNextAction("rig mcp list --scope global")
 			}
 			if err := mcp.RemoveWithProjections(runtime.mcpManager, runtime.mcpCatalog.Path, name, runtime.catalog.Clients.IDsFor(client.CapabilityMCP)); err != nil {
 				return err
 			}
-			if outputJSON {
-				return writeJSON(command, mcpRemoveOutput{Removed: name})
-			}
-			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.DeletedMCPServer, name))
-			return nil
+			return emitSuccess(command, options, mcpRemoveOutput{Removed: name}, emitOptions{complete: true}, func(w io.Writer) error {
+				_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.DeletedMCPServer, name))
+				return err
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -221,7 +225,7 @@ func parseKeyValues(values []string) (map[string]string, error) {
 	for _, value := range values {
 		key, val, found := strings.Cut(value, "=")
 		if !found || key == "" {
-			return nil, fmt.Errorf("invalid KEY=VALUE %q", value)
+			return nil, usageError("invalid KEY=VALUE %q", value)
 		}
 		result[key] = val
 	}
@@ -234,10 +238,17 @@ type mcpView struct {
 	Clients map[string]string `json:"clients"`
 }
 
+type mcpListOutput struct {
+	Scope     string    `json:"scope"`
+	Items     []mcpView `json:"items"`
+	Total     int       `json:"total"`
+	Truncated bool      `json:"truncated"`
+}
+
 func parseMCPScope(raw string) (mcp.Scope, error) {
 	scope := mcp.Scope(strings.TrimSpace(raw))
 	if scope != mcp.ScopeProject && scope != mcp.ScopeGlobal {
-		return "", fmt.Errorf("unknown MCP scope %q: expected project or global", raw)
+		return "", usageError("unknown MCP scope %q: expected project or global", raw)
 	}
 	return scope, nil
 }
@@ -255,12 +266,12 @@ func mcpClientIDs(registry client.Registry, scope mcp.Scope) []client.ID {
 
 func newMCPListCommand(options *rootOptions) *cobra.Command {
 	var rawScope string
-	var outputJSON bool
+	var lf listFlags
 	command := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"query"},
 		Short:   "List MCP servers and projection state",
-		Args:    cobra.NoArgs,
+		Args:    noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			scope, err := parseMCPScope(rawScope)
 			if err != nil {
@@ -271,7 +282,7 @@ func newMCPListCommand(options *rootOptions) *cobra.Command {
 				return err
 			}
 			clientIDs := mcpClientIDs(runtime.catalog.Clients, scope)
-			result := make([]mcpView, 0, len(runtime.mcpCatalog.Servers))
+			all := make([]mcpView, 0, len(runtime.mcpCatalog.Servers))
 			for _, name := range runtime.mcpCatalog.Names() {
 				item := mcpView{Name: name, Scope: string(scope), Clients: make(map[string]string, len(clientIDs))}
 				for _, clientID := range clientIDs {
@@ -281,29 +292,36 @@ func newMCPListCommand(options *rootOptions) *cobra.Command {
 					}
 					item.Clients[string(clientID)] = string(state)
 				}
-				result = append(result, item)
+				all = append(all, item)
 			}
-			if outputJSON {
-				return writeJSON(command, result)
-			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprint(writer, "MCP")
-			for _, clientID := range clientIDs {
-				fmt.Fprintf(writer, "\t%s", clientID)
-			}
-			fmt.Fprintln(writer)
-			for _, item := range result {
-				fmt.Fprint(writer, item.Name)
+			items, total, truncated := paginate(all, lf.limit, lf.offset)
+			out := mcpListOutput{Scope: string(scope), Items: items, Total: total, Truncated: truncated}
+			return emitSuccess(command, options, out, emitOptions{complete: !truncated, isList: true}, func(w io.Writer) error {
+				writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprint(writer, "MCP")
 				for _, clientID := range clientIDs {
-					fmt.Fprintf(writer, "\t%s", item.Clients[string(clientID)])
+					fmt.Fprintf(writer, "\t%s", clientID)
 				}
 				fmt.Fprintln(writer)
-			}
-			return writer.Flush()
+				for _, item := range items {
+					fmt.Fprint(writer, item.Name)
+					for _, clientID := range clientIDs {
+						fmt.Fprintf(writer, "\t%s", item.Clients[string(clientID)])
+					}
+					fmt.Fprintln(writer)
+				}
+				if err := writer.Flush(); err != nil {
+					return err
+				}
+				if truncated {
+					fmt.Fprintf(w, "showing %d of %d (pass --limit 0 for all)\n", len(items), total)
+				}
+				return nil
+			})
 		},
 	}
 	command.Flags().StringVar(&rawScope, "scope", string(mcp.ScopeProject), "projection scope: project or global")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
+	registerListFlags(command, &lf)
 	return command
 }
 
@@ -316,11 +334,10 @@ func newMCPToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 	}
 	var clients []string
 	var rawScope string
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   verb + " <server>",
 		Short: short,
-		Args:  cobra.ExactArgs(1),
+		Args:  exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			scope, err := parseMCPScope(rawScope)
 			if err != nil {
@@ -331,7 +348,8 @@ func newMCPToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 				return err
 			}
 			if _, ok := runtime.mcpCatalog.Server(args[0]); !ok {
-				return errors.New(runtime.translator.Text(i18n.UnknownMCPServer, args[0]))
+				return notFoundError("%s", runtime.translator.Text(i18n.UnknownMCPServer, args[0])).
+					WithNextAction("rig mcp list --scope global")
 			}
 			parsed, err := parseClientsForCapability(clients, runtime.catalog, runtime.translator, mcpCapabilityForScope(scope))
 			if err != nil {
@@ -348,20 +366,19 @@ func newMCPToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 			for index, clientID := range parsed {
 				clientNames[index] = string(clientID)
 			}
-			if outputJSON {
-				return writeJSON(command, resourceToggleOutput{Action: verb, Scope: string(scope), ID: args[0], Clients: clientNames})
-			}
-			key := i18n.EnabledResource
-			if !enabled {
-				key = i18n.DisabledResource
-			}
-			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(key, args[0], strings.Join(clientNames, ",")))
-			return nil
+			out := resourceToggleOutput{Action: verb, Scope: string(scope), ID: args[0], Clients: clientNames}
+			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+				key := i18n.EnabledResource
+				if !enabled {
+					key = i18n.DisabledResource
+				}
+				_, err := fmt.Fprintln(w, runtime.translator.Text(key, args[0], strings.Join(clientNames, ",")))
+				return err
+			})
 		},
 	}
 	command.Flags().StringSliceVar(&clients, "client", nil, "registered target client (repeatable)")
 	command.Flags().StringVar(&rawScope, "scope", string(mcp.ScopeProject), "projection scope: project or global")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -369,7 +386,10 @@ func newPromptCommand(options *rootOptions) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "prompts",
 		Short: "Manage user-global system prompt files",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
+		RunE: func(command *cobra.Command, _ []string) error {
+			return runGroupDefault(command, options)
+		},
 	}
 	command.AddCommand(newPromptListCommand(options))
 	command.AddCommand(newPromptBuildCommand(options))
@@ -386,52 +406,64 @@ type promptView struct {
 	State  string `json:"state"`
 }
 
+type promptListOutput struct {
+	Items     []promptView `json:"items"`
+	Total     int          `json:"total"`
+	Truncated bool         `json:"truncated"`
+}
+
 func newPromptListCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
+	var lf listFlags
 	command := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"query"},
 		Short:   "List system prompt groups and user-global state",
-		Args:    cobra.NoArgs,
+		Args:    noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			runtime, err := loadPromptRuntime(options)
 			if err != nil {
 				return err
 			}
-			result := make([]promptView, 0, len(runtime.prompts.Groups))
+			all := make([]promptView, 0, len(runtime.prompts.Groups))
 			for _, group := range runtime.prompts.Groups {
 				state, err := runtime.promptMgr.State(group)
 				if err != nil {
 					return err
 				}
-				result = append(result, promptView{ID: group.ID, Client: string(group.Client), Mode: string(group.Mode), Files: len(group.Files), State: string(state)})
+				all = append(all, promptView{ID: group.ID, Client: string(group.Client), Mode: string(group.Mode), Files: len(group.Files), State: string(state)})
 			}
-			if outputJSON {
-				return writeJSON(command, result)
-			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n",
-				runtime.translator.Text(i18n.PromptHeader),
-				runtime.translator.Text(i18n.ClientHeader),
-				runtime.translator.Text(i18n.FilesHeader),
-				runtime.translator.Text(i18n.StateHeader),
-			)
-			for _, item := range result {
-				fmt.Fprintf(writer, "%s\t%s\t%d\t%s\n", item.ID, item.Client, item.Files, item.State)
-			}
-			return writer.Flush()
+			items, total, truncated := paginate(all, lf.limit, lf.offset)
+			out := promptListOutput{Items: items, Total: total, Truncated: truncated}
+			return emitSuccess(command, options, out, emitOptions{complete: !truncated, isList: true}, func(w io.Writer) error {
+				writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n",
+					runtime.translator.Text(i18n.PromptHeader),
+					runtime.translator.Text(i18n.ClientHeader),
+					runtime.translator.Text(i18n.FilesHeader),
+					runtime.translator.Text(i18n.StateHeader),
+				)
+				for _, item := range items {
+					fmt.Fprintf(writer, "%s\t%s\t%d\t%s\n", item.ID, item.Client, item.Files, item.State)
+				}
+				if err := writer.Flush(); err != nil {
+					return err
+				}
+				if truncated {
+					fmt.Fprintf(w, "showing %d of %d (pass --limit 0 for all)\n", len(items), total)
+				}
+				return nil
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
+	registerListFlags(command, &lf)
 	return command
 }
 
 func newPromptBuildCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "build <group>",
 		Short: "Build a generated system prompt from its source files",
-		Args:  cobra.ExactArgs(1),
+		Args:  exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadPromptRuntime(options)
 			if err != nil {
@@ -439,20 +471,19 @@ func newPromptBuildCommand(options *rootOptions) *cobra.Command {
 			}
 			group, ok := runtime.prompts.Group(args[0])
 			if !ok {
-				return errors.New(runtime.translator.Text(i18n.UnknownPromptGroup, args[0]))
+				return notFoundError("%s", runtime.translator.Text(i18n.UnknownPromptGroup, args[0])).
+					WithNextAction("rig prompts list")
 			}
 			result, err := runtime.promptMgr.Build(group)
 			if err != nil {
 				return err
 			}
-			if outputJSON {
-				return writeJSON(command, result)
-			}
-			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.BuiltPrompt, result.GroupID, result.Path, result.Bytes, result.Changed))
-			return nil
+			return emitSuccess(command, options, result, emitOptions{complete: true}, func(w io.Writer) error {
+				_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.BuiltPrompt, result.GroupID, result.Path, result.Bytes, result.Changed))
+				return err
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -463,11 +494,10 @@ func newPromptToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 		verb = "disable"
 		short = "Disable a system prompt group for its user-global client"
 	}
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   verb + " <group>",
 		Short: short,
-		Args:  cobra.ExactArgs(1),
+		Args:  exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadPromptRuntime(options)
 			if err != nil {
@@ -475,22 +505,22 @@ func newPromptToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 			}
 			group, ok := runtime.prompts.Group(args[0])
 			if !ok {
-				return errors.New(runtime.translator.Text(i18n.UnknownPromptGroup, args[0]))
+				return notFoundError("%s", runtime.translator.Text(i18n.UnknownPromptGroup, args[0])).
+					WithNextAction("rig prompts list")
 			}
 			if err := runtime.promptMgr.SetEnabled([]systemprompt.Group{group}, enabled); err != nil {
 				return err
 			}
-			if outputJSON {
-				return writeJSON(command, resourceToggleOutput{Action: verb, ID: group.ID, Clients: []string{string(group.Client)}})
-			}
-			key := i18n.EnabledResource
-			if !enabled {
-				key = i18n.DisabledResource
-			}
-			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(key, group.ID, group.Client))
-			return nil
+			out := resourceToggleOutput{Action: verb, ID: group.ID, Clients: []string{string(group.Client)}}
+			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+				key := i18n.EnabledResource
+				if !enabled {
+					key = i18n.DisabledResource
+				}
+				_, err := fmt.Fprintln(w, runtime.translator.Text(key, group.ID, group.Client))
+				return err
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }

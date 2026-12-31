@@ -1,8 +1,8 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"text/tabwriter"
 
@@ -12,7 +12,14 @@ import (
 )
 
 func newUserResourceCommand(options *rootOptions, descriptor userresource.Descriptor) *cobra.Command {
-	command := &cobra.Command{Use: descriptor.Command, Short: descriptor.CommandSummary, Args: cobra.NoArgs}
+	command := &cobra.Command{
+		Use:   descriptor.Command,
+		Short: descriptor.CommandSummary,
+		Args:  noArgs(),
+		RunE: func(command *cobra.Command, _ []string) error {
+			return runGroupDefault(command, options)
+		},
+	}
 	command.AddCommand(newUserResourceListCommand(options, descriptor))
 	command.AddCommand(newUserResourceToggleCommand(options, descriptor, true))
 	command.AddCommand(newUserResourceToggleCommand(options, descriptor, false))
@@ -32,6 +39,14 @@ type userResourceView struct {
 	Clients map[string]string `json:"clients"`
 }
 
+type userResourceListOutput struct {
+	Kind      string             `json:"kind"`
+	Scope     string             `json:"scope,omitempty"`
+	Items     []userResourceView `json:"items"`
+	Total     int                `json:"total"`
+	Truncated bool               `json:"truncated"`
+}
+
 func parseUserResourceScope(descriptor userresource.Descriptor, raw string) (userresource.Scope, error) {
 	scope := userresource.Scope(strings.TrimSpace(raw))
 	if !descriptor.SupportsScope(scope) {
@@ -39,14 +54,14 @@ func parseUserResourceScope(descriptor userresource.Descriptor, raw string) (use
 		for _, target := range descriptor.Scopes {
 			valid = append(valid, string(target.Scope))
 		}
-		return "", fmt.Errorf("unknown %s scope %q: expected %s", descriptor.Kind, raw, strings.Join(valid, " or "))
+		return "", usageError("unknown %s scope %q: expected %s", descriptor.Kind, raw, strings.Join(valid, " or "))
 	}
 	return scope, nil
 }
 
 func newUserResourceListCommand(options *rootOptions, descriptor userresource.Descriptor) *cobra.Command {
 	rawScope := string(descriptor.DefaultScope)
-	var outputJSON bool
+	var lf listFlags
 	short := "List user-global resources and client state"
 	if descriptor.IsMultiScope() {
 		short = "List resources and client state in one projection scope"
@@ -57,7 +72,7 @@ func newUserResourceListCommand(options *rootOptions, descriptor userresource.De
 		Use:     "list",
 		Aliases: []string{"query"},
 		Short:   short,
-		Args:    cobra.NoArgs,
+		Args:    noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			scope, err := parseUserResourceScope(descriptor, rawScope)
 			if err != nil {
@@ -72,7 +87,7 @@ func newUserResourceListCommand(options *rootOptions, descriptor userresource.De
 				return err
 			}
 			clientIDs := runtime.catalog.Clients.IDsFor(capability)
-			result := make([]userResourceView, 0, len(runtime.resources.Resources))
+			all := make([]userResourceView, 0, len(runtime.resources.Resources))
 			for _, resource := range runtime.resources.Resources {
 				item := userResourceView{
 					ID:      resource.ID,
@@ -89,31 +104,46 @@ func newUserResourceListCommand(options *rootOptions, descriptor userresource.De
 					}
 					item.Clients[string(clientID)] = string(state)
 				}
-				result = append(result, item)
+				all = append(all, item)
 			}
-			if outputJSON {
-				return writeJSON(command, result)
+			items, total, truncated := paginate(all, lf.limit, lf.offset)
+			out := userResourceListOutput{
+				Kind:      string(descriptor.Kind),
+				Items:     items,
+				Total:     total,
+				Truncated: truncated,
 			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t", runtime.translator.Text(i18n.ResourceHeader))
-			for _, clientID := range clientIDs {
-				fmt.Fprintf(writer, "%s\t", strings.ToUpper(string(clientID)))
+			if descriptor.IsMultiScope() {
+				out.Scope = string(scope)
 			}
-			fmt.Fprintln(writer)
-			for _, item := range result {
-				fmt.Fprintf(writer, "%s\t", item.ID)
+			return emitSuccess(command, options, out, emitOptions{complete: !truncated, isList: true}, func(w io.Writer) error {
+				writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprintf(writer, "%s\t", runtime.translator.Text(i18n.ResourceHeader))
 				for _, clientID := range clientIDs {
-					fmt.Fprintf(writer, "%s\t", item.Clients[string(clientID)])
+					fmt.Fprintf(writer, "%s\t", strings.ToUpper(string(clientID)))
 				}
 				fmt.Fprintln(writer)
-			}
-			return writer.Flush()
+				for _, item := range items {
+					fmt.Fprintf(writer, "%s\t", item.ID)
+					for _, clientID := range clientIDs {
+						fmt.Fprintf(writer, "%s\t", item.Clients[string(clientID)])
+					}
+					fmt.Fprintln(writer)
+				}
+				if err := writer.Flush(); err != nil {
+					return err
+				}
+				if truncated {
+					fmt.Fprintf(w, "showing %d of %d (pass --limit 0 for all)\n", len(items), total)
+				}
+				return nil
+			})
 		},
 	}
 	if descriptor.IsMultiScope() {
 		command.Flags().StringVar(&rawScope, "scope", string(descriptor.DefaultScope), "projection scope: project or global")
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
+	registerListFlags(command, &lf)
 	return command
 }
 
@@ -128,7 +158,6 @@ type userResourceToggleOutput struct {
 func newUserResourceToggleCommand(options *rootOptions, descriptor userresource.Descriptor, enabled bool) *cobra.Command {
 	var clients []string
 	rawScope := string(descriptor.DefaultScope)
-	var outputJSON bool
 	verb := "enable"
 	short := "Enable a user-global resource for selected clients"
 	if descriptor.IsMultiScope() {
@@ -148,7 +177,7 @@ func newUserResourceToggleCommand(options *rootOptions, descriptor userresource.
 	command := &cobra.Command{
 		Use:   verb + " <resource-id>",
 		Short: short,
-		Args:  cobra.ExactArgs(1),
+		Args:  exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			scope, err := parseUserResourceScope(descriptor, rawScope)
 			if err != nil {
@@ -164,7 +193,8 @@ func newUserResourceToggleCommand(options *rootOptions, descriptor userresource.
 			}
 			resource, ok := runtime.resources.Resource(args[0])
 			if !ok {
-				return fmt.Errorf("unknown %s %q", descriptor.Kind, args[0])
+				return notFoundError("unknown %s %q", descriptor.Kind, args[0]).
+					WithNextAction(fmt.Sprintf("rig %s list", descriptor.Command))
 			}
 			selected, err := parseClientsForCapability(clients, runtime.catalog, runtime.translator, capability)
 			if err != nil {
@@ -173,7 +203,7 @@ func newUserResourceToggleCommand(options *rootOptions, descriptor userresource.
 			operations := make([]userresource.Operation, 0, len(selected))
 			for _, clientID := range selected {
 				if !resource.Supports(clientID) {
-					return errors.New(runtime.translator.Text(i18n.ResourceIncompatible, resource.ID, clientID))
+					return preconditionError("%s", runtime.translator.Text(i18n.ResourceIncompatible, resource.ID, clientID))
 				}
 				operations = append(operations, userresource.Operation{Resource: resource, Client: clientID, Enabled: enabled, Scope: scope})
 			}
@@ -184,25 +214,23 @@ func newUserResourceToggleCommand(options *rootOptions, descriptor userresource.
 			for index, clientID := range selected {
 				clientNames[index] = string(clientID)
 			}
-			if outputJSON {
-				output := userResourceToggleOutput{Action: verb, Kind: string(descriptor.Kind), ID: resource.ID, Clients: clientNames}
-				if descriptor.IsMultiScope() {
-					output.Scope = string(scope)
+			output := userResourceToggleOutput{Action: verb, Kind: string(descriptor.Kind), ID: resource.ID, Clients: clientNames}
+			if descriptor.IsMultiScope() {
+				output.Scope = string(scope)
+			}
+			return emitSuccess(command, options, output, emitOptions{complete: true}, func(w io.Writer) error {
+				key := i18n.EnabledResource
+				if !enabled {
+					key = i18n.DisabledResource
 				}
-				return writeJSON(command, output)
-			}
-			key := i18n.EnabledResource
-			if !enabled {
-				key = i18n.DisabledResource
-			}
-			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(key, resource.ID, strings.Join(clientNames, ",")))
-			return nil
+				_, err := fmt.Fprintln(w, runtime.translator.Text(key, resource.ID, strings.Join(clientNames, ",")))
+				return err
+			})
 		},
 	}
 	command.Flags().StringSliceVar(&clients, "client", nil, "registered target client (repeatable)")
 	if descriptor.IsMultiScope() {
 		command.Flags().StringVar(&rawScope, "scope", string(descriptor.DefaultScope), "projection scope: project or global")
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }

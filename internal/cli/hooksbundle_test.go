@@ -131,11 +131,11 @@ func TestHooksBundleListHumanAndJSON(t *testing.T) {
 		if got.Root != hooks.BundlesRoot(resources) || got.PolicyPath != hooks.PolicyPath(resources) {
 			t.Fatalf("paths = %+v", got)
 		}
-		if got.Bundles == nil || len(got.Bundles) != 0 {
-			t.Fatalf("bundles = %#v, want empty non-nil slice", got.Bundles)
+		if got.Items == nil || len(got.Items) != 0 || got.Total != 0 || got.Truncated {
+			t.Fatalf("items = %#v, want empty non-nil slice", got)
 		}
 
-		human, stderr, err := runSplit(t, "--resources", resources, "hooks", "bundle", "list")
+		human, stderr, err := runSplit(t, "--resources", resources, "--pretty", "hooks", "bundle", "list")
 		if err != nil || stderr != "" {
 			t.Fatalf("hooks bundle list: err=%v stderr=%q", err, stderr)
 		}
@@ -154,11 +154,11 @@ func TestHooksBundleListHumanAndJSON(t *testing.T) {
 			t.Fatalf("hooks bundle list --json: err=%v stderr=%q", err, stderr)
 		}
 		got := decodeJSON[hooksBundleListOutput](t, []byte(stdout))
-		if len(got.Bundles) != 2 {
-			t.Fatalf("bundles count = %d, want 2: %+v", len(got.Bundles), got.Bundles)
+		if len(got.Items) != 2 || got.Total != 2 || got.Truncated {
+			t.Fatalf("items count = %d, want 2: %+v", len(got.Items), got)
 		}
 		byID := map[string]hooksBundleView{}
-		for _, b := range got.Bundles {
+		for _, b := range got.Items {
 			byID[b.ID] = b
 		}
 		guard := byID["guard"]
@@ -175,7 +175,7 @@ func TestHooksBundleListHumanAndJSON(t *testing.T) {
 			t.Fatalf("claude-only clients = %v", subset.Clients)
 		}
 
-		human, stderr, err := runSplit(t, append(f.base, "hooks", "bundle", "list")...)
+		human, stderr, err := runSplit(t, append(f.base, "--pretty", "hooks", "bundle", "list")...)
 		if err != nil || stderr != "" {
 			t.Fatalf("hooks bundle list: err=%v stderr=%q", err, stderr)
 		}
@@ -226,7 +226,7 @@ func TestHooksBundleEnableDisableAllAndSelectedClients(t *testing.T) {
 	}
 
 	// Human repeat enable reports already enabled.
-	human, stderr, err := runSplit(t, append(f.base, "hooks", "bundle", "enable", "guard")...)
+	human, stderr, err := runSplit(t, append(f.base, "--pretty", "hooks", "bundle", "enable", "guard")...)
 	if err != nil || stderr != "" {
 		t.Fatalf("repeat enable human: err=%v stderr=%q", err, stderr)
 	}
@@ -256,7 +256,7 @@ func TestHooksBundleEnableDisableAllAndSelectedClients(t *testing.T) {
 	writeTestFile(t, codexPath, string(patchedCodex)+"\n")
 
 	// Human disable discloses Codex index shift before writing.
-	human, stderr, err = runSplit(t, append(f.base, "hooks", "bundle", "disable", "guard", "--client", "codex")...)
+	human, stderr, err = runSplit(t, append(f.base, "--pretty", "hooks", "bundle", "disable", "guard", "--client", "codex")...)
 	if err != nil || stderr != "" {
 		t.Fatalf("disable codex human: err=%v stderr=%q", err, stderr)
 	}
@@ -369,12 +369,18 @@ fragments:
 	if err != nil || stderr != "" {
 		t.Fatalf("hooks list --json: err = %v stderr = %q", err, stderr)
 	}
+	listed := decodeJSON[userResourceListOutput](t, []byte(stdout))
+	itemsBytes, err := json.MarshalIndent(listed.Items, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemsBytes = append(itemsBytes, '\n')
 	want, err := os.ReadFile(filepath.Join("testdata", "hooks-list.golden.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal([]byte(stdout), want) {
-		t.Fatalf("hooks list --json drifted when .bundles/ is populated:\n%s", stdout)
+	if !bytes.Equal(itemsBytes, want) {
+		t.Fatalf("hooks list --json items drifted when .bundles/ is populated:\n%s", itemsBytes)
 	}
 }
 
@@ -447,7 +453,7 @@ func TestHooksBundleDisableDisclosesExactCommittedPlan(t *testing.T) {
 			return stdout.Write(p)
 		}))
 		command.SetErr(&stderr)
-		command.SetArgs(append(f.base, "hooks", "bundle", "disable", "guard", "--client", "codex"))
+		command.SetArgs(append(f.base, "--pretty", "hooks", "bundle", "disable", "guard", "--client", "codex"))
 		err := command.Execute()
 		if !mutated {
 			t.Fatalf("shift notice was never written (stdout=%q err=%v)", stdout.String(), err)
@@ -481,7 +487,7 @@ func TestHooksBundleDisableDisclosesExactCommittedPlan(t *testing.T) {
 			return 0, errors.New("broken stdout pipe")
 		}))
 		command.SetErr(&bytes.Buffer{})
-		command.SetArgs(append(f.base, "hooks", "bundle", "disable", "guard", "--client", "codex"))
+		command.SetArgs(append(f.base, "--pretty", "hooks", "bundle", "disable", "guard", "--client", "codex"))
 		err = command.Execute()
 		if err == nil || !strings.Contains(err.Error(), "broken stdout pipe") {
 			t.Fatalf("disable with failing stdout = %v, want write error", err)
@@ -524,14 +530,7 @@ func TestHooksBundleDisableReportsCleanupWarningWhenBackupCannotBeRemoved(t *tes
 	if err != nil || stderr != "" {
 		t.Fatalf("hooks bundle disable --json with immutable backup file: err=%v stderr=%q stdout=%q", err, stderr, stdout)
 	}
-	var got struct {
-		Action   string   `json:"action"`
-		Changed  bool     `json:"changed"`
-		Warnings []string `json:"warnings"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
-		t.Fatalf("invalid JSON %q: %v", stdout, err)
-	}
+	got := decodeJSON[hooksBundleDisableOutput](t, []byte(stdout))
 	if got.Action != "disable" || !got.Changed || len(got.Warnings) == 0 {
 		t.Fatalf("disable output = %+v, want changed=true with cleanup warning", got)
 	}
@@ -569,7 +568,7 @@ func TestHooksBundleDisableReportsCleanupWarningWhenBackupCannotBeRemoved(t *tes
 	if out, err := exec.Command("chflags", "uchg", hooksPath).CombinedOutput(); err != nil {
 		t.Fatalf("chflags uchg (second run): %v (%s)", err, out)
 	}
-	humanOut, humanErrOut, humanErr := runSplit(t, append(f.base, "hooks", "bundle", "disable", "guard", "--client", "agy")...)
+	humanOut, humanErrOut, humanErr := runSplit(t, append(f.base, "--pretty", "hooks", "bundle", "disable", "guard", "--client", "agy")...)
 	if humanErr != nil {
 		t.Fatalf("human hooks bundle disable with immutable backup: err=%v stderr=%q stdout=%q", humanErr, humanErrOut, humanOut)
 	}

@@ -2,7 +2,7 @@ package cli
 
 import (
 	"bytes"
-	"encoding/json"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -204,10 +204,7 @@ func TestPromptBuildCompilesCodexSourcesAndReportsStaleState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var built systemprompt.BuildResult
-	if err := json.Unmarshal(output, &built); err != nil {
-		t.Fatal(err)
-	}
+	built := decodeJSON[systemprompt.BuildResult](t, output)
 	if !built.Changed || built.Bytes == 0 || !strings.HasSuffix(built.Path, filepath.Join("codex-prompt", "AGENTS.md")) {
 		t.Fatalf("unexpected build output: %#v", built)
 	}
@@ -393,22 +390,20 @@ func TestEnableThenListReportsProjectState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list command: %v", err)
 	}
-	var result struct {
-		Skills []struct {
+	type skillListData struct {
+		Items []struct {
 			ID      string            `json:"id"`
 			Clients map[string]string `json:"clients"`
-		} `json:"skills"`
+		} `json:"items"`
 	}
-	if err := json.Unmarshal(output, &result); err != nil {
-		t.Fatalf("decode list output %q: %v", output, err)
-	}
-	if got, want := len(result.Skills), 1; got != want {
+	result := decodeJSON[skillListData](t, output)
+	if got, want := len(result.Items), 1; got != want {
 		t.Fatalf("skill count = %d, want %d", got, want)
 	}
-	if got, want := result.Skills[0].ID, "local-shared/demo/worktrunk"; got != want {
+	if got, want := result.Items[0].ID, "local-shared/demo/worktrunk"; got != want {
 		t.Fatalf("skill id = %q, want %q", got, want)
 	}
-	if got, want := result.Skills[0].Clients["codex"], "enabled"; got != want {
+	if got, want := result.Items[0].Clients["codex"], "enabled"; got != want {
 		t.Fatalf("codex state = %q, want %q", got, want)
 	}
 }
@@ -458,7 +453,7 @@ func TestInitCommandIsProjectIndependentAndLocalized(t *testing.T) {
 	if initCommand == nil || initCommand.Name() != "init" {
 		t.Fatal("init command is not registered")
 	}
-	if initCommand.Flags().Lookup("json") == nil {
+	if initCommand.InheritedFlags().Lookup("json") == nil {
 		t.Fatal("init command is missing --json")
 	}
 
@@ -489,13 +484,11 @@ func TestInitIdempotentThroughSymlinkedHomeAndRejectsOccupiedCatalog(t *testing.
 	if err != nil {
 		t.Fatalf("first init --json: %v", err)
 	}
-	var first struct {
+	type initData struct {
 		ResourcesRoot string `json:"resourcesRoot"`
 		Created       bool   `json:"created"`
 	}
-	if err := json.Unmarshal(firstRaw, &first); err != nil {
-		t.Fatalf("decode first init output %q: %v", firstRaw, err)
-	}
+	first := decodeJSON[initData](t, firstRaw)
 	if first.ResourcesRoot != wantResources {
 		t.Fatalf("first init resourcesRoot = %q, want %q", first.ResourcesRoot, wantResources)
 	}
@@ -507,13 +500,7 @@ func TestInitIdempotentThroughSymlinkedHomeAndRejectsOccupiedCatalog(t *testing.
 	if err != nil {
 		t.Fatalf("second init --json: %v", err)
 	}
-	var second struct {
-		ResourcesRoot string `json:"resourcesRoot"`
-		Created       bool   `json:"created"`
-	}
-	if err := json.Unmarshal(secondRaw, &second); err != nil {
-		t.Fatalf("decode second init output %q: %v", secondRaw, err)
-	}
+	second := decodeJSON[initData](t, secondRaw)
 	if second.ResourcesRoot != wantResources {
 		t.Fatalf("second init resourcesRoot = %q, want %q", second.ResourcesRoot, wantResources)
 	}
@@ -549,6 +536,7 @@ func TestChineseLanguageLocalizesHelpAndHumanListHeaders(t *testing.T) {
 
 	output, err := execute(t,
 		"--lang", "zh",
+		"--pretty",
 		"--resources", resourceRoot,
 		"--project", projectRoot,
 		"skills", "list",
@@ -819,11 +807,7 @@ func writeCLISkill(t *testing.T, directory, name string) {
 
 func execute(t *testing.T, args ...string) ([]byte, error) {
 	t.Helper()
-	var stdout bytes.Buffer
-	command := NewRootCommand("test")
-	command.SetOut(&stdout)
-	command.SetErr(&stdout)
-	command.SetArgs(args)
-	err := command.Execute()
+	var stdout, stderr bytes.Buffer
+	_, err := executeInternal(context.Background(), "test", args, strings.NewReader(""), &stdout, &stderr)
 	return stdout.Bytes(), err
 }

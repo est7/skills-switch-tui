@@ -54,7 +54,7 @@ func TestHooksPolicyShowSetUnsetHumanAndJSON(t *testing.T) {
 			t.Fatalf("%v output = %+v", sub, shown)
 		}
 	}
-	humanDefault, stderr, err := runSplit(t, append(f.base, "hooks", "policy")...)
+	humanDefault, stderr, err := runSplit(t, append(f.base, "--pretty", "hooks", "policy")...)
 	if err != nil || stderr != "" {
 		t.Fatalf("hooks policy human: err=%v stderr=%q", err, stderr)
 	}
@@ -113,7 +113,7 @@ func TestHooksPolicyShowSetUnsetHumanAndJSON(t *testing.T) {
 	if !scoped.Exists || scoped.Scope != "guard" || len(scoped.Effective) == 0 {
 		t.Fatalf("scoped show = %+v", scoped)
 	}
-	humanScoped, stderr, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--scope", "guard")...)
+	humanScoped, stderr, err := runSplit(t, append(f.base, "--pretty", "hooks", "policy", "show", "--scope", "guard")...)
 	if err != nil || stderr != "" {
 		t.Fatalf("policy show --scope guard human: err=%v stderr=%q", err, stderr)
 	}
@@ -150,7 +150,7 @@ func TestHooksPolicyShowSetUnsetHumanAndJSON(t *testing.T) {
 		t.Fatalf("unset pre-bash --all = %+v", unsetPre)
 	}
 	// Repeat unset is a no-op.
-	humanUnchanged, stderr, err := runSplit(t, append(f.base, "hooks", "policy", "unset", "--scope", "guard/pre-bash", "--all")...)
+	humanUnchanged, stderr, err := runSplit(t, append(f.base, "--pretty", "hooks", "policy", "unset", "--scope", "guard/pre-bash", "--all")...)
 	if err != nil || stderr != "" {
 		t.Fatalf("repeat unset human: err=%v stderr=%q", err, stderr)
 	}
@@ -187,7 +187,7 @@ func TestHooksPolicySetAndUnsetRejectInvalidPlans(t *testing.T) {
 		{"invalid enabled", []string{"hooks", "policy", "set", "--enabled", "maybe"}, "expected true or false"},
 		{"invalid fail-mode", []string{"hooks", "policy", "set", "--fail-mode", "drop"}, `expected "open" or "closed"`},
 		{"invalid timeout", []string{"hooks", "policy", "set", "--timeout", "0s"}, "timeout must be positive"},
-		{"hostile scope", []string{"hooks", "policy", "set", "--scope", "../bad", "--enabled", "false"}, "must be <bundle> or <bundle>/<handler>"},
+		{"hostile scope", []string{"hooks", "policy", "set", "--scope", "../bad", "--enabled", "false"}, "must not contain '..'"},
 		{"agy PreToolUse disabled", []string{"hooks", "policy", "set", "--scope", "guard/pre-bash", "--enabled", "false"}, "no native abstention"},
 		{"agy PreToolUse fail-open", []string{"hooks", "policy", "set", "--scope", "guard/pre-bash", "--fail-mode", "open"}, "native abstention"},
 		{"non-enforcing fail-closed", []string{"hooks", "policy", "set", "--scope", "guard/notify", "--fail-mode", "closed"}, "failMode: closed needs an enforcing pair"},
@@ -431,7 +431,7 @@ func TestHooksPolicyShowValidatesBindingsAndReportsFallback(t *testing.T) {
 		t.Fatalf("missing codex-json SessionEnd row in %+v", got.Effective)
 	}
 
-	human, stderr, err := runSplit(t, append(f.base, "hooks", "policy", "show", "--scope", "guard/notify")...)
+	human, stderr, err := runSplit(t, append(f.base, "--pretty", "hooks", "policy", "show", "--scope", "guard/notify")...)
 	if err != nil || stderr != "" {
 		t.Fatalf("policy show human: err=%v stderr=%q", err, stderr)
 	}

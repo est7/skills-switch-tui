@@ -1,8 +1,8 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"text/tabwriter"
 
@@ -16,7 +16,10 @@ func newSkillTagCommand(options *rootOptions) *cobra.Command {
 		Use:     "tag",
 		Aliases: []string{"tags"},
 		Short:   "Organize skills into reusable domain tag groups",
-		Args:    cobra.NoArgs,
+		Args:    noArgs(),
+		RunE: func(command *cobra.Command, _ []string) error {
+			return runGroupDefault(command, options)
+		},
 	}
 	command.AddCommand(newSkillTagListCommand(options))
 	command.AddCommand(newSkillTagShowCommand(options))
@@ -33,6 +36,12 @@ type tagListItem struct {
 	Skills      []string `json:"skills,omitempty"`
 	Exclude     []string `json:"exclude,omitempty"`
 	Resolved    []string `json:"resolved"`
+}
+
+type tagListOutput struct {
+	Items     []tagListItem `json:"items"`
+	Total     int           `json:"total"`
+	Truncated bool          `json:"truncated"`
 }
 
 func toTagListItem(tag catalog.Tag) tagListItem {
@@ -52,42 +61,49 @@ func toTagListItem(tag catalog.Tag) tagListItem {
 }
 
 func newSkillTagListCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
+	var lf listFlags
 	command := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List configured skill tags and their member counts",
-		Args:    cobra.NoArgs,
+		Args:    noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			runtime, err := loadCatalogRuntime(options)
 			if err != nil {
 				return err
 			}
-			items := make([]tagListItem, 0, len(runtime.catalog.Tags))
+			all := make([]tagListItem, 0, len(runtime.catalog.Tags))
 			for _, tag := range runtime.catalog.Tags {
-				items = append(items, toTagListItem(tag))
+				all = append(all, toTagListItem(tag))
 			}
-			if outputJSON {
-				return writeJSON(command, items)
-			}
-			if len(items) == 0 {
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.TagEmpty))
+			items, total, truncated := paginate(all, lf.limit, lf.offset)
+			out := tagListOutput{Items: items, Total: total, Truncated: truncated}
+			return emitSuccess(command, options, out, emitOptions{complete: !truncated, isList: true}, func(w io.Writer) error {
+				if len(items) == 0 {
+					_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.TagEmpty))
+					return err
+				}
+				writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n",
+					runtime.translator.Text(i18n.TagHeader),
+					runtime.translator.Text(i18n.SkillsCountHeader),
+					runtime.translator.Text(i18n.SourcesCountHeader),
+					runtime.translator.Text(i18n.DescriptionHeader),
+				)
+				for _, item := range items {
+					fmt.Fprintf(writer, "%s\t%d\t%d\t%s\n", item.Name, item.SkillCount, len(item.Sources), item.Description)
+				}
+				if err := writer.Flush(); err != nil {
+					return err
+				}
+				if truncated {
+					fmt.Fprintf(w, "showing %d of %d (pass --limit 0 for all)\n", len(items), total)
+				}
 				return nil
-			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n",
-				runtime.translator.Text(i18n.TagHeader),
-				runtime.translator.Text(i18n.SkillsCountHeader),
-				runtime.translator.Text(i18n.SourcesCountHeader),
-				runtime.translator.Text(i18n.DescriptionHeader),
-			)
-			for _, item := range items {
-				fmt.Fprintf(writer, "%s\t%d\t%d\t%s\n", item.Name, item.SkillCount, len(item.Sources), item.Description)
-			}
-			return writer.Flush()
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
+	registerListFlags(command, &lf)
 	return command
 }
 
@@ -108,11 +124,10 @@ type tagShowOutput struct {
 }
 
 func newSkillTagShowCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "show <tag>",
 		Short: "Show one tag group and its resolved skills",
-		Args:  cobra.ExactArgs(1),
+		Args:  exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadCatalogRuntime(options)
 			if err != nil {
@@ -120,7 +135,8 @@ func newSkillTagShowCommand(options *rootOptions) *cobra.Command {
 			}
 			tag, ok := runtime.catalog.Tag(args[0])
 			if !ok {
-				return errors.New(runtime.translator.Text(i18n.UnknownTag, args[0]))
+				return notFoundError("%s", runtime.translator.Text(i18n.UnknownTag, args[0])).
+					WithNextAction("rig skills tag list")
 			}
 			resolved := make([]tagShowSkill, 0, len(tag.Resolved))
 			for _, skill := range tag.Resolved {
@@ -139,47 +155,44 @@ func newSkillTagShowCommand(options *rootOptions) *cobra.Command {
 				Exclude:     append([]string(nil), tag.Exclude...),
 				Resolved:    resolved,
 			}
-			if outputJSON {
-				return writeJSON(command, output)
-			}
-			fmt.Fprintf(command.OutOrStdout(), "#%s\n", output.Name)
-			if output.Description != "" {
-				fmt.Fprintln(command.OutOrStdout(), output.Description)
-			}
-			if len(output.Sources) > 0 {
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.TagSourcesLabel, strings.Join(output.Sources, ", ")))
-			}
-			if len(output.Exclude) > 0 {
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.TagExcludeLabel, strings.Join(output.Exclude, ", ")))
-			}
-			if len(output.Resolved) == 0 {
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.TagNoResolvedSkills, output.Name))
-				return nil
-			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s\t%s\n",
-				runtime.translator.Text(i18n.SkillHeader),
-				runtime.translator.Text(i18n.NameHeader),
-				runtime.translator.Text(i18n.DescriptionHeader),
-			)
-			for _, skill := range output.Resolved {
-				fmt.Fprintf(writer, "%s\t%s\t%s\n", skill.ID, skill.Name, skill.Description)
-			}
-			return writer.Flush()
+			return emitSuccess(command, options, output, emitOptions{complete: true}, func(w io.Writer) error {
+				fmt.Fprintf(w, "#%s\n", output.Name)
+				if output.Description != "" {
+					fmt.Fprintln(w, output.Description)
+				}
+				if len(output.Sources) > 0 {
+					fmt.Fprintln(w, runtime.translator.Text(i18n.TagSourcesLabel, strings.Join(output.Sources, ", ")))
+				}
+				if len(output.Exclude) > 0 {
+					fmt.Fprintln(w, runtime.translator.Text(i18n.TagExcludeLabel, strings.Join(output.Exclude, ", ")))
+				}
+				if len(output.Resolved) == 0 {
+					fmt.Fprintln(w, runtime.translator.Text(i18n.TagNoResolvedSkills, output.Name))
+					return nil
+				}
+				writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprintf(writer, "%s\t%s\t%s\n",
+					runtime.translator.Text(i18n.SkillHeader),
+					runtime.translator.Text(i18n.NameHeader),
+					runtime.translator.Text(i18n.DescriptionHeader),
+				)
+				for _, skill := range output.Resolved {
+					fmt.Fprintf(writer, "%s\t%s\t%s\n", skill.ID, skill.Name, skill.Description)
+				}
+				return writer.Flush()
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
 func newSkillTagAddCommand(options *rootOptions) *cobra.Command {
 	var sources, skills, exclude []string
 	var description string
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "add <tag>",
 		Short: "Create or add sources, skills, exclusions, or description to a tag",
-		Args:  cobra.ExactArgs(1),
+		Args:  exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadSourceMutationRuntime(options)
 			if err != nil {
@@ -196,18 +209,17 @@ func newSkillTagAddCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if outputJSON {
-				return writeJSON(command, toTagListItem(tag))
-			}
-			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.TagUpdated, tag.Name, len(tag.Resolved)))
-			return nil
+			out := toTagListItem(tag)
+			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+				_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.TagUpdated, tag.Name, len(tag.Resolved)))
+				return err
+			})
 		},
 	}
 	command.Flags().StringSliceVar(&sources, "source", nil, "source ID to include (repeatable)")
 	command.Flags().StringSliceVar(&skills, "skill", nil, "skill ID to include (repeatable)")
 	command.Flags().StringSliceVar(&exclude, "exclude", nil, "skill ID to exclude from source inheritance (repeatable)")
 	command.Flags().StringVar(&description, "description", "", "tag description shown to humans and agents")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -219,12 +231,12 @@ type tagRemoveOutput struct {
 
 func newSkillTagRemoveCommand(options *rootOptions) *cobra.Command {
 	var sources, skills, exclude []string
-	var removeAll, outputJSON bool
+	var removeAll bool
 	command := &cobra.Command{
 		Use:     "remove <tag>",
 		Aliases: []string{"rm", "del", "delete"},
 		Short:   "Remove sources, skills, exclusions, or an entire tag",
-		Args:    cobra.ExactArgs(1),
+		Args:    exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadSourceMutationRuntime(options)
 			if err != nil {
@@ -241,27 +253,25 @@ func newSkillTagRemoveCommand(options *rootOptions) *cobra.Command {
 				return err
 			}
 			normalized, _ := catalog.NormalizeTagName(args[0])
-			if outputJSON {
-				out := tagRemoveOutput{Name: normalized, Removed: !exists}
-				if exists {
-					item := toTagListItem(tag)
-					out.Tag = &item
+			out := tagRemoveOutput{Name: normalized, Removed: !exists}
+			if exists {
+				item := toTagListItem(tag)
+				out.Tag = &item
+			}
+			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+				if !exists {
+					_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.TagRemoved, normalized))
+					return err
 				}
-				return writeJSON(command, out)
-			}
-			if !exists {
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.TagRemoved, normalized))
-				return nil
-			}
-			fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.TagUpdated, tag.Name, len(tag.Resolved)))
-			return nil
+				_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.TagUpdated, tag.Name, len(tag.Resolved)))
+				return err
+			})
 		},
 	}
 	command.Flags().StringSliceVar(&sources, "source", nil, "source ID to remove (repeatable)")
 	command.Flags().StringSliceVar(&skills, "skill", nil, "skill ID to remove (repeatable)")
 	command.Flags().StringSliceVar(&exclude, "exclude", nil, "skill ID to remove from exclusions (repeatable)")
 	command.Flags().BoolVar(&removeAll, "all", false, "remove the entire tag")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 

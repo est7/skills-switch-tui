@@ -1,9 +1,9 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,6 +27,11 @@ type rootOptions struct {
 	resourcesRoot string
 	projectRoot   string
 	language      string
+	outputJSON    bool
+	outputPretty  bool
+	rawFields     string
+	fields        []string
+	showVersion   bool
 }
 
 type runtime struct {
@@ -82,6 +87,11 @@ type catalogRuntime struct {
 }
 
 func NewRootCommand(version string) *cobra.Command {
+	command, _ := newRootCommandWithOptions(version)
+	return command
+}
+
+func newRootCommandWithOptions(version string) (*cobra.Command, *rootOptions) {
 	defaultLanguage := os.Getenv("RIG_LANG")
 	if defaultLanguage == "" {
 		defaultLanguage = "auto"
@@ -91,16 +101,45 @@ func NewRootCommand(version string) *cobra.Command {
 	command := &cobra.Command{
 		Use:           "rig",
 		Short:         translator.Text(i18n.RootShort),
+		Args:          noArgs(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			return validateCommandInputs(cmd, options, args)
+		},
 		RunE: func(command *cobra.Command, _ []string) error {
-			return runTUI(options)
+			if options.showVersion {
+				return emitVersion(command, options, version)
+			}
+			if options.outputPretty {
+				return command.Help()
+			}
+			if options.outputJSON || len(options.fields) > 0 {
+				doc := buildRootSchema(command, version)
+				return emitSuccess(command, options, doc, emitOptions{complete: true}, nil)
+			}
+			if isInteractiveCommand(command) {
+				return runTUI(command, options)
+			}
+			if resolveFormat(command, options) == FormatText {
+				return command.Help()
+			}
+			doc := buildRootSchema(command, version)
+			return emitSuccess(command, options, doc, emitOptions{complete: true}, nil)
 		},
 	}
 	command.CompletionOptions.DisableDefaultCmd = true
+	command.SetFlagErrorFunc(func(target *cobra.Command, err error) error {
+		return usageError("%s", err.Error()).WithNextAction(target.CommandPath() + " --help")
+	})
 	command.PersistentFlags().StringVar(&options.resourcesRoot, "resources", "", translator.Text(i18n.ResourcesFlag))
 	command.PersistentFlags().StringVar(&options.projectRoot, "project", "", translator.Text(i18n.ProjectFlag))
 	command.PersistentFlags().StringVar(&options.language, "lang", defaultLanguage, translator.Text(i18n.LanguageFlag))
+	command.PersistentFlags().BoolVar(&options.outputJSON, "json", false, translator.Text(i18n.EmitJSONFlag))
+	command.PersistentFlags().BoolVar(&options.outputPretty, "pretty", false, translator.Text(i18n.PrettyFlag))
+	command.PersistentFlags().StringVar(&options.rawFields, "fields", "", translator.Text(i18n.FieldsFlag))
+	command.Flags().BoolVar(&options.showVersion, "version", false, translator.Text(i18n.VersionFlag))
+
 	command.AddCommand(newSkillsCommand(options))
 	command.AddCommand(newStatusCommand(options))
 	command.AddCommand(newInitCommand(options))
@@ -113,13 +152,24 @@ func NewRootCommand(version string) *cobra.Command {
 	command.AddCommand(newPluginCommand(options))
 	command.AddCommand(newDoctorCommand(options))
 	command.AddCommand(newTUICommand(options))
-	command.AddCommand(newVersionCommand(version))
+	command.AddCommand(newSchemaCommand(options, version))
+	command.AddCommand(newVersionCommand(options, version))
 	localizeCommandTree(command, translator)
+
 	defaultHelp := command.HelpFunc()
 	command.SetHelpFunc(func(target *cobra.Command, arguments []string) {
+		if options.outputJSON && !options.outputPretty {
+			var doc any
+			if target == command {
+				doc = buildRootSchema(command, version)
+			} else {
+				doc = buildCommandSchema(target)
+			}
+			_ = emitSuccess(target, options, doc, emitOptions{complete: true}, nil)
+			return
+		}
 		selected, err := i18n.FromEnvironment(options.language)
 		if err != nil {
-			target.PrintErrln(err)
 			selected = i18n.New(i18n.English)
 		}
 		localizeCommandTree(target.Root(), selected)
@@ -128,18 +178,18 @@ func NewRootCommand(version string) *cobra.Command {
 		}
 		defaultHelp(target, arguments)
 	})
-	return command
+	return command, options
 }
 
 func newListCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	var includeArchive bool
 	var rawScope string
 	var filterTags []string
+	var lf listFlags
 	command := &cobra.Command{
 		Use:   "list",
 		Short: "List catalog skills and their current project state",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			scope, err := parseSkillScope(rawScope)
 			if err != nil {
@@ -153,51 +203,55 @@ func newListCommand(options *rootOptions) *cobra.Command {
 			for _, rawTag := range filterTags {
 				tag, ok := runtime.catalog.Tag(rawTag)
 				if !ok {
-					return errors.New(runtime.translator.Text(i18n.UnknownTag, rawTag))
+					return notFoundError("%s", runtime.translator.Text(i18n.UnknownTag, rawTag)).
+						WithNextAction("rig skills tag list")
 				}
 				normalizedTags = append(normalizedTags, tag.Name)
 			}
-			result, err := buildListOutput(runtime, includeArchive, scope, normalizedTags)
+			result, err := buildListOutput(runtime, includeArchive, scope, normalizedTags, lf)
 			if err != nil {
 				return err
 			}
-			if outputJSON {
-				encoder := json.NewEncoder(command.OutOrStdout())
-				encoder.SetIndent("", "  ")
-				return encoder.Encode(result)
-			}
-			skillClients := skillClientIDs(runtime.catalog.Clients, scope)
-			showTags := len(runtime.catalog.Tags) > 0
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s", runtime.translator.Text(i18n.SkillHeader), runtime.translator.Text(i18n.SourceHeader))
-			if showTags {
-				fmt.Fprintf(writer, "\t%s", runtime.translator.Text(i18n.TagsHeader))
-			}
-			for _, client := range skillClients {
-				fmt.Fprintf(writer, "\t%s", strings.ToUpper(string(client)))
-			}
-			fmt.Fprintln(writer)
-			for _, skill := range result.Skills {
-				fmt.Fprintf(writer, "%s\t%s", skill.ID, skill.Source)
+			return emitSuccess(command, options, result, emitOptions{complete: !result.Truncated, isList: true}, func(w io.Writer) error {
+				skillClients := skillClientIDs(runtime.catalog.Clients, scope)
+				showTags := len(runtime.catalog.Tags) > 0
+				writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprintf(writer, "%s\t%s", runtime.translator.Text(i18n.SkillHeader), runtime.translator.Text(i18n.SourceHeader))
 				if showTags {
-					tagsCell := "-"
-					if len(skill.Tags) > 0 {
-						tagsCell = strings.Join(skill.Tags, ",")
-					}
-					fmt.Fprintf(writer, "\t%s", tagsCell)
+					fmt.Fprintf(writer, "\t%s", runtime.translator.Text(i18n.TagsHeader))
 				}
 				for _, client := range skillClients {
-					fmt.Fprintf(writer, "\t%s", skill.Clients[string(client)])
+					fmt.Fprintf(writer, "\t%s", strings.ToUpper(string(client)))
 				}
 				fmt.Fprintln(writer)
-			}
-			return writer.Flush()
+				for _, skill := range result.Items {
+					fmt.Fprintf(writer, "%s\t%s", skill.ID, skill.Source)
+					if showTags {
+						tagsCell := "-"
+						if len(skill.Tags) > 0 {
+							tagsCell = strings.Join(skill.Tags, ",")
+						}
+						fmt.Fprintf(writer, "\t%s", tagsCell)
+					}
+					for _, client := range skillClients {
+						fmt.Fprintf(writer, "\t%s", skill.Clients[string(client)])
+					}
+					fmt.Fprintln(writer)
+				}
+				if err := writer.Flush(); err != nil {
+					return err
+				}
+				if result.Truncated {
+					fmt.Fprintf(w, "showing %d of %d (pass --limit 0 for all)\n", len(result.Items), result.Total)
+				}
+				return nil
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	command.Flags().BoolVar(&includeArchive, "archive", false, "include archived sources")
 	command.Flags().StringVar(&rawScope, "scope", string(projection.ScopeProject), "projection scope: project or global")
 	command.Flags().StringSliceVar(&filterTags, "tag", nil, "filter by tag (repeatable; all specified tags must match)")
+	registerListFlags(command, &lf)
 	return command
 }
 
@@ -212,11 +266,10 @@ func newEnableCommand(options *rootOptions, enabled bool) *cobra.Command {
 	var sourceID string
 	var tagName string
 	var rawScope string
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   verb + " [skill-id]",
 		Short: short,
-		Args:  cobra.MaximumNArgs(1),
+		Args:  maxArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			scope, scopeErr := parseSkillScope(rawScope)
 			if scopeErr != nil {
@@ -235,9 +288,10 @@ func newEnableCommand(options *rootOptions, enabled bool) *cobra.Command {
 			if selectorCount != 1 {
 				translator, translatorErr := i18n.FromEnvironment(options.language)
 				if translatorErr != nil {
-					return translatorErr
+					return usageError("%s", translatorErr.Error())
 				}
-				return errors.New(translator.Text(i18n.SelectExactlyOne))
+				return usageError("%s", translator.Text(i18n.SelectExactlyOne)).
+					WithNextAction(command.CommandPath() + " --help")
 			}
 			runtime, err := loadRuntimeWithProjectRequired(options, scope == projection.ScopeProject)
 			if err != nil {
@@ -265,9 +319,9 @@ func newEnableCommand(options *rootOptions, enabled bool) *cobra.Command {
 					clientSkills = compatibleSkills(skills, clientID)
 					if len(clientSkills) == 0 {
 						if tagName != "" {
-							return errors.New(runtime.translator.Text(i18n.TagNoCompatibleSkills, tagName, clientID))
+							return preconditionError("%s", runtime.translator.Text(i18n.TagNoCompatibleSkills, tagName, clientID))
 						}
-						return errors.New(runtime.translator.Text(i18n.SourceNoCompatibleSkills, sourceID, clientID))
+						return preconditionError("%s", runtime.translator.Text(i18n.SourceNoCompatibleSkills, sourceID, clientID))
 					}
 				}
 				if tagName != "" && scope == projection.ScopeProject {
@@ -310,35 +364,36 @@ func newEnableCommand(options *rootOptions, enabled bool) *cobra.Command {
 					return err
 				}
 			}
-			if outputJSON {
-				out := buildSkillToggleOutput(verb, scope, operations)
-				out.SkippedGlobal = skippedGlobal
-				return writeJSON(command, out)
-			}
-			resultKey := i18n.EnabledResult
-			if !enabled {
-				resultKey = i18n.DisabledResult
-			}
-			clientNames := make([]string, 0, len(parsedClients))
-			for _, clientID := range parsedClients {
-				clientNames = append(clientNames, string(clientID))
-			}
-			count := len(skills)
-			if tagName != "" && scope == projection.ScopeProject {
-				count = len(appliedUnique)
-			}
-			fmt.Fprint(command.OutOrStdout(), runtime.translator.Text(resultKey, count, strings.Join(clientNames, ",")))
-			if len(skippedUnique) > 0 {
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.TagSkippedGlobalNote, len(skippedUnique)))
-			}
-			return nil
+			out := buildSkillToggleOutput(verb, scope, operations)
+			out.SkippedGlobal = skippedGlobal
+			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+				resultKey := i18n.EnabledResult
+				if !enabled {
+					resultKey = i18n.DisabledResult
+				}
+				clientNames := make([]string, 0, len(parsedClients))
+				for _, clientID := range parsedClients {
+					clientNames = append(clientNames, string(clientID))
+				}
+				count := len(skills)
+				if tagName != "" && scope == projection.ScopeProject {
+					count = len(appliedUnique)
+				}
+				if _, err := fmt.Fprint(w, runtime.translator.Text(resultKey, count, strings.Join(clientNames, ","))); err != nil {
+					return err
+				}
+				if len(skippedUnique) > 0 {
+					_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.TagSkippedGlobalNote, len(skippedUnique)))
+					return err
+				}
+				return nil
+			})
 		},
 	}
 	command.Flags().StringSliceVar(&clients, "client", nil, "registered target client (repeatable)")
 	command.Flags().StringVar(&sourceID, "source", "", "operate on every compatible skill in a source")
 	command.Flags().StringVar(&tagName, "tag", "", "operate on every compatible skill in a tag group")
 	command.Flags().StringVar(&rawScope, "scope", string(projection.ScopeProject), "projection scope: project or global")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -354,9 +409,6 @@ type skillToggleClient struct {
 	Skills []string `json:"skills"`
 }
 
-// buildSkillToggleOutput reports exactly the operations that were applied: with
-// --source the skill set differs per client (only compatible skills are
-// projected), so the JSON lists skills per client rather than one flat set.
 func buildSkillToggleOutput(action string, scope projection.Scope, operations []projection.Operation) skillToggleOutput {
 	result := skillToggleOutput{Action: action, Scope: string(scope), Applied: make([]skillToggleClient, 0, len(operations))}
 	for _, operation := range operations {
@@ -372,26 +424,17 @@ func buildSkillToggleOutput(action string, scope projection.Scope, operations []
 func parseSkillScope(raw string) (projection.Scope, error) {
 	scope := projection.Scope(strings.TrimSpace(raw))
 	if scope != projection.ScopeProject && scope != projection.ScopeGlobal {
-		return "", fmt.Errorf("unknown skill scope %q: expected project or global", raw)
+		return "", usageError("unknown skill scope %q: expected project or global", raw)
 	}
 	return scope, nil
 }
 
-func newVersionCommand(version string) *cobra.Command {
-	return &cobra.Command{
-		Use:   "version",
-		Short: "Print version information",
-		Args:  cobra.NoArgs,
-		Run: func(command *cobra.Command, _ []string) {
-			fmt.Fprintln(command.OutOrStdout(), version)
-		},
-	}
-}
-
 type listOutput struct {
-	Project string      `json:"project"`
-	Scope   string      `json:"scope"`
-	Skills  []skillView `json:"skills"`
+	Project   string      `json:"project"`
+	Scope     string      `json:"scope"`
+	Items     []skillView `json:"items"`
+	Total     int         `json:"total"`
+	Truncated bool        `json:"truncated"`
 }
 
 type skillView struct {
@@ -403,8 +446,8 @@ type skillView struct {
 	Clients     map[string]string `json:"clients"`
 }
 
-func buildListOutput(runtime runtime, includeArchive bool, scope projection.Scope, filterTags []string) (listOutput, error) {
-	result := listOutput{Project: runtime.projectRoot, Scope: string(scope), Skills: make([]skillView, 0)}
+func buildListOutput(runtime runtime, includeArchive bool, scope projection.Scope, filterTags []string, lf listFlags) (listOutput, error) {
+	all := make([]skillView, 0)
 	skillClients := skillClientIDs(runtime.catalog.Clients, scope)
 	for _, source := range runtime.catalog.Sources {
 		if source.IsArchived() && !includeArchive {
@@ -429,11 +472,18 @@ func buildListOutput(runtime runtime, includeArchive bool, scope projection.Scop
 				}
 				view.Clients[string(client)] = string(state)
 			}
-			result.Skills = append(result.Skills, view)
+			all = append(all, view)
 		}
 	}
-	sort.Slice(result.Skills, func(i, j int) bool { return result.Skills[i].ID < result.Skills[j].ID })
-	return result, nil
+	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+	items, total, truncated := paginate(all, lf.limit, lf.offset)
+	return listOutput{
+		Project:   runtime.projectRoot,
+		Scope:     string(scope),
+		Items:     items,
+		Total:     total,
+		Truncated: truncated,
+	}, nil
 }
 
 func skillMatchesAllTags(skill catalog.Skill, tags []string) bool {
@@ -541,10 +591,6 @@ func loadMCPCatalog(path string) (mcp.Catalog, error) {
 	return loaded, nil
 }
 
-// loadMCPRuntime loads MCP catalog and manager for scope. Project scope
-// requires a Git project root; global/catalog operations resolve the project
-// root opportunistically when available so they still work outside any
-// repository while enabling auto-promotion inside one.
 func loadMCPRuntime(options *rootOptions, scope mcp.Scope) (mcpRuntime, error) {
 	base, err := loadCatalogRuntime(options)
 	if err != nil {
@@ -580,7 +626,7 @@ func resolveProjectRoot(configured string, required bool) (string, error) {
 				return "", fmt.Errorf("stat project directory %s: %w", configured, err)
 			}
 			if !info.IsDir() {
-				return "", fmt.Errorf("project path %s is not a directory", configured)
+				return "", usageError("project path %s is not a directory", configured)
 			}
 		}
 		root, err := project.FindRoot(configured)
@@ -612,7 +658,7 @@ func loadUserResourceRuntime(options *rootOptions, kind userresource.Kind, scope
 		return userResourceRuntime{}, err
 	}
 	if !descriptor.SupportsScope(scope) {
-		return userResourceRuntime{}, fmt.Errorf("%s does not support %q scope", descriptor.Kind, scope)
+		return userResourceRuntime{}, usageError("%s does not support %q scope", descriptor.Kind, scope)
 	}
 	base, err := loadCatalogRuntime(options)
 	if err != nil {
@@ -681,7 +727,7 @@ func loadCatalogRuntime(options *rootOptions) (catalogRuntime, error) {
 	}
 	translator, err := i18n.FromEnvironment(options.language)
 	if err != nil {
-		return catalogRuntime{}, err
+		return catalogRuntime{}, usageError("%s", err.Error())
 	}
 	return catalogRuntime{
 		catalog:    loadedCatalog,
@@ -709,10 +755,6 @@ func loadSourceMutationRuntime(options *rootOptions) (catalogRuntime, error) {
 	return loadCatalogRuntime(options)
 }
 
-// activeSources returns the catalog's non-archived sources: the set whose
-// projections the tool manages and can reconcile. Archived sources are excluded
-// because a link into an intentionally archived collection is preserved, not
-// orphaned.
 func activeSources(loaded catalog.Catalog) []catalog.Source {
 	sources := make([]catalog.Source, 0, len(loaded.Sources))
 	for _, candidate := range loaded.Sources {
@@ -748,14 +790,15 @@ func resolveUserHome() (string, error) {
 
 func parseClients(values []string, loaded catalog.Catalog, translator i18n.Translator) ([]catalog.Client, error) {
 	if len(values) == 0 {
-		return nil, errors.New(translator.Text(i18n.AtLeastOneClient))
+		return nil, usageError("%s", translator.Text(i18n.AtLeastOneClient))
 	}
 	seen := make(map[catalog.Client]bool)
 	clients := make([]catalog.Client, 0, len(values))
 	for _, value := range values {
 		client := catalog.Client(value)
 		if !loaded.Clients.Has(client) {
-			return nil, errors.New(translator.Text(i18n.UnknownClient, value))
+			return nil, usageError("%s", translator.Text(i18n.UnknownClient, value)).
+				WithHint("check registered clients with `rig status`")
 		}
 		if !seen[client] {
 			seen[client] = true
@@ -772,7 +815,7 @@ func parseClientsForCapability(values []string, loaded catalog.Catalog, translat
 	}
 	for _, clientID := range parsed {
 		if err := loaded.Clients.Require(clientID, capability); err != nil {
-			return nil, err
+			return nil, preconditionError("%s", err.Error())
 		}
 	}
 	return parsed, nil
@@ -790,6 +833,18 @@ func localizeCommandTree(root *cobra.Command, translator i18n.Translator) {
 	if flag := root.PersistentFlags().Lookup("lang"); flag != nil {
 		flag.Usage = translator.Text(i18n.LanguageFlag)
 	}
+	if flag := root.PersistentFlags().Lookup("json"); flag != nil {
+		flag.Usage = translator.Text(i18n.EmitJSONFlag)
+	}
+	if flag := root.PersistentFlags().Lookup("pretty"); flag != nil {
+		flag.Usage = translator.Text(i18n.PrettyFlag)
+	}
+	if flag := root.PersistentFlags().Lookup("fields"); flag != nil {
+		flag.Usage = translator.Text(i18n.FieldsFlag)
+	}
+	if flag := root.Flags().Lookup("version"); flag != nil {
+		flag.Usage = translator.Text(i18n.VersionFlag)
+	}
 	for _, command := range root.Commands() {
 		if descriptor, ok := userResourceDescriptorForCommand(command.Name()); ok {
 			command.Short = translator.Text(userResourceCommandShortKeys[descriptor.Kind])
@@ -799,6 +854,8 @@ func localizeCommandTree(root *cobra.Command, translator i18n.Translator) {
 		switch command.Name() {
 		case "version":
 			command.Short = translator.Text(i18n.VersionShort)
+		case "schema":
+			command.Short = translator.Text(i18n.SchemaShort)
 		case "status":
 			command.Short = translator.Text(i18n.StatusShort)
 			localizeOutputFlags(command, translator)
@@ -872,6 +929,9 @@ func localizeSkillsCommands(command *cobra.Command, translator i18n.Translator) 
 		case "delete":
 			child.Short = translator.Text(i18n.SkillsDeleteShort)
 			localizeOutputFlags(child, translator)
+			if flag := child.Flags().Lookup("confirm"); flag != nil {
+				flag.Usage = translator.Text(i18n.ConfirmDeleteFlag)
+			}
 			if flag := child.Flags().Lookup("client"); flag != nil {
 				flag.Usage = translator.Text(i18n.ClientFlag)
 			}
@@ -1028,11 +1088,14 @@ func localizedUsageTemplate(translator i18n.Translator) string {
 }
 
 func localizeOutputFlags(command *cobra.Command, translator i18n.Translator) {
-	if flag := command.Flags().Lookup("json"); flag != nil {
-		flag.Usage = translator.Text(i18n.EmitJSONFlag)
-	}
 	if flag := command.Flags().Lookup("archive"); flag != nil {
 		flag.Usage = translator.Text(i18n.IncludeArchiveFlag)
+	}
+	if flag := command.Flags().Lookup("limit"); flag != nil {
+		flag.Usage = translator.Text(i18n.LimitFlag)
+	}
+	if flag := command.Flags().Lookup("offset"); flag != nil {
+		flag.Usage = translator.Text(i18n.OffsetFlag)
 	}
 }
 
@@ -1098,15 +1161,16 @@ func selectedSkills(loaded catalog.Catalog, args []string, sourceID, tagName str
 	if tagName != "" {
 		tag, ok := loaded.Tag(tagName)
 		if !ok {
-			return nil, errors.New(translator.Text(i18n.UnknownTag, tagName))
+			return nil, notFoundError("%s", translator.Text(i18n.UnknownTag, tagName)).
+				WithNextAction("rig skills tag list")
 		}
 		if len(tag.Resolved) == 0 {
-			return nil, errors.New(translator.Text(i18n.TagNoResolvedSkills, tag.Name))
+			return nil, preconditionError("%s", translator.Text(i18n.TagNoResolvedSkills, tag.Name))
 		}
 		if enabled {
 			for _, skill := range tag.Resolved {
 				if src, ok := loaded.Source(skill.SourceID); ok && src.IsArchived() {
-					return nil, errors.New(translator.Text(i18n.ArchivedCannotCLIEnable, src.ID))
+					return nil, preconditionError("%s", translator.Text(i18n.ArchivedCannotCLIEnable, src.ID))
 				}
 			}
 		}
@@ -1115,19 +1179,21 @@ func selectedSkills(loaded catalog.Catalog, args []string, sourceID, tagName str
 	if sourceID != "" {
 		source, ok := loaded.Source(sourceID)
 		if !ok {
-			return nil, errors.New(translator.Text(i18n.UnknownSource, sourceID))
+			return nil, notFoundError("%s", translator.Text(i18n.UnknownSource, sourceID)).
+				WithNextAction("rig sources list")
 		}
 		if enabled && source.IsArchived() {
-			return nil, errors.New(translator.Text(i18n.ArchivedCannotCLIEnable, source.ID))
+			return nil, preconditionError("%s", translator.Text(i18n.ArchivedCannotCLIEnable, source.ID))
 		}
 		return source.Skills, nil
 	}
 	skill, ok := loaded.Skill(args[0])
 	if !ok {
-		return nil, errors.New(translator.Text(i18n.UnknownSkill, args[0]))
+		return nil, notFoundError("%s", translator.Text(i18n.UnknownSkill, args[0])).
+			WithNextAction("rig skills list")
 	}
 	if source, ok := loaded.Source(skill.SourceID); enabled && ok && source.IsArchived() {
-		return nil, errors.New(translator.Text(i18n.ArchivedCannotCLIEnable, source.ID))
+		return nil, preconditionError("%s", translator.Text(i18n.ArchivedCannotCLIEnable, source.ID))
 	}
 	if enabled {
 		for _, client := range clients {
@@ -1136,7 +1202,7 @@ func selectedSkills(loaded catalog.Catalog, args []string, sourceID, tagName str
 				if reason == "" {
 					reason = translator.Text(i18n.CatalogCompatibility)
 				}
-				return nil, errors.New(translator.Text(i18n.UnavailableForClient, skill.ID, client, reason))
+				return nil, preconditionError("%s", translator.Text(i18n.UnavailableForClient, skill.ID, client, reason))
 			}
 		}
 	}

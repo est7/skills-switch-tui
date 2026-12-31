@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,15 +13,10 @@ var version = "dev"
 
 func main() {
 	// Ctrl-C or SIGTERM cancels the command context so long-running git
-	// operations (source add/update/remove) abort instead of running on
+	// operations (sources add/update/remove) abort instead of running on
 	// after the user gave up.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	err := cli.NewRootCommand(version).ExecuteContext(ctx)
-	var exit *cli.ExitError
-	if err != nil && !errors.As(err, &exit) {
-		fmt.Fprintln(os.Stderr, err)
-	}
+	code := cli.Execute(ctx, version, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	stop()
-	os.Exit(cli.ExitCode(err))
+	os.Exit(code)
 }

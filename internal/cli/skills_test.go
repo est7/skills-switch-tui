@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -50,20 +49,22 @@ func TestSkillsDiscoverReportsUnmanagedProjectAndGlobalSkillsInStableOrder(t *te
 		Name   string `json:"name"`
 		Path   string `json:"path"`
 	}
-	var got []row
-	if err := json.Unmarshal(output, &got); err != nil {
-		t.Fatalf("decode discover JSON: %v\n%s", err, output)
+	type listData struct {
+		Items     []row `json:"items"`
+		Total     int   `json:"total"`
+		Truncated bool  `json:"truncated"`
 	}
+	got := decodeJSON[listData](t, output)
 	want := []row{
 		{Client: "claude", Scope: "project", Name: "beta", Path: claudeProjectSkill},
 		{Client: "codex", Scope: "global", Name: "global-tool", Path: codexGlobalSkill},
 		{Client: "codex", Scope: "project", Name: "zeta", Path: codexProjectSkill},
 	}
-	if !reflect.DeepEqual(got, want) {
+	if !reflect.DeepEqual(got.Items, want) || got.Total != 3 || got.Truncated {
 		t.Fatalf("skills discover = %#v, want %#v", got, want)
 	}
 
-	human, err := execute(t, append(base, "--scope", "project")...)
+	human, err := execute(t, append(base, "--scope", "project", "--pretty")...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,8 +93,9 @@ func TestSkillsDiscoverMissingTargetsReturnsEmptyJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skills discover with missing targets: %v", err)
 	}
-	if got := strings.TrimSpace(string(output)); got != "[]" {
-		t.Fatalf("empty discovery JSON = %q, want []", got)
+	got := decodeJSON[discoverListOutput](t, output)
+	if got.Items == nil || len(got.Items) != 0 || got.Total != 0 || got.Truncated {
+		t.Fatalf("empty discovery JSON = %#v, want empty items list", got)
 	}
 }
 
@@ -139,10 +141,7 @@ func TestSkillsAdoptJSONMovesUnmanagedSkillAndReportsStableResult(t *testing.T) 
 		Status   string `json:"status"`
 		Reason   string `json:"reason"`
 	}
-	var got []row
-	if err := json.Unmarshal(output, &got); err != nil {
-		t.Fatalf("decode adopt JSON: %v\n%s", err, output)
-	}
+	got := decodeJSON[[]row](t, output)
 	ssot := filepath.Join(resourceRoot, "skills", "local", "shared", "tools", "portable")
 	want := []row{{Path: original, SkillID: "local-shared/tools/portable", SSOTPath: ssot, Status: "adopted"}}
 	if !reflect.DeepEqual(got, want) {
@@ -180,10 +179,7 @@ func TestSkillsAdoptRendersEveryOutcomeBeforeReturningAggregateError(t *testing.
 	if err == nil {
 		t.Fatal("mixed adopt outcomes must return an error")
 	}
-	var got []map[string]any
-	if decodeErr := json.Unmarshal(output, &got); decodeErr != nil {
-		t.Fatalf("decode mixed adopt JSON: %v\n%s", decodeErr, output)
-	}
+	_, got := decodeFailureDetails[[]map[string]any](t, output)
 	if len(got) != 2 || got[0]["status"] != "refused" || got[1]["status"] != "adopted" {
 		t.Fatalf("mixed adopt results = %#v", got)
 	}
@@ -212,14 +208,17 @@ func TestSkillsDeleteRemovesLocalSkillOnlyWithConfirmation(t *testing.T) {
 	writeCLISkill(t, filepath.Join(sourcesRoot, "local", "shared", "core", "beta"), "beta")
 	base := []string{"--resources", resourceRoot, "--project", projectRoot}
 
-	if _, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha")...); err == nil {
-		t.Fatal("delete without --yes must be refused")
+	if _, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha")...); err == nil || ExitCode(err) != ExitUsage {
+		t.Fatalf("delete without --confirm must fail with exit 2, got %v (exit %d)", err, ExitCode(err))
+	}
+	if _, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha", "--yes")...); err == nil || ExitCode(err) != ExitUsage {
+		t.Fatalf("delete with --yes must be rejected with exit 2, got %v (exit %d)", err, ExitCode(err))
 	}
 	if _, err := os.Stat(filepath.Join(sourcesRoot, "local", "shared", "core", "alpha", "SKILL.md")); err != nil {
 		t.Fatalf("skill removed without confirmation: %v", err)
 	}
 
-	if _, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha", "--yes")...); err != nil {
+	if _, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha", "--confirm", "local-shared/core/alpha")...); err != nil {
 		t.Fatalf("delete skill: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(sourcesRoot, "local", "shared", "core", "alpha")); !os.IsNotExist(err) {
@@ -229,7 +228,7 @@ func TestSkillsDeleteRemovesLocalSkillOnlyWithConfirmation(t *testing.T) {
 		t.Fatalf("sibling skill removed: %v", err)
 	}
 
-	if _, err := execute(t, append(base, "skills", "delete", "local-shared/core", "--yes")...); err != nil {
+	if _, err := execute(t, append(base, "skills", "delete", "local-shared/core", "--confirm", "local-shared/core")...); err != nil {
 		t.Fatalf("delete group: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(sourcesRoot, "local", "shared", "core")); !os.IsNotExist(err) {
@@ -248,7 +247,7 @@ func TestSkillsDeleteRejectsVendorArchivedAndUnknown(t *testing.T) {
 	base := []string{"--resources", resourceRoot, "--project", projectRoot}
 
 	for _, id := range []string{"vendor-shared/repo/skills/tool", "vendor-shared/repo", "local-shared/nope"} {
-		if _, err := execute(t, append(base, "skills", "delete", id, "--yes")...); err == nil {
+		if _, err := execute(t, append(base, "skills", "delete", id, "--confirm", id)...); err == nil {
 			t.Fatalf("delete of %q must be rejected", id)
 		}
 	}
@@ -287,7 +286,7 @@ func TestSkillsDeleteRollsBackProjectionsWhenRemoveFails(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(groupDir, 0o755) })
 
-	if _, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha", "--yes")...); err == nil {
+	if _, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha", "--confirm", "local-shared/core/alpha")...); err == nil {
 		t.Fatal("expected skills delete to fail when SSOT parent directory is read-only")
 	}
 	// Retired projection MUST be rolled back intact!
@@ -338,7 +337,7 @@ func TestSkillsDeleteSurfacesStagingCleanupWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := execute(t, append(base, "skills", "delete", "local-shared/core", "--yes", "--json")...)
+	out, err := execute(t, append(base, "skills", "delete", "local-shared/core", "--confirm", "local-shared/core", "--json")...)
 	if err != nil {
 		t.Fatalf("skills delete group --json with cleanup warning failed: %v\n%s", err, out)
 	}
@@ -365,7 +364,7 @@ func TestSkillsDeleteRejectsPartialClientCleanup(t *testing.T) {
 	skillDir := filepath.Join(resourceRoot, "skills", "local", "shared", "core", "alpha")
 	writeCLISkill(t, skillDir, "alpha")
 	base := []string{"--resources", resourceRoot, "--project", projectRoot}
-	_, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha", "--yes", "--client", "codex")...)
+	_, err := execute(t, append(base, "skills", "delete", "local-shared/core/alpha", "--confirm", "local-shared/core/alpha", "--client", "codex")...)
 	if err == nil || !strings.Contains(err.Error(), "cannot limit cleanup") {
 		t.Fatalf("partial delete error = %v", err)
 	}

@@ -9,10 +9,14 @@ rig [flags]
 ### Options
 
 ```
+      --fields string      comma-separated JSON fields to project on data (or each list item)
   -h, --help               help for rig
+      --json               emit JSON
       --lang string        interface language: auto, en, or zh (default "en")
+      --pretty             emit plain human-readable text even off a TTY
       --project string     project directory (default current directory)
       --resources string   agent resources root (default ~/.agents/resources)
+      --version            print version information
 ```
 
 ### SEE ALSO
@@ -26,6 +30,7 @@ rig [flags]
 * [rig output-styles](rig_output-styles.md)	 - Manage user-global output style files
 * [rig plugins](rig_plugins.md)	 - Manage composite plugins across skills, MCP, hooks, and file resources
 * [rig prompts](rig_prompts.md)	 - Manage user-global system prompt files
+* [rig schema](rig_schema.md)	 - Print offline machine-readable CLI schema and error exit-code map
 * [rig skills](rig_skills.md)	 - List, adopt, show, enable, disable, create, or delete catalog skills
 * [rig sources](rig_sources.md)	 - Manage catalog source repositories
 * [rig status](rig_status.md)	 - Summarize project projection state by client

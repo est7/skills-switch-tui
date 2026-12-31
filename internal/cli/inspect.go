@@ -1,9 +1,9 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,14 +26,24 @@ func newTUICommand(options *rootOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "tui",
 		Short: "Open the interactive terminal UI",
-		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return runTUI(options)
+		Args:  noArgs(),
+		RunE: func(command *cobra.Command, _ []string) error {
+			return runTUI(command, options)
 		},
 	}
 }
 
-func runTUI(options *rootOptions) error {
+func runTUI(command *cobra.Command, options *rootOptions) error {
+	if options.outputJSON || len(options.fields) > 0 {
+		return usageError("tui is interactive and does not support --json or --fields").
+			WithHint("use CLI subcommands for machine-readable output").
+			WithNextAction("rig schema")
+	}
+	if !isInteractiveCommand(command) {
+		return usageError("tui requires an interactive terminal (TTY on stdin and stdout)").
+			WithHint("run rig subcommands directly when non-interactive").
+			WithNextAction("rig schema")
+	}
 	runtime, err := loadRuntime(options)
 	if err != nil {
 		return err
@@ -82,12 +92,11 @@ type showOutput struct {
 }
 
 func newShowCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:     "show <skill-id>",
 		Aliases: []string{"query"},
 		Short:   "Show one skill and its project projections",
-		Args:    cobra.ExactArgs(1),
+		Args:    exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadRuntime(options)
 			if err != nil {
@@ -95,7 +104,8 @@ func newShowCommand(options *rootOptions) *cobra.Command {
 			}
 			skill, ok := runtime.catalog.Skill(args[0])
 			if !ok {
-				return errors.New(runtime.translator.Text(i18n.UnknownSkill, args[0]))
+				return notFoundError("%s", runtime.translator.Text(i18n.UnknownSkill, args[0])).
+					WithNextAction("rig skills list")
 			}
 			source, _ := runtime.catalog.Source(skill.SourceID)
 			result := showOutput{
@@ -124,26 +134,24 @@ func newShowCommand(options *rootOptions) *cobra.Command {
 					Target:    target,
 				}
 			}
-			if outputJSON {
-				return writeJSON(command, result)
-			}
-			fmt.Fprintf(command.OutOrStdout(), "%s\n%s\n%s\n", result.ID, result.Description, result.Path)
-			if len(result.Tags) > 0 {
-				fmt.Fprintf(command.OutOrStdout(), "%s\n", runtime.translator.Text(i18n.TagsLabel, strings.Join(result.Tags, ", ")))
-			}
-			if result.MetadataIssue != "" {
-				fmt.Fprintf(command.OutOrStdout(), "%s: %s\n", runtime.translator.Text(i18n.MetadataIssueLabel), result.MetadataIssue)
-			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s\t%s\n", runtime.translator.Text(i18n.ClientHeader), runtime.translator.Text(i18n.StateHeader), runtime.translator.Text(i18n.PathHeader))
-			for _, client := range skillClientIDs(runtime.catalog.Clients, projection.ScopeProject) {
-				view := result.Clients[string(client)]
-				fmt.Fprintf(writer, "%s\t%s\t%s\n", client, view.State, view.Target)
-			}
-			return writer.Flush()
+			return emitSuccess(command, options, result, emitOptions{complete: true}, func(w io.Writer) error {
+				fmt.Fprintf(w, "%s\n%s\n%s\n", result.ID, result.Description, result.Path)
+				if len(result.Tags) > 0 {
+					fmt.Fprintf(w, "%s\n", runtime.translator.Text(i18n.TagsLabel, strings.Join(result.Tags, ", ")))
+				}
+				if result.MetadataIssue != "" {
+					fmt.Fprintf(w, "%s: %s\n", runtime.translator.Text(i18n.MetadataIssueLabel), result.MetadataIssue)
+				}
+				writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprintf(writer, "%s\t%s\t%s\n", runtime.translator.Text(i18n.ClientHeader), runtime.translator.Text(i18n.StateHeader), runtime.translator.Text(i18n.PathHeader))
+				for _, client := range skillClientIDs(runtime.catalog.Clients, projection.ScopeProject) {
+					view := result.Clients[string(client)]
+					fmt.Fprintf(writer, "%s\t%s\t%s\n", client, view.State, view.Target)
+				}
+				return writer.Flush()
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -161,11 +169,10 @@ type statusOutput struct {
 }
 
 func newStatusCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "status",
 		Short: "Summarize project projection state by client",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			runtime, err := loadDoctorRuntime(options)
 			if err != nil {
@@ -175,24 +182,22 @@ func newStatusCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if outputJSON {
-				return writeJSON(command, result)
-			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
-				runtime.translator.Text(i18n.ClientHeader),
-				runtime.translator.Text(i18n.EnabledHeader),
-				runtime.translator.Text(i18n.DisabledHeader),
-				runtime.translator.Text(i18n.IssuesHeader),
-				runtime.translator.Text(i18n.IncompatibleHeader),
-			)
-			for _, client := range result.Clients {
-				fmt.Fprintf(writer, "%s\t%d\t%d\t%d\t%d\n", client.Client, client.Enabled, client.Disabled, client.Issues, client.Incompatible)
-			}
-			return writer.Flush()
+			return emitSuccess(command, options, result, emitOptions{complete: true}, func(w io.Writer) error {
+				writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
+					runtime.translator.Text(i18n.ClientHeader),
+					runtime.translator.Text(i18n.EnabledHeader),
+					runtime.translator.Text(i18n.DisabledHeader),
+					runtime.translator.Text(i18n.IssuesHeader),
+					runtime.translator.Text(i18n.IncompatibleHeader),
+				)
+				for _, client := range result.Clients {
+					fmt.Fprintf(writer, "%s\t%d\t%d\t%d\t%d\n", client.Client, client.Enabled, client.Disabled, client.Issues, client.Incompatible)
+				}
+				return writer.Flush()
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -244,11 +249,10 @@ type doctorOutput struct {
 }
 
 func newDoctorCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "doctor",
 		Short: "Check catalog and project projection health",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			runtime, err := loadDoctorRuntime(options)
 			if err != nil {
@@ -258,39 +262,44 @@ func newDoctorCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if outputJSON {
-				if err := writeJSON(command, result); err != nil {
+			if result.Healthy {
+				return emitSuccess(command, options, result, emitOptions{complete: true}, func(w io.Writer) error {
+					_, err := fmt.Fprintln(w, runtime.translator.Text(i18n.DoctorHealthy))
 					return err
-				}
-			} else if result.Healthy {
-				fmt.Fprintln(command.OutOrStdout(), runtime.translator.Text(i18n.DoctorHealthy))
-			} else {
-				writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-				fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\n", runtime.translator.Text(i18n.KindHeader), runtime.translator.Text(i18n.ResourceHeader), runtime.translator.Text(i18n.ClientHeader), runtime.translator.Text(i18n.ScopeHeader), runtime.translator.Text(i18n.StateHeader), runtime.translator.Text(i18n.PathHeader))
-				for _, issue := range result.Issues {
-					fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\n", issue.Kind, issue.Resource, issue.Client, issue.Scope, issue.State, issue.Path)
-				}
-				if err := writer.Flush(); err != nil {
-					return err
-				}
-				// The table has no room for a cause; print the ones that carry a
-				// detail underneath it so a state like discovery-failed is
-				// actionable without re-running with --json.
-				for _, issue := range result.Issues {
-					if issue.Detail == "" {
-						continue
-					}
-					fmt.Fprintf(command.OutOrStdout(), "%s: %s\n", issue.Resource, issue.Detail)
-				}
+				})
 			}
-			if !result.Healthy {
-				return errors.New(runtime.translator.Text(i18n.DoctorFoundIssues, len(result.Issues)))
-			}
-			return nil
+			return checkFailedError(
+				runtime.translator.Text(i18n.DoctorFoundIssues, len(result.Issues)),
+				result,
+				renderDoctorIssuesText(result, runtime.translator),
+			)
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
+}
+
+func renderDoctorIssuesText(result doctorOutput, translator i18n.Translator) string {
+	var b strings.Builder
+	writer := tabwriter.NewWriter(&b, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\n",
+		translator.Text(i18n.KindHeader),
+		translator.Text(i18n.ResourceHeader),
+		translator.Text(i18n.ClientHeader),
+		translator.Text(i18n.ScopeHeader),
+		translator.Text(i18n.StateHeader),
+		translator.Text(i18n.PathHeader),
+	)
+	for _, issue := range result.Issues {
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\n", issue.Kind, issue.Resource, issue.Client, issue.Scope, issue.State, issue.Path)
+	}
+	_ = writer.Flush()
+	for _, issue := range result.Issues {
+		if issue.Detail == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "%s: %s\n", issue.Resource, issue.Detail)
+	}
+	return b.String()
 }
 
 func canonicalPathKey(path string) string {
@@ -845,10 +854,4 @@ func orphanedConflictDetail(conflict projection.OrphanedConflict) string {
 		return fmt.Sprintf("orphaned %s (target: %s); inspect and remove manually", cause, conflict.Target)
 	}
 	return fmt.Sprintf("orphaned %s; inspect and remove manually", cause)
-}
-
-func writeJSON(command *cobra.Command, value any) error {
-	encoder := json.NewEncoder(command.OutOrStdout())
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(value)
 }

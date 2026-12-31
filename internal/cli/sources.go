@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -19,7 +20,10 @@ func newSourceCommand(options *rootOptions) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "sources",
 		Short: "Manage catalog source repositories",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
+		RunE: func(command *cobra.Command, _ []string) error {
+			return runGroupDefault(command, options)
+		},
 	}
 	command.AddCommand(newSourceListCommand(options))
 	command.AddCommand(newSourceAddCommand(options))
@@ -38,9 +42,6 @@ type migrationView struct {
 	Reason     string                 `json:"reason,omitempty"`
 }
 
-// migrationStateKey maps an outcome to its message. The four post-move states
-// are distinct on purpose: a source left alone, one that moved, one an error
-// moved back, and one left mid-move need different follow-up from a user.
 func migrationStateKey(status source.MigrationStatus) i18n.Key {
 	switch status {
 	case source.MigrationMoved:
@@ -58,11 +59,10 @@ func migrationStateKey(status source.MigrationStatus) i18n.Key {
 
 func newSourceMigrateCommand(options *rootOptions) *cobra.Command {
 	var dryRun bool
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "migrate",
 		Short: "Move vendor checkouts registered under a bare repository name under their owner",
-		Args:  cobra.NoArgs,
+		Args:  noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			runtime, err := loadCatalogRuntime(options)
 			if err != nil {
@@ -84,49 +84,56 @@ func newSourceMigrateCommand(options *rootOptions) *cobra.Command {
 					Reason:     migration.Reason,
 				})
 			}
-			if outputJSON {
-				return errors.Join(migrateErr, writeJSON(command, views))
+			if migrateErr != nil {
+				return newCLIError(ErrCodeInternal, "%s", migrateErr.Error()).
+					WithDetails(views).
+					WithDetailsText(renderMigrationText(runtime.translator, views, dryRun)).
+					WithCause(migrateErr)
 			}
-			// Only an empty plan means there is nothing to do; a plan that could
-			// not be built at all must not read as a clean catalog.
-			if len(views) == 0 {
-				if migrateErr == nil {
-					fmt.Fprint(command.OutOrStdout(), runtime.translator.Text(i18n.MigrateNothingToDo))
+			return emitSuccess(command, options, views, emitOptions{complete: true}, func(w io.Writer) error {
+				if len(views) == 0 {
+					_, err := fmt.Fprint(w, runtime.translator.Text(i18n.MigrateNothingToDo))
+					return err
 				}
-				return migrateErr
-			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s\t%s\n",
-				runtime.translator.Text(i18n.SourceHeader),
-				runtime.translator.Text(i18n.TargetHeader),
-				runtime.translator.Text(i18n.StateHeader),
-			)
-			relinked := false
-			for _, view := range views {
-				state := ""
-				if !dryRun || view.Status == source.MigrationSkipped {
-					state = runtime.translator.Text(migrationStateKey(view.Status))
-					if view.Reason != "" {
-						state += ": " + view.Reason
-					}
-				}
-				if view.Status == source.MigrationMoved {
-					relinked = true
-				}
-				fmt.Fprintf(writer, "%s\t%s\t%s\n", view.Source, view.Target, state)
-			}
-			if err := writer.Flush(); err != nil {
-				return errors.Join(migrateErr, err)
-			}
-			if relinked {
-				fmt.Fprint(command.OutOrStdout(), runtime.translator.Text(i18n.MigrateRelinkNotice))
-			}
-			return migrateErr
+				_, err := io.WriteString(w, renderMigrationText(runtime.translator, views, dryRun))
+				return err
+			})
 		},
 	}
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "report the planned moves without changing anything")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
+}
+
+func renderMigrationText(translator i18n.Translator, views []migrationView, dryRun bool) string {
+	if len(views) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	writer := tabwriter.NewWriter(&b, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(writer, "%s\t%s\t%s\n",
+		translator.Text(i18n.SourceHeader),
+		translator.Text(i18n.TargetHeader),
+		translator.Text(i18n.StateHeader),
+	)
+	relinked := false
+	for _, view := range views {
+		state := ""
+		if !dryRun || view.Status == source.MigrationSkipped {
+			state = translator.Text(migrationStateKey(view.Status))
+			if view.Reason != "" {
+				state += ": " + view.Reason
+			}
+		}
+		if view.Status == source.MigrationMoved {
+			relinked = true
+		}
+		fmt.Fprintf(writer, "%s\t%s\t%s\n", view.Source, view.Target, state)
+	}
+	_ = writer.Flush()
+	if relinked {
+		fmt.Fprint(&b, translator.Text(i18n.MigrateRelinkNotice))
+	}
+	return b.String()
 }
 
 type sourceRemoveOutput struct {
@@ -134,12 +141,11 @@ type sourceRemoveOutput struct {
 }
 
 func newSourceRemoveCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:     "remove <source-id>",
 		Aliases: []string{"delete", "del", "rm"},
 		Short:   "Remove a clean vendor submodule and its catalog policy",
-		Args:    cobra.ExactArgs(1),
+		Args:    exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadCatalogRuntime(options)
 			if err != nil {
@@ -156,14 +162,12 @@ func newSourceRemoveCommand(options *rootOptions) *cobra.Command {
 			if err := lifecycle.Remove(command.Context(), selected[0]); err != nil {
 				return err
 			}
-			if outputJSON {
-				return writeJSON(command, sourceRemoveOutput{ID: selected[0].ID})
-			}
-			fmt.Fprint(command.OutOrStdout(), runtime.translator.Text(i18n.SourceRemoved, selected[0].ID))
-			return nil
+			return emitSuccess(command, options, sourceRemoveOutput{ID: selected[0].ID}, emitOptions{complete: true}, func(w io.Writer) error {
+				_, err := fmt.Fprint(w, runtime.translator.Text(i18n.SourceRemoved, selected[0].ID))
+				return err
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
 }
 
@@ -182,28 +186,33 @@ type sourceView struct {
 	DiscoveryPriority  []catalog.DiscoveryStrategy `json:"discoveryPriority,omitempty"`
 }
 
+type sourceListOutput struct {
+	Items     []sourceView `json:"items"`
+	Total     int          `json:"total"`
+	Truncated bool         `json:"truncated"`
+}
+
 func newSourceListCommand(options *rootOptions) *cobra.Command {
-	var outputJSON bool
 	var includeArchive bool
+	var lf listFlags
 	command := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"query"},
 		Short:   "List catalog sources",
-		Args:    cobra.NoArgs,
+		Args:    noArgs(),
 		RunE: func(command *cobra.Command, _ []string) error {
 			runtime, err := loadCatalogRuntime(options)
 			if err != nil {
 				return err
 			}
-			result := make([]sourceView, 0, len(runtime.catalog.Sources))
+			all := make([]sourceView, 0, len(runtime.catalog.Sources))
 			for _, catalogSource := range runtime.catalog.Sources {
 				if catalogSource.IsArchived() && !includeArchive {
 					continue
 				}
-				kind := string(catalogSource.Kind)
-				result = append(result, sourceView{
+				all = append(all, sourceView{
 					ID:                 catalogSource.ID,
-					Kind:               kind,
+					Kind:               string(catalogSource.Kind),
 					Scope:              catalogSource.Scope,
 					Path:               catalogSource.Path,
 					Skills:             len(catalogSource.Skills),
@@ -216,35 +225,42 @@ func newSourceListCommand(options *rootOptions) *cobra.Command {
 					DiscoveryPriority:  catalogSource.DiscoveryPriority,
 				})
 			}
-			if outputJSON {
-				return writeJSON(command, result)
-			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				runtime.translator.Text(i18n.SourceHeader),
-				runtime.translator.Text(i18n.KindHeader),
-				runtime.translator.Text(i18n.SkillsHeader),
-				runtime.translator.Text(i18n.BranchHeader),
-				runtime.translator.Text(i18n.DiscoveryHeader),
-				runtime.translator.Text(i18n.StateHeader),
-				runtime.translator.Text(i18n.PathHeader),
-			)
-			for _, item := range result {
-				fmt.Fprintf(writer, "%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
-					item.ID,
-					item.Kind,
-					item.Skills,
-					item.Branch,
-					item.DiscoveryStrategy,
-					item.Availability,
-					item.Path,
+			items, total, truncated := paginate(all, lf.limit, lf.offset)
+			out := sourceListOutput{Items: items, Total: total, Truncated: truncated}
+			return emitSuccess(command, options, out, emitOptions{complete: !truncated, isList: true}, func(w io.Writer) error {
+				writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+				fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+					runtime.translator.Text(i18n.SourceHeader),
+					runtime.translator.Text(i18n.KindHeader),
+					runtime.translator.Text(i18n.SkillsHeader),
+					runtime.translator.Text(i18n.BranchHeader),
+					runtime.translator.Text(i18n.DiscoveryHeader),
+					runtime.translator.Text(i18n.StateHeader),
+					runtime.translator.Text(i18n.PathHeader),
 				)
-			}
-			return writer.Flush()
+				for _, item := range items {
+					fmt.Fprintf(writer, "%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+						item.ID,
+						item.Kind,
+						item.Skills,
+						item.Branch,
+						item.DiscoveryStrategy,
+						item.Availability,
+						item.Path,
+					)
+				}
+				if err := writer.Flush(); err != nil {
+					return err
+				}
+				if truncated {
+					fmt.Fprintf(w, "showing %d of %d (pass --limit 0 for all)\n", len(items), total)
+				}
+				return nil
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	command.Flags().BoolVar(&includeArchive, "archive", false, "include archived sources")
+	registerListFlags(command, &lf)
 	return command
 }
 
@@ -272,12 +288,11 @@ func newSourceAddCommand(options *rootOptions) *cobra.Command {
 	var skillPaths []string
 	var sparsePaths []string
 	var discoveryPriority []string
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:     "add <git-url>",
 		Aliases: []string{"create"},
 		Short:   "Add a vendor repository as a git submodule",
-		Args:    cobra.ExactArgs(1),
+		Args:    exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadSourceMutationRuntime(options)
 			if err != nil {
@@ -286,7 +301,7 @@ func newSourceAddCommand(options *rootOptions) *cobra.Command {
 			scope := "shared"
 			if clientScope != "" {
 				if !runtime.catalog.Clients.Has(catalog.Client(clientScope)) {
-					return errors.New(runtime.translator.Text(i18n.UnknownClient, clientScope))
+					return usageError("%s", runtime.translator.Text(i18n.UnknownClient, clientScope))
 				}
 				scope = clientScope
 			}
@@ -308,9 +323,6 @@ func newSourceAddCommand(options *rootOptions) *cobra.Command {
 					cleanDiscoveryPriority = append(cleanDiscoveryPriority, catalog.DiscoveryStrategy(strategy))
 				}
 			}
-			// An owner/repo shorthand or a GitHub/GitLab link fills in the clone
-			// URL, name, branch, and Skill subpath so the user can register a
-			// source from just a reference. Explicit flags win.
 			repositoryURL := args[0]
 			if ref, parseErr := source.ParseSourceRef(args[0]); parseErr == nil {
 				repositoryURL = ref.CloneURL
@@ -325,7 +337,7 @@ func newSourceAddCommand(options *rootOptions) *cobra.Command {
 				}
 			}
 			if name == "" {
-				return errors.New(runtime.translator.Text(i18n.SourceNameRequired))
+				return usageError("%s", runtime.translator.Text(i18n.SourceNameRequired))
 			}
 			if err := runtime.manager.Add(command.Context(), source.AddRequest{
 				Name:              name,
@@ -339,14 +351,13 @@ func newSourceAddCommand(options *rootOptions) *cobra.Command {
 				return err
 			}
 			sourceID := catalog.ScopedSourceID(catalog.SourceVendor, scope, name)
-			if outputJSON {
-				return writeJSON(command, sourceAddOutput{ID: sourceID, URL: repositoryURL, Branch: branch, Scope: scope})
-			}
-			fmt.Fprint(command.OutOrStdout(), runtime.translator.Text(i18n.SourceAdded, sourceID))
-			return nil
+			out := sourceAddOutput{ID: sourceID, URL: repositoryURL, Branch: branch, Scope: scope}
+			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+				_, err := fmt.Fprint(w, runtime.translator.Text(i18n.SourceAdded, sourceID))
+				return err
+			})
 		},
 	}
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	command.Flags().StringVar(&name, "name", "", "source name as owner/repo (derived from the remote when omitted)")
 	command.Flags().StringVar(&branch, "branch", "main", "tracked branch")
 	command.Flags().StringVar(&clientScope, "client", "", "restrict the entire source to one registered client")
@@ -358,12 +369,11 @@ func newSourceAddCommand(options *rootOptions) *cobra.Command {
 
 func newUpdateCommand(options *rootOptions) *cobra.Command {
 	var dryRun bool
-	var outputJSON bool
 	command := &cobra.Command{
 		Use:     "update [source-id]",
 		Aliases: []string{"up"},
 		Short:   "Update vendor sources from their tracked branches",
-		Args:    cobra.MaximumNArgs(1),
+		Args:    maxArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
 			runtime, err := loadCatalogRuntime(options)
 			if err != nil {
@@ -378,51 +388,70 @@ func newUpdateCommand(options *rootOptions) *cobra.Command {
 				return err
 			}
 			outcome, updateErr := lifecycle.Update(command.Context(), selected, dryRun)
-			results := outcome.Results
-			pruned := outcome.Pruned
-			refreshed := outcome.Refreshed
-			if outputJSON {
-				return errors.Join(updateErr, writeJSON(command, updateOutput{
-					Updates:   results,
-					Pruned:    toPrunedLinks(pruned),
-					Refreshed: refreshed,
-					Failures:  updateFailures(updateErr),
-				}))
+			out := updateOutput{
+				Updates:   outcome.Results,
+				Pruned:    toPrunedLinks(outcome.Pruned),
+				Refreshed: outcome.Refreshed,
+				Failures:  updateFailures(updateErr),
 			}
-			writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
-				runtime.translator.Text(i18n.SourceHeader),
-				runtime.translator.Text(i18n.BranchHeader),
-				runtime.translator.Text(i18n.CurrentHeader),
-				runtime.translator.Text(i18n.RemoteHeader),
-				runtime.translator.Text(i18n.ChangedHeader),
-			)
-			for _, result := range results {
-				changed := runtime.translator.Text(i18n.ChangedNo)
-				if result.Changed {
-					changed = runtime.translator.Text(i18n.ChangedYes)
-				}
-				fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
-					result.SourceID,
-					result.Branch,
-					shortRevision(result.Current),
-					shortRevision(result.Remote),
-					changed,
-				)
+			if updateErr != nil {
+				return newCLIError(ErrCodeInternal, "%s", updateErr.Error()).
+					WithDetails(out).
+					WithDetailsText(renderUpdateText(runtime.translator, outcome)).
+					WithCause(updateErr)
 			}
-			if err := writer.Flush(); err != nil {
-				return errors.Join(updateErr, err)
-			}
-			return errors.Join(
-				updateErr,
-				renderPrunedProjections(command, runtime.translator, pruned),
-				renderRefreshedProjections(command, runtime.translator, refreshed),
-			)
+			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
+				_, err := io.WriteString(w, renderUpdateText(runtime.translator, outcome))
+				return err
+			})
 		},
 	}
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "inspect updates without changing submodules")
-	command.Flags().BoolVar(&outputJSON, "json", false, "emit JSON")
 	return command
+}
+
+func renderUpdateText(translator i18n.Translator, outcome source.UpdateOutcome) string {
+	var b strings.Builder
+	writer := tabwriter.NewWriter(&b, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
+		translator.Text(i18n.SourceHeader),
+		translator.Text(i18n.BranchHeader),
+		translator.Text(i18n.CurrentHeader),
+		translator.Text(i18n.RemoteHeader),
+		translator.Text(i18n.ChangedHeader),
+	)
+	for _, result := range outcome.Results {
+		changed := translator.Text(i18n.ChangedNo)
+		if result.Changed {
+			changed = translator.Text(i18n.ChangedYes)
+		}
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\n",
+			result.SourceID,
+			result.Branch,
+			shortRevision(result.Current),
+			shortRevision(result.Remote),
+			changed,
+		)
+	}
+	_ = writer.Flush()
+	if len(outcome.Pruned) > 0 {
+		fmt.Fprintln(&b, translator.Text(i18n.UpdatePrunedSummary, len(outcome.Pruned)))
+		_ = writeOrphanTableTo(&b, translator, outcome.Pruned)
+	}
+	if len(outcome.Refreshed) > 0 {
+		fmt.Fprintln(&b, translator.Text(i18n.UpdateRefreshedSummary, len(outcome.Refreshed)))
+		rw := tabwriter.NewWriter(&b, 0, 4, 2, ' ', 0)
+		fmt.Fprintf(rw, "%s\t%s\t%s\n",
+			translator.Text(i18n.ClientHeader),
+			translator.Text(i18n.ResourceHeader),
+			translator.Text(i18n.PathHeader),
+		)
+		for _, item := range outcome.Refreshed {
+			fmt.Fprintf(rw, "%s\t%s\t%s\n", item.Client, item.Name, item.Path)
+		}
+		_ = rw.Flush()
+	}
+	return b.String()
 }
 
 type updateOutput struct {
@@ -504,33 +533,8 @@ func sourceLifecycle(options *rootOptions, runtime catalogRuntime) (source.Lifec
 	return source.Lifecycle{Manager: runtime.manager, ProjectRoot: projectRoot, UserHome: userHome}, nil
 }
 
-func renderPrunedProjections(command *cobra.Command, translator i18n.Translator, pruned []projection.Orphan) error {
-	if len(pruned) == 0 {
-		return nil
-	}
-	fmt.Fprintln(command.OutOrStdout(), translator.Text(i18n.UpdatePrunedSummary, len(pruned)))
-	return writeOrphanTable(command, translator, pruned)
-}
-
-func renderRefreshedProjections(command *cobra.Command, translator i18n.Translator, refreshed []projection.RefreshedCopy) error {
-	if len(refreshed) == 0 {
-		return nil
-	}
-	fmt.Fprintln(command.OutOrStdout(), translator.Text(i18n.UpdateRefreshedSummary, len(refreshed)))
-	writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
-	fmt.Fprintf(writer, "%s\t%s\t%s\n",
-		translator.Text(i18n.ClientHeader),
-		translator.Text(i18n.ResourceHeader),
-		translator.Text(i18n.PathHeader),
-	)
-	for _, item := range refreshed {
-		fmt.Fprintf(writer, "%s\t%s\t%s\n", item.Client, item.Name, item.Path)
-	}
-	return writer.Flush()
-}
-
-func writeOrphanTable(command *cobra.Command, translator i18n.Translator, orphans []projection.Orphan) error {
-	writer := tabwriter.NewWriter(command.OutOrStdout(), 0, 4, 2, ' ', 0)
+func writeOrphanTableTo(w io.Writer, translator i18n.Translator, orphans []projection.Orphan) error {
+	writer := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	fmt.Fprintf(writer, "%s\t%s\t%s\n",
 		translator.Text(i18n.ClientHeader),
 		translator.Text(i18n.ResourceHeader),
@@ -546,10 +550,11 @@ func selectVendorSources(loaded catalog.Catalog, args []string, translator i18n.
 	if len(args) == 1 {
 		selected, ok := loaded.Source(args[0])
 		if !ok {
-			return nil, errors.New(translator.Text(i18n.UnknownSource, args[0]))
+			return nil, notFoundError("%s", translator.Text(i18n.UnknownSource, args[0])).
+				WithNextAction("rig sources list")
 		}
 		if selected.IsArchived() || !selected.IsVendor() {
-			return nil, errors.New(translator.Text(i18n.SourceNotVendor, selected.ID))
+			return nil, preconditionError("%s", translator.Text(i18n.SourceNotVendor, selected.ID))
 		}
 		return []catalog.Source{selected}, nil
 	}
@@ -560,7 +565,8 @@ func selectVendorSources(loaded catalog.Catalog, args []string, translator i18n.
 		}
 	}
 	if len(selected) == 0 {
-		return nil, errors.New(translator.Text(i18n.NoVendorSources))
+		return nil, notFoundError("%s", translator.Text(i18n.NoVendorSources)).
+			WithNextAction("rig sources add <owner/repo>")
 	}
 	return selected, nil
 }
