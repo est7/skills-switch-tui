@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/source"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/source"
 )
 
 // linkCodexSkill creates a managed-style projection symlink in the codex target

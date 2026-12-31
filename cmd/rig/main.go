@@ -4,7 +4,7 @@ import (
 	"context"
 	"os"
 
-	"github.com/est7/agentrig/internal/cli"
+	"github.com/loaful/agentrig/internal/cli"
 )
 
 var version = "dev"

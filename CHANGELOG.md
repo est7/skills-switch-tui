@@ -2,6 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.0.0] - 2026-12-31
+
+### Features
+
+- **rename (breaking):** Rename the product and CLI cleanly from `skills-switch` to AgentRig (`rig`):
+  - Binary, state, and metadata: ship `rig` (`project_name: agentrig`), move runtime state and crash dumps to `~/.rig` (`RIG_STATE_DIR`), rename environment variables to `RIG_RESOURCES` and `RIG_LANG`, and rename managed project copy markers to `.rig-managed.json` (plus Antigravity and Pi hook bundle projections to `rig-<id>` and `rig-<id>.ts`)
+  - CLI nouns: pluralize resource command groups (`skills`, `sources`, `commands`, `agents`, `output-styles`, `prompts`, `plugins`)
+  - Bootstrap: `rig init` creates `~/.agents/resources` without adding a self-referential vendor submodule
+- **cli (breaking):** Align `rig` with the dual-audience `agent-cli-design` R1-R8 contracts:
+  - Output and TTY rules: choose structured JSON or plain text from `isatty(stdout)` independently of stderr, overridable with `--json` or `--pretty`. Piped or `--json` mode writes a single stdout envelope (`{"ok", "data", "error", "meta"}`, where partial failures such as incomplete `hooks audit` carry both `data` and `error`) with empty stderr, while `hooks run` keeps raw pass-through and `rig skill list|show --text` writes raw Markdown. Bare `rig` and group commands print root help or schema and exit `0` off a TTY; `rig tui` exits `2` off a TTY
+  - Offline self-description: add `rig schema`, `rig schema errors`, `rig schema <command>`, and the `--version` alias, and update `rig version` to use the shared CLI output format; all work offline with empty `HOME` and no config
+  - Validation, paging, and confirmation: validate flags and arguments before I/O (rejecting ANSI, control, bidi, zero-width, and traversal payloads with exit `2`), add `--limit`, `--offset`, and `--fields` on list commands, and require `--confirm <id>` on `rig skills delete` (supporting `--dry-run` and rejecting `-y`/`--yes`)
+  - Exit codes and crash handling: publish semantic exit codes (`0` ok, `1` runtime/check failure or panic, `2` usage/validation/confirmation, `3` auth/permission, `4` not found, `5` conflict/precondition, `6` incomplete audit, `130`/`143` signals), redact credentials from Git auth errors, and write `0600` redacted panic crash dumps under `$RIG_STATE_DIR/crashes/`
+- **resolve:** Add read-only, offline `rig resolve <target>` to map catalog IDs, bare short names, symlinks, managed copies (`.rig-managed.json`), generated prompts, live MCP/hook configs, and unmanaged paths to `local`, `vendor`, `archived`, or `unmanaged` ownership, editability, sanitized vendor `remoteUrl`, active projections, and a concrete `nextAction`
+- **guide:** Embed the version-locked, topic-based operator skill inside the `rig` binary (`rig skill list|show|install`), with a thin `rig-stub`-marked `SKILL.md` that front-loads the locate-before-edit workflow and installs atomically without overwriting foreign files
+- **repo (breaking):** Migrate the Go module path, internal imports, docs, and release references from `github.com/est7/agentrig` and `est7/homebrew-tap` to `github.com/loaful/agentrig`, `loaful/homebrew-tap`, and `loaful/tap/agentrig`
+
+### Bug Fixes
+
+- **source,bootstrap:** Canonicalize symlinked repository and target paths in `sources add` (fixing macOS symlinked-`HOME` submodule relative-path errors), compare symlinked catalog repository roots by filesystem identity in `rig init`, and validate `registry.yaml`, `catalog.yaml`, and `mcp.json` during `rig init`
+
+### Testing
+
+- **cli,guide:** Add the hermetic black-box CLI contract gate profile (`scripts/cli-contract.env`) and embedded operator-guide drift tests
+
+
 ## [v0.24.0] - 2026-12-30
 
 ### Features

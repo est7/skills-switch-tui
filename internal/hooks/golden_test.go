@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/hooks/hookstest"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/hooks/hookstest"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")

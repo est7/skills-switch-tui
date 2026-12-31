@@ -7,7 +7,7 @@
 // clients' user-global hook config.
 package hooks
 
-import "github.com/est7/agentrig/internal/client"
+import "github.com/loaful/agentrig/internal/client"
 
 // ReportVersion is the version of the Report JSON contract.
 const ReportVersion = 1

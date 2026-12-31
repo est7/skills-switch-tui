@@ -8,11 +8,11 @@ func TestSanitizeURLAndOutput(t *testing.T) {
 		want string
 	}{
 		{in: "https://ci:s3cret-pw@example.invalid/owner/repo.git?token=tok#ref", want: "https://example.invalid/owner/repo.git"},
-		{in: "https://tok@github.com/est7/agentrig.git", want: "https://github.com/est7/agentrig.git"},
+		{in: "https://tok@github.com/loaful/agentrig.git", want: "https://github.com/loaful/agentrig.git"},
 		{in: "ssh://user:pass@git.example.com:2222/team/repo.git", want: "ssh://git.example.com:2222/team/repo.git"},
-		{in: "git@github.com:est7/agentrig.git", want: "git@github.com:est7/agentrig.git"},
+		{in: "git@github.com:loaful/agentrig.git", want: "git@github.com:loaful/agentrig.git"},
 		{in: "ci:pw@example.invalid:owner/repo.git", want: "example.invalid:owner/repo.git"},
-		{in: "https://github.com/est7/agentrig.git", want: "https://github.com/est7/agentrig.git"},
+		{in: "https://github.com/loaful/agentrig.git", want: "https://github.com/loaful/agentrig.git"},
 	}
 	for _, tc := range urlCases {
 		if got := SanitizeURL(tc.in); got != tc.want {

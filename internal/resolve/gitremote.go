@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/est7/agentrig/internal/atomicfile"
-	"github.com/est7/agentrig/internal/source"
+	"github.com/loaful/agentrig/internal/atomicfile"
+	"github.com/loaful/agentrig/internal/source"
 )
 
 // readVendorRemoteURL finds the upstream Git remote URL for a vendor checkout

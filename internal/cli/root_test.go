@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/systemprompt"
-	"github.com/est7/agentrig/internal/userresource"
+	"github.com/loaful/agentrig/internal/systemprompt"
+	"github.com/loaful/agentrig/internal/userresource"
 )
 
 func TestDefaultResourcesRootUsesResourceFirstHierarchy(t *testing.T) {

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/loaful/agentrig/internal/atomicfile"
 )
 
 type action int

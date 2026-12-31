@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
-	"github.com/est7/agentrig/internal/source"
+	"github.com/loaful/agentrig/internal/source"
 	"github.com/spf13/cobra"
 )
 

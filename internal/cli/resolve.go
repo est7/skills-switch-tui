@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"text/tabwriter"
 
-	"github.com/est7/agentrig/internal/i18n"
-	"github.com/est7/agentrig/internal/project"
-	"github.com/est7/agentrig/internal/resolve"
+	"github.com/loaful/agentrig/internal/i18n"
+	"github.com/loaful/agentrig/internal/project"
+	"github.com/loaful/agentrig/internal/resolve"
 	"github.com/spf13/cobra"
 )
 

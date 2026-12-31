@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/est7/agentrig/internal/atomicfile"
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/atomicfile"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 type piSlotSnapshot struct {

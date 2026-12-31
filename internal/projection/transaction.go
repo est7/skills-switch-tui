@@ -9,8 +9,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/est7/agentrig/internal/atomicfile"
-	"github.com/est7/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/atomicfile"
+	"github.com/loaful/agentrig/internal/catalog"
 )
 
 type globalLockCheck struct {

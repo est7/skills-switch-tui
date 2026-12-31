@@ -7,7 +7,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // piFixture lays out a Pi agent directory modelled on the live shapes:

@@ -1,5 +1,5 @@
 # Publishes the files that the highest release candidate built and tested.
-# Nothing is rebuilt here. est7/homebrew-tap finds the release by itself, once
+# Nothing is rebuilt here. loaful/homebrew-tap finds the release by itself, once
 # an hour.
 name: release
 
@@ -114,7 +114,7 @@ jobs:
           # checkout can leave the tag lightweight, without its message
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           git tag -l "$TAG" --format='%(contents:body)' > notes.md
-          # Only what SHA256SUMS lists and matches, and checksums.txt, which the tap reads.
+          # Only what SHA256SUMS lists and matches (which the tap reads), plus an identical checksums.txt copy.
           names=$(cd dist && sha256sum --strict -c SHA256SUMS | sed -n 's/: OK$//p')
           files=(dist/SHA256SUMS dist/checksums.txt)
           while IFS= read -r name; do files+=("dist/$name"); done <<<"$names"

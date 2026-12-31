@@ -1,4 +1,4 @@
-module github.com/est7/agentrig
+module github.com/loaful/agentrig
 
 go 1.25.8
 

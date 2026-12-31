@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/est7/agentrig/internal/bootstrap"
-	"github.com/est7/agentrig/internal/i18n"
+	"github.com/loaful/agentrig/internal/bootstrap"
+	"github.com/loaful/agentrig/internal/i18n"
 	"github.com/spf13/cobra"
 )
 

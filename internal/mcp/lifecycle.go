@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/filelock"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/filelock"
 )
 
 // RemoveWithProjections retires every enabled project and global projection

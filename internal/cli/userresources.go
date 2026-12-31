@@ -6,8 +6,8 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/agentrig/internal/i18n"
-	"github.com/est7/agentrig/internal/userresource"
+	"github.com/loaful/agentrig/internal/i18n"
+	"github.com/loaful/agentrig/internal/userresource"
 	"github.com/spf13/cobra"
 )
 

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/est7/agentrig/internal/cli"
+	"github.com/loaful/agentrig/internal/cli"
 	"github.com/spf13/cobra/doc"
 )
 

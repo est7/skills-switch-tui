@@ -3,9 +3,9 @@ package cli
 import (
 	"os"
 
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/hooks"
-	"github.com/est7/agentrig/internal/resource"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/hooks"
+	"github.com/loaful/agentrig/internal/resource"
 	"github.com/spf13/cobra"
 )
 

@@ -63,7 +63,7 @@ esac
 // added, and a fail-closed timeout exits 2 with the runner's message.
 func TestHooksRunProcessExitCodes(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "rig")
-	build := exec.Command("go", "build", "-o", binary, "github.com/est7/agentrig/cmd/rig")
+	build := exec.Command("go", "build", "-o", binary, "github.com/loaful/agentrig/cmd/rig")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
 	}
@@ -106,7 +106,7 @@ func TestHooksRunProcessExitCodes(t *testing.T) {
 // error on stderr, and the handler never runs.
 func TestHooksRunRejectsAnUnknownPolicyField(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "rig")
-	build := exec.Command("go", "build", "-o", binary, "github.com/est7/agentrig/cmd/rig")
+	build := exec.Command("go", "build", "-o", binary, "github.com/loaful/agentrig/cmd/rig")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
 	}

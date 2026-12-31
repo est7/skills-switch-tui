@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/linkprojection"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/linkprojection"
 )
 
 type State string

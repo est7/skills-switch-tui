@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/loaful/agentrig/internal/atomicfile"
 )
 
 func verifyTargetCanonical(path, expectedCanonical, expectedResolved string) (string, error) {

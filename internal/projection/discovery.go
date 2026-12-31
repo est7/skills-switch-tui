@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // UnmanagedSkill is a real Skill directory found directly in one registered

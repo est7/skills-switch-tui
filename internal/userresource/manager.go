@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/filelock"
-	"github.com/est7/agentrig/internal/linkprojection"
-	"github.com/est7/agentrig/internal/linktransaction"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/filelock"
+	"github.com/loaful/agentrig/internal/linkprojection"
+	"github.com/loaful/agentrig/internal/linktransaction"
 )
 
 type State string

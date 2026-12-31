@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/est7/agentrig/internal/guide"
+	"github.com/loaful/agentrig/internal/guide"
 	"github.com/spf13/cobra"
 )
 

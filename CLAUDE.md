@@ -16,7 +16,7 @@ Related paths (the commands in this file run from the root of a checkout of this
 
 - resource SSOT: `~/.agents/resources`
 - runtime state & crash dumps: `~/.rig` (override with `RIG_STATE_DIR`; created lazily on panic crash dumps under `$RIG_STATE_DIR/crashes/`)
-- Homebrew tap: the repository `est7/homebrew-tap`; Homebrew's own clone of it is at `brew --repository est7/tap`
+- Homebrew tap: the repository `loaful/homebrew-tap`; Homebrew's own clone of it is at `brew --repository loaful/tap`
 
 ## Architecture Order
 
@@ -141,25 +141,30 @@ A release goes through a candidate: skill `cut-release` has the steps and says w
    gh release view "$VERSION"
    ```
 
-6. Update the third-party Homebrew tap immediately instead of waiting for its hourly schedule. It reads `checksums.txt` from the release, so keep that name:
+6. Update the third-party Homebrew tap immediately instead of waiting for its hourly schedule. It reads `SHA256SUMS` from the release (and `checksums.txt` is published as an identical copy):
 
    ```bash
    gh workflow run update-agentrig.yml \
-     -R est7/homebrew-tap \
+     -R loaful/homebrew-tap \
      -f tag="$VERSION"
    gh run list \
-     -R est7/homebrew-tap \
+     -R loaful/homebrew-tap \
      --workflow update-agentrig.yml \
      --limit 3
-   gh run watch <tap-run-id> -R est7/homebrew-tap --exit-status
+   gh run watch <tap-run-id> -R loaful/homebrew-tap --exit-status
    ```
 
-7. Refresh the local tap and verify the shipped binary:
+7. Install or refresh the local tap and verify the shipped binary:
 
    ```bash
-   git -C "$(brew --repository est7/tap)" pull --ff-only
-   brew upgrade est7/tap/agentrig
-   brew test est7/tap/agentrig
+   # First release (or on a fresh machine where loaful/tap/agentrig is not installed yet):
+   brew install loaful/tap/agentrig
+
+   # Subsequent releases (requires loaful/tap to be tapped and agentrig already installed):
+   git -C "$(brew --repository loaful/tap)" pull --ff-only
+   brew upgrade loaful/tap/agentrig
+
+   brew test loaful/tap/agentrig
    rig version
    rig init --json
    ```

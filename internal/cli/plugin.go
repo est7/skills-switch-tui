@@ -9,13 +9,13 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/hooks"
-	"github.com/est7/agentrig/internal/i18n"
-	"github.com/est7/agentrig/internal/plugin"
-	"github.com/est7/agentrig/internal/resource"
-	"github.com/est7/agentrig/internal/userresource"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/hooks"
+	"github.com/loaful/agentrig/internal/i18n"
+	"github.com/loaful/agentrig/internal/plugin"
+	"github.com/loaful/agentrig/internal/resource"
+	"github.com/loaful/agentrig/internal/userresource"
 	"github.com/spf13/cobra"
 )
 

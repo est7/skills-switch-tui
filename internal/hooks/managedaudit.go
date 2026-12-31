@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // managedCatalog is what the audit loads from the resources root, once,

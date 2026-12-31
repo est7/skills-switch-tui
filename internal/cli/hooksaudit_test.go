@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/hooks"
-	"github.com/est7/agentrig/internal/hooks/hookstest"
+	"github.com/loaful/agentrig/internal/hooks"
+	"github.com/loaful/agentrig/internal/hooks/hookstest"
 )
 
 // auditFixture builds the shared four-client fixture, points HOME at it,
@@ -209,7 +209,7 @@ func TestHooksAuditOnUninitializedHomeWritesNothing(t *testing.T) {
 // and the stream split are what a caller sees.
 func TestHooksAuditProcessExitCodes(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "rig")
-	build := exec.Command("go", "build", "-o", binary, "github.com/est7/agentrig/cmd/rig")
+	build := exec.Command("go", "build", "-o", binary, "github.com/loaful/agentrig/cmd/rig")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, output)
 	}

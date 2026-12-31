@@ -10,14 +10,14 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/est7/agentrig/internal/atomicfile"
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/hooks"
-	"github.com/est7/agentrig/internal/mcp"
-	"github.com/est7/agentrig/internal/projection"
-	"github.com/est7/agentrig/internal/resource"
-	"github.com/est7/agentrig/internal/userresource"
+	"github.com/loaful/agentrig/internal/atomicfile"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/hooks"
+	"github.com/loaful/agentrig/internal/mcp"
+	"github.com/loaful/agentrig/internal/projection"
+	"github.com/loaful/agentrig/internal/resource"
+	"github.com/loaful/agentrig/internal/userresource"
 )
 
 type testFixture struct {

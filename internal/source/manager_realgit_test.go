@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // gitRunner skips the test when git is unavailable and returns a helper that

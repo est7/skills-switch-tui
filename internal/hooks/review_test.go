@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // The tests in this file pin round 1 review findings S1-S7 on the S1 audit.
