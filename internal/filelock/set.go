@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/loaful/agentrig/internal/atomicfile"
 )
 
 // WithExclusive serializes a read-modify-write transaction across processes.

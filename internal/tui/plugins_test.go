@@ -10,14 +10,14 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/hooks"
-	"github.com/est7/agentrig/internal/i18n"
-	"github.com/est7/agentrig/internal/mcp"
-	"github.com/est7/agentrig/internal/plugin"
-	"github.com/est7/agentrig/internal/projection"
-	"github.com/est7/agentrig/internal/userresource"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/hooks"
+	"github.com/loaful/agentrig/internal/i18n"
+	"github.com/loaful/agentrig/internal/mcp"
+	"github.com/loaful/agentrig/internal/plugin"
+	"github.com/loaful/agentrig/internal/projection"
+	"github.com/loaful/agentrig/internal/userresource"
 )
 
 func writePluginFixtureFile(t *testing.T, path, content string) {

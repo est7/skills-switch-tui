@@ -7,9 +7,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/agentrig/internal/atomicfile"
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/filelock"
+	"github.com/loaful/agentrig/internal/atomicfile"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/filelock"
 )
 
 // BundleState is a bundle's projection state on one client (spec §8).

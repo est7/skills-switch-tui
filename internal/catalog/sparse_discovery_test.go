@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // Discovery resolves every plugin a marketplace declares, including plugins that

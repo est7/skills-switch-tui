@@ -8,15 +8,15 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/hooks"
-	"github.com/est7/agentrig/internal/mcp"
-	"github.com/est7/agentrig/internal/plugin"
-	"github.com/est7/agentrig/internal/projection"
-	"github.com/est7/agentrig/internal/resource"
-	"github.com/est7/agentrig/internal/systemprompt"
-	"github.com/est7/agentrig/internal/userresource"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/hooks"
+	"github.com/loaful/agentrig/internal/mcp"
+	"github.com/loaful/agentrig/internal/plugin"
+	"github.com/loaful/agentrig/internal/projection"
+	"github.com/loaful/agentrig/internal/resource"
+	"github.com/loaful/agentrig/internal/systemprompt"
+	"github.com/loaful/agentrig/internal/userresource"
 )
 
 // ErrNotFound is returned when a query matches no catalog resource and no

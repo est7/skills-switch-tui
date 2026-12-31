@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/loaful/agentrig/internal/atomicfile"
 )
 
 // ConflictError is returned when `rig skill install` refuses to overwrite a

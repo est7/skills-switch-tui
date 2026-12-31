@@ -14,7 +14,7 @@ import (
 	"unicode"
 
 	"github.com/BurntSushi/toml"
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // codexConfig is the part of a Codex config.toml that declares or switches

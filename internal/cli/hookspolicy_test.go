@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/hooks"
+	"github.com/loaful/agentrig/internal/hooks"
 )
 
 func TestHooksPolicyShowSetUnsetHumanAndJSON(t *testing.T) {

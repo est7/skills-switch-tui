@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/resolve"
+	"github.com/loaful/agentrig/internal/resolve"
 )
 
 func TestResolveCLIPathIDNameAmbiguousAndNotFoundExitFour(t *testing.T) {

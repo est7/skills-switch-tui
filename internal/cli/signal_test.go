@@ -21,7 +21,7 @@ import (
 //  2. SIGINT and SIGTERM during a running command exit 130 and 143 (S2-5).
 func TestSourceGitAuthSanitizationAndSignalExitCodes(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "rig")
-	build := exec.Command("go", "build", "-o", binary, "github.com/est7/agentrig/cmd/rig")
+	build := exec.Command("go", "build", "-o", binary, "github.com/loaful/agentrig/cmd/rig")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build rig: %v\n%s", err, out)
 	}

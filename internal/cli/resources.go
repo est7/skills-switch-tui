@@ -7,10 +7,10 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/i18n"
-	"github.com/est7/agentrig/internal/mcp"
-	"github.com/est7/agentrig/internal/systemprompt"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/i18n"
+	"github.com/loaful/agentrig/internal/mcp"
+	"github.com/loaful/agentrig/internal/systemprompt"
 	"github.com/spf13/cobra"
 )
 

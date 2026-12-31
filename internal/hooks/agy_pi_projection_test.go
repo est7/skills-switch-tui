@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 type fourClientFixture struct {

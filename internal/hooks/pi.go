@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // piSettings is the part of a Pi settings.json that decides which

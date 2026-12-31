@@ -7,14 +7,14 @@ import (
 	"os"
 	"strings"
 
-	"github.com/est7/agentrig/internal/guide"
-	"github.com/est7/agentrig/internal/hooks"
-	"github.com/est7/agentrig/internal/mcp"
-	"github.com/est7/agentrig/internal/project"
-	"github.com/est7/agentrig/internal/projection"
-	"github.com/est7/agentrig/internal/source"
-	"github.com/est7/agentrig/internal/systemprompt"
-	"github.com/est7/agentrig/internal/userresource"
+	"github.com/loaful/agentrig/internal/guide"
+	"github.com/loaful/agentrig/internal/hooks"
+	"github.com/loaful/agentrig/internal/mcp"
+	"github.com/loaful/agentrig/internal/project"
+	"github.com/loaful/agentrig/internal/projection"
+	"github.com/loaful/agentrig/internal/source"
+	"github.com/loaful/agentrig/internal/systemprompt"
+	"github.com/loaful/agentrig/internal/userresource"
 	"github.com/spf13/cobra"
 )
 

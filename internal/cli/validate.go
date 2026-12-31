@@ -9,7 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/est7/agentrig/internal/source"
+	"github.com/loaful/agentrig/internal/source"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )

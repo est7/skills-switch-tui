@@ -34,7 +34,7 @@ test:
 	scripts/test.sh -race ./...
 
 # dist builds what a release publishes, with goreleaser v2.17.0 on PATH:
-# make dist VERSION=vX.Y.Z. The tag need not exist. est7/homebrew-tap reads
+# make dist VERSION=vX.Y.Z. The tag need not exist. loaful/homebrew-tap reads
 # checksums.txt, which says the same as SHA256SUMS.
 dist:
 	@test -n "$(VERSION)" || { echo "usage: make dist VERSION=vX.Y.Z" >&2; exit 2; }

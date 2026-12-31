@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // childScript is every runner test's bundle handler. Each mode is one

@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/est7/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/catalog"
 )
 
 const (

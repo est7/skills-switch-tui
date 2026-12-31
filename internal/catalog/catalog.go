@@ -14,10 +14,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/client"
 	"gopkg.in/yaml.v3"
 
-	"github.com/est7/agentrig/internal/filelock"
+	"github.com/loaful/agentrig/internal/filelock"
 )
 
 type Client = client.ID

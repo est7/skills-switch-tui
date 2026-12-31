@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/guide"
+	"github.com/loaful/agentrig/internal/guide"
 )
 
 func TestSkillOutputFitsSizeBounds(t *testing.T) {

@@ -8,11 +8,11 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/i18n"
-	"github.com/est7/agentrig/internal/project"
-	"github.com/est7/agentrig/internal/projection"
-	"github.com/est7/agentrig/internal/source"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/i18n"
+	"github.com/loaful/agentrig/internal/project"
+	"github.com/loaful/agentrig/internal/projection"
+	"github.com/loaful/agentrig/internal/source"
 	"github.com/spf13/cobra"
 )
 

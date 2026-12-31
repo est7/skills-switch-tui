@@ -8,12 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/client"
-	"github.com/est7/agentrig/internal/mcp"
-	"github.com/est7/agentrig/internal/resource"
-	"github.com/est7/agentrig/internal/source"
-	"github.com/est7/agentrig/internal/userresource"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/mcp"
+	"github.com/loaful/agentrig/internal/resource"
+	"github.com/loaful/agentrig/internal/source"
+	"github.com/loaful/agentrig/internal/userresource"
 )
 
 type Manager struct {

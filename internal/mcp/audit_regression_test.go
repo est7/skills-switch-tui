@@ -12,8 +12,8 @@ import (
 	"testing"
 
 	burnttoml "github.com/BurntSushi/toml"
-	"github.com/est7/agentrig/internal/atomicfile"
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/atomicfile"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // B1: parent-symlink alias (<project>/.codex -> ~/.codex) must deduplicate to

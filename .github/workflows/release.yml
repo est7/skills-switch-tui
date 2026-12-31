@@ -1,5 +1,5 @@
 # Publishes the files that the highest release candidate built and tested.
-# Nothing is rebuilt here. est7/homebrew-tap finds the release by itself, once
+# Nothing is rebuilt here. loaful/homebrew-tap finds the release by itself, once
 # an hour.
 name: release
 

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/agentrig/internal/catalog"
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/catalog"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 func setupCopyTestCatalog(t *testing.T, skills ...string) (skillsRoot, projectRoot, userHome string, loaded catalog.Catalog, manager Manager) {

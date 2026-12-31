@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/est7/agentrig/internal/client"
+	"github.com/loaful/agentrig/internal/client"
 )
 
 // The native contract of each (adapter, event) pair the runner speaks for:
