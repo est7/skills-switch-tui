@@ -32,6 +32,7 @@ rig [flags]
 * [rig prompts](rig_prompts.md)	 - Manage user-global system prompt files
 * [rig resolve](rig_resolve.md)	 - Resolve a skill, resource ID, short name, or filesystem path to its authoritative source
 * [rig schema](rig_schema.md)	 - Print offline machine-readable CLI schema and error exit-code map
+* [rig skill](rig_skill.md)	 - Read and install the embedded AgentRig operator skill
 * [rig skills](rig_skills.md)	 - List, adopt, show, enable, disable, create, or delete catalog skills
 * [rig sources](rig_sources.md)	 - Manage catalog source repositories
 * [rig status](rig_status.md)	 - Summarize project projection state by client

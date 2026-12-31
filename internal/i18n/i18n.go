@@ -112,6 +112,13 @@ const (
 	VersionFlag                    Key = "version_flag"
 	SchemaShort                    Key = "schema_short"
 	ResolveShort                   Key = "resolve_short"
+	SkillGuideCommandShort         Key = "skill_guide_command_short"
+	SkillGuideListShort            Key = "skill_guide_list_short"
+	SkillGuideShowShort            Key = "skill_guide_show_short"
+	SkillGuideInstallShort         Key = "skill_guide_install_short"
+	SkillGuideTextFlag             Key = "skill_guide_text_flag"
+	SkillGuideDirFlag              Key = "skill_guide_dir_flag"
+	SkillGuideDryRunFlag           Key = "skill_guide_dry_run_flag"
 	ListShort                      Key = "list_short"
 	EmitJSONFlag                   Key = "emit_json_flag"
 	SkillHeader                    Key = "skill_header"
@@ -557,6 +564,13 @@ var messages = map[Language]map[Key]string{
 		VersionFlag:                    "print version information",
 		SchemaShort:                    "Print offline machine-readable CLI schema and error exit-code map",
 		ResolveShort:                   "Resolve a skill, resource ID, short name, or filesystem path to its authoritative source",
+		SkillGuideCommandShort:         "Read and install the embedded AgentRig operator skill",
+		SkillGuideListShort:            "List embedded guide topics shipped inside the rig binary",
+		SkillGuideShowShort:            "Print one embedded guide topic as markdown (or the topic index without a topic)",
+		SkillGuideInstallShort:         "Install the thin rig SKILL.md stub to <dir>/rig/SKILL.md",
+		SkillGuideTextFlag:             "emit raw markdown",
+		SkillGuideDirFlag:              "skills directory (default ~/.agents/resources/skills/local/shared when it exists, else ~/.agents/skills)",
+		SkillGuideDryRunFlag:           "preview what would be written without touching disk",
 		ListShort:                      "List catalog skills and projection state",
 		EmitJSONFlag:                   "emit JSON",
 		SkillHeader:                    "SKILL",
@@ -996,6 +1010,13 @@ var messages = map[Language]map[Key]string{
 		VersionFlag:                    "输出版本信息",
 		SchemaShort:                    "离线输出机器可读的 CLI schema 与错误退出码表",
 		ResolveShort:                   "将 Skill、资源 ID、短名称或文件路径解析到其权威源路径与归属",
+		SkillGuideCommandShort:         "阅读并安装内嵌在二进制中的 AgentRig 操作 Skill",
+		SkillGuideListShort:            "列出 rig 二进制内嵌的指南主题",
+		SkillGuideShowShort:            "以 Markdown 输出指定内嵌指南主题（省略主题时输出目录索引）",
+		SkillGuideInstallShort:         "将精简的 rig SKILL.md 存根安装到 <dir>/rig/SKILL.md",
+		SkillGuideTextFlag:             "输出原始 Markdown 文本",
+		SkillGuideDirFlag:              "Skill 安装目录（存在 ~/.agents/resources/skills/local/shared 时默认写入该目录，否则为 ~/.agents/skills）",
+		SkillGuideDryRunFlag:           "仅预览将执行的操作，不写入磁盘",
 		ListShort:                      "列出目录 Skills 及投影状态",
 		EmitJSONFlag:                   "输出 JSON",
 		SkillHeader:                    "SKILL",

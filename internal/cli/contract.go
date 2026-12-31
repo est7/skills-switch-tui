@@ -83,6 +83,38 @@ var commandSpecs = map[string]CommandContract{
 			"rig resolve local-shared/core/alpha",
 		},
 	},
+	"skill list": {
+		Mutating:         false,
+		Idempotent:       true,
+		List:             true,
+		ConfirmationTier: TierNone,
+		Guardrails:       []string{"offline and zero-config; reads topics embedded inside the rig binary"},
+		Examples:         []string{"rig skill list", "rig skill list --text"},
+	},
+	"skill show": {
+		Mutating:         false,
+		Idempotent:       true,
+		ConfirmationTier: TierNone,
+		Args: []ArgContract{
+			{Name: "topic", Kind: KindID, Required: false, Help: "embedded guide topic name (omit for topic index)"},
+		},
+		Guardrails: []string{"offline and zero-config; exits 4 (not_found) for unknown topics"},
+		Examples:   []string{"rig skill show --text", "rig skill show resolve --text"},
+	},
+	"skill install": {
+		Mutating:         true,
+		Idempotent:       true,
+		SupportsDryRun:   true,
+		ConfirmationTier: TierUndoable,
+		FlagKinds: map[string]InputKind{
+			"dir": KindPath,
+		},
+		Guardrails: []string{
+			"writes only <dir>/rig/SKILL.md atomically; defaults to ~/.agents/resources/skills/local/shared when present else ~/.agents/skills",
+			"refuses to overwrite a foreign SKILL.md without metadata.rig-stub (exit 5 conflict)",
+		},
+		Examples: []string{"rig skill install --dry-run", "rig skill install --dir ~/.agents/resources/skills/local/shared"},
+	},
 	"status": {
 		Mutating:         false,
 		Idempotent:       true,

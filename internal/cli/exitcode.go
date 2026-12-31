@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/est7/agentrig/internal/guide"
 	"github.com/est7/agentrig/internal/hooks"
 	"github.com/est7/agentrig/internal/mcp"
 	"github.com/est7/agentrig/internal/project"
@@ -247,6 +248,12 @@ func classifyError(err error, cmd *cobra.Command) *CLIError {
 	var hooksConflict *hooks.ConflictError
 	var mcpConflict *mcp.ConflictError
 	var promptConflict *systemprompt.ConflictError
+	var guideConflict *guide.ConflictError
+	if errors.As(err, &guideConflict) {
+		return conflictError("%s", source.SanitizeOutput(err.Error())).
+			WithHint("move that file aside or pass --dir to install into another skills directory").
+			WithCause(err)
+	}
 	if errors.As(err, &projConflict) ||
 		errors.As(err, &hooksConflict) ||
 		errors.As(err, &mcpConflict) ||
