@@ -6,8 +6,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
 )
 
 func TestDiscoverUnmanagedSkillsReportsOnlyRealSkillDirectoriesInStableOrder(t *testing.T) {

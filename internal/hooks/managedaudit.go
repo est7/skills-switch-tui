@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // managedCatalog is what the audit loads from the resources root, once,
@@ -277,10 +277,10 @@ func hasRunnerItems(items []Item, clientID client.ID) bool {
 	return false
 }
 
-// auditAgyConflictSlot checks a non-plugin or manifestless skills-switch-<id>
+// auditAgyConflictSlot checks a non-plugin or manifestless rig-<id>
 // entry under ~/.gemini/config/plugins against a known bundle <id> and reports
 // drift diagnostics (for example, a regular file, broken symlink, or directory
-// missing plugin.json / .skills-switch-managed.json).
+// missing plugin.json / .rig-managed.json).
 func (a *audit) auditAgyConflictSlot(clientID client.ID, path, bundleID string) {
 	if a.options.ResourcesRoot == "" || !knownBundle(a.options.ResourcesRoot, bundleID) {
 		return
@@ -305,7 +305,7 @@ func (a *audit) auditAgyConflictSlot(clientID client.ID, path, bundleID string) 
 	}
 }
 
-// auditPiManagedSlots scans ~/.pi/agent/extensions for skills-switch-*.ts
+// auditPiManagedSlots scans ~/.pi/agent/extensions for rig-*.ts
 // candidate slots (including broken symlinks that Pi's loader skips, regular
 // files, and links retargeted outside .bundles/) and emits drift diagnostics
 // for every slot that conflicts with its bundle projection.

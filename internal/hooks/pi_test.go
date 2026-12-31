@@ -7,7 +7,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // piFixture lays out a Pi agent directory modelled on the live shapes:
@@ -172,15 +172,15 @@ func TestAuditPiMissingConfiguredPackageIsIncompleteWithSurvivingRows(t *testing
 func TestAuditPiReportsManagedExtensionLinks(t *testing.T) {
 	f := newPiFixture(t)
 	bundle := f.write(filepath.Join(f.resources, "hooks", ".bundles", "guard", "pi.ts"), "export default () => {}\n")
-	f.link(bundle, filepath.Join(f.userExt, "skills-switch-guard.ts"))
+	f.link(bundle, filepath.Join(f.userExt, "rig-guard.ts"))
 	outside := f.write(filepath.Join(f.home, "elsewhere.ts"), "export default () => {}\n")
-	f.link(outside, filepath.Join(f.userExt, "skills-switch-foreign.ts"))
+	f.link(outside, filepath.Join(f.userExt, "rig-foreign.ts"))
 	report := f.audit()
 
-	if managed := find(t, report, byPath(filepath.Join(f.userExt, "skills-switch-guard.ts")), "managed link"); managed.Owner != OwnerManaged {
+	if managed := find(t, report, byPath(filepath.Join(f.userExt, "rig-guard.ts")), "managed link"); managed.Owner != OwnerManaged {
 		t.Fatalf("managed link owner = %q", managed.Owner)
 	}
-	if foreign := find(t, report, byPath(filepath.Join(f.userExt, "skills-switch-foreign.ts")), "prefixed link outside the bundles"); foreign.Owner != OwnerExternal {
+	if foreign := find(t, report, byPath(filepath.Join(f.userExt, "rig-foreign.ts")), "prefixed link outside the bundles"); foreign.Owner != OwnerExternal {
 		t.Fatalf("foreign link owner = %q", foreign.Owner)
 	}
 }

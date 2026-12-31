@@ -27,7 +27,7 @@ go test -json -count=1 "$@" | tee "$events" | jq -r --unbuffered '
 jq -rn '
   def lines: split("\n") | map(select(test("^\\s*(=== |--- |$)") | not));
   reduce inputs as $e ({out: {}, result: {}, build: ""};
-    ($e.Package // "" | sub("^github.com/est7/skills-switch-tui/"; "")) as $package
+    ($e.Package // "" | sub("^github.com/est7/agentrig/"; "")) as $package
     | "\($package) \($e.Test // "")" as $key
     | if $e.Action == "build-output" then .build += $e.Output
       elif $e.Action == "output" then .out[$key] += $e.Output

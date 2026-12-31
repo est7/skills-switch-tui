@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // pinnedCodex is the codex-cli release the audit follows. Every hash, matcher
@@ -531,7 +531,7 @@ func codexHooksLists(t *testing.T, codex, home string, projects []string) map[st
 		_ = command.Wait()
 	})
 	for _, message := range []string{
-		`{"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "skills-switch-test", "version": "0"}}}`,
+		`{"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "rig-test", "version": "0"}}}`,
 		`{"method": "initialized"}`,
 		fmt.Sprintf(`{"id": 2, "method": "hooks/list", "params": {"cwds": %s}}`, cwds),
 	} {

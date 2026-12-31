@@ -8,10 +8,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	huh "charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/source"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/source"
 )
 
 var localSkillNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)

@@ -7,13 +7,13 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/plugin"
-	"github.com/est7/skills-switch-tui/internal/resource"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/plugin"
+	"github.com/est7/agentrig/internal/resource"
+	"github.com/est7/agentrig/internal/userresource"
 	"github.com/spf13/cobra"
 )
 
@@ -99,10 +99,9 @@ func pluginManagerFromRuntime(rt runtime) plugin.Manager {
 
 func newPluginCommand(options *rootOptions) *cobra.Command {
 	command := &cobra.Command{
-		Use:     "plugin",
-		Aliases: []string{"plugins"},
-		Short:   "Manage composite plugins across skills, MCP, hooks, and file resources",
-		Args:    cobra.NoArgs,
+		Use:   "plugins",
+		Short: "Manage composite plugins across skills, MCP, hooks, and file resources",
+		Args:  cobra.NoArgs,
 	}
 	command.AddCommand(newPluginListCommand(options))
 	command.AddCommand(newPluginShowCommand(options))

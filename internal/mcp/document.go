@@ -7,7 +7,7 @@ import (
 	"reflect"
 
 	burnttoml "github.com/BurntSushi/toml"
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 	"github.com/matthewmueller/jsonc"
 )
 

@@ -16,14 +16,14 @@ import (
 	huh "charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/projection"
-	"github.com/est7/skills-switch-tui/internal/source"
-	"github.com/est7/skills-switch-tui/internal/systemprompt"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/source"
+	"github.com/est7/agentrig/internal/systemprompt"
+	"github.com/est7/agentrig/internal/userresource"
 )
 
 func TestSourceRowToggleEnablesEveryCompatibleSkill(t *testing.T) {
@@ -1903,7 +1903,7 @@ func TestDiscoverAdoptConfirmationReloadsCatalogAndProjectionState(t *testing.T)
 	if info, err := os.Lstat(original); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		t.Fatalf("adopted .agents/skills target is not a managed copy dir: info=%v err=%v", info, err)
 	}
-	markerBytes, err := os.ReadFile(filepath.Join(original, ".skills-switch-managed.json"))
+	markerBytes, err := os.ReadFile(filepath.Join(original, ".rig-managed.json"))
 	if err != nil || !strings.Contains(string(markerBytes), filepath.Join("local", "shared", "portable")) {
 		t.Fatalf("adopted managed copy marker = %q, %v", markerBytes, err)
 	}

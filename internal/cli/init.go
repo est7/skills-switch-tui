@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/est7/skills-switch-tui/internal/bootstrap"
-	"github.com/est7/skills-switch-tui/internal/i18n"
+	"github.com/est7/agentrig/internal/bootstrap"
+	"github.com/est7/agentrig/internal/i18n"
 	"github.com/spf13/cobra"
 )
 
@@ -13,7 +13,7 @@ func newInitCommand(options *rootOptions) *cobra.Command {
 	var outputJSON bool
 	command := &cobra.Command{
 		Use:   "init",
-		Short: "Initialize agent resources and the bundled operator Skill",
+		Short: "Initialize agent resources directory layout",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
 			resourcesRoot, err := resolveResourcesRoot(options.resourcesRoot)
@@ -34,10 +34,10 @@ func newInitCommand(options *rootOptions) *cobra.Command {
 				return err
 			}
 			key := i18n.ResourcesAlreadyReady
-			if result.SourceAdded {
+			if result.Created {
 				key = i18n.InitializedResources
 			}
-			fmt.Fprint(command.OutOrStdout(), translator.Text(key, result.ResourcesRoot, result.SkillID))
+			fmt.Fprint(command.OutOrStdout(), translator.Text(key, result.ResourcesRoot))
 			return nil
 		},
 	}

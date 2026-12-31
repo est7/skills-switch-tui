@@ -80,7 +80,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - run: go build ./cmd/skills-switch
+      - run: go build ./cmd/rig
       - run: scripts/test.sh -race ./internal/filelock/...
 
   # Runs beside the suite, so the files can be tried early.

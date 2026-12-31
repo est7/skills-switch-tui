@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
 )
 
 type hooksCLIFixture struct {
@@ -40,13 +40,13 @@ func newHooksCLIFixture(t *testing.T) hooksCLIFixture {
 			t.Fatal(err)
 		}
 	}
-	f.program = filepath.Join(f.binDir, "skills-switch")
+	f.program = filepath.Join(f.binDir, "rig")
 	if err := os.WriteFile(f.program, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", f.home)
-	t.Setenv("SKILLS_SWITCH_RESOURCES", "")
-	t.Setenv("SKILLS_SWITCH_LANG", "en")
+	t.Setenv("RIG_RESOURCES", "")
+	t.Setenv("RIG_LANG", "en")
 	t.Setenv("PATH", f.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	f.base = []string{"--resources", f.resources}
@@ -80,7 +80,7 @@ fragments:
   "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./guard.sh --strict"}]}],
   "SessionEnd": [{"hooks": [{"type": "command", "command": "./notify.sh"}]}]
 }}`)
-	writeTestFile(t, filepath.Join(guardDir, "agy", "plugin.json"), `{"name": "skills-switch-guard", "version": "1.0.0"}`)
+	writeTestFile(t, filepath.Join(guardDir, "agy", "plugin.json"), `{"name": "rig-guard", "version": "1.0.0"}`)
 	writeTestFile(t, filepath.Join(guardDir, "agy", "hooks.json"), `{
   "guard": {
     "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./guard.sh --strict", "timeout": 20}]}],
@@ -116,12 +116,12 @@ func writeTestFile(t *testing.T, path, content string) {
 }
 
 func TestHooksBundleListHumanAndJSON(t *testing.T) {
-	t.Run("empty uninitialized resources root without skills-switch on PATH", func(t *testing.T) {
+	t.Run("empty uninitialized resources root without rig on PATH", func(t *testing.T) {
 		home := t.TempDir()
 		resources := filepath.Join(t.TempDir(), "fresh-resources")
 		t.Setenv("HOME", home)
 		t.Setenv("PATH", t.TempDir())
-		t.Setenv("SKILLS_SWITCH_LANG", "en")
+		t.Setenv("RIG_LANG", "en")
 
 		stdout, stderr, err := runSplit(t, "--resources", resources, "hooks", "bundle", "list", "--json")
 		if err != nil || stderr != "" {
@@ -146,7 +146,7 @@ func TestHooksBundleListHumanAndJSON(t *testing.T) {
 
 	t.Run("populated catalog shows all states in human and JSON", func(t *testing.T) {
 		f := newHooksCLIFixture(t)
-		// Also verify list still works when PATH has no skills-switch.
+		// Also verify list still works when PATH has no rig.
 		t.Setenv("PATH", t.TempDir())
 
 		stdout, stderr, err := runSplit(t, append(f.base, "hooks", "bundle", "list", "--json")...)
@@ -208,10 +208,10 @@ func TestHooksBundleEnableDisableAllAndSelectedClients(t *testing.T) {
 	if len(enabled.Operations) != 4 {
 		t.Fatalf("operations = %+v, want 4", enabled.Operations)
 	}
-	if _, err := os.Stat(filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-guard", "hooks.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(f.home, ".gemini", "config", "plugins", "rig-guard", "hooks.json")); err != nil {
 		t.Fatalf("agy generated plugin missing: %v", err)
 	}
-	if _, err := os.Readlink(filepath.Join(f.home, ".pi", "agent", "extensions", "skills-switch-guard.ts")); err != nil {
+	if _, err := os.Readlink(filepath.Join(f.home, ".pi", "agent", "extensions", "rig-guard.ts")); err != nil {
 		t.Fatalf("pi extension link missing: %v", err)
 	}
 
@@ -510,7 +510,7 @@ func TestHooksBundleDisableReportsCleanupWarningWhenBackupCannotBeRemoved(t *tes
 	if _, _, err := runSplit(t, append(f.base, "hooks", "bundle", "enable", "guard", "--client", "agy", "--client", "codex")...); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
-	agyDir := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-guard")
+	agyDir := filepath.Join(f.home, ".gemini", "config", "plugins", "rig-guard")
 	hooksPath := filepath.Join(agyDir, "hooks.json")
 	if out, err := exec.Command("chflags", "uchg", hooksPath).CombinedOutput(); err != nil {
 		t.Skipf("chflags uchg unavailable in this environment: %v (%s)", err, out)
@@ -535,7 +535,7 @@ func TestHooksBundleDisableReportsCleanupWarningWhenBackupCannotBeRemoved(t *tes
 	if got.Action != "disable" || !got.Changed || len(got.Warnings) == 0 {
 		t.Fatalf("disable output = %+v, want changed=true with cleanup warning", got)
 	}
-	if !strings.Contains(got.Warnings[0], ".skills-switch-disable-guard-") {
+	if !strings.Contains(got.Warnings[0], ".rig-disable-guard-") {
 		t.Fatalf("warning %q does not name retained quarantine backup path", got.Warnings[0])
 	}
 	if _, statErr := os.Lstat(agyDir); !errors.Is(statErr, os.ErrNotExist) {
@@ -554,7 +554,7 @@ func TestHooksBundleDisableReportsCleanupWarningWhenBackupCannotBeRemoved(t *tes
 	}
 	var sawLeftover bool
 	for _, d := range report.Diagnostics {
-		if d.Client == client.Agy && d.Code == "leftover-backup" && strings.Contains(d.Path, ".skills-switch-disable-guard-") {
+		if d.Client == client.Agy && d.Code == "leftover-backup" && strings.Contains(d.Path, ".rig-disable-guard-") {
 			sawLeftover = true
 		}
 	}
@@ -576,7 +576,7 @@ func TestHooksBundleDisableReportsCleanupWarningWhenBackupCannotBeRemoved(t *tes
 	if !strings.Contains(humanOut, "Disabled guard for agy") {
 		t.Fatalf("human stdout = %q, want disabled confirmation", humanOut)
 	}
-	if !strings.Contains(humanErrOut, "Warning:") || !strings.Contains(humanErrOut, ".skills-switch-disable-guard-") {
+	if !strings.Contains(humanErrOut, "Warning:") || !strings.Contains(humanErrOut, ".rig-disable-guard-") {
 		t.Fatalf("human stderr = %q, want cleanup warning with quarantine path", humanErrOut)
 	}
 }

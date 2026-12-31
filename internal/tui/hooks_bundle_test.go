@@ -12,12 +12,12 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/projection"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/userresource"
 )
 
 type hooksTUIFixture struct {
@@ -43,7 +43,7 @@ func newHooksTUIFixture(t *testing.T) hooksTUIFixture {
 		resources:   filepath.Join(root, "resources"),
 		projectRoot: filepath.Join(root, "project"),
 		userHome:    filepath.Join(root, "home"),
-		program:     filepath.Join(root, "bin", "skills-switch"),
+		program:     filepath.Join(root, "bin", "rig"),
 	}
 	f.claudePath = filepath.Join(f.userHome, ".claude", "settings.json")
 	f.codexPath = filepath.Join(f.userHome, ".codex", "hooks.json")
@@ -93,7 +93,7 @@ fragments:
   "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./guard.sh --strict", "statusMessage": "Guarding"}]}],
   "SessionEnd": [{"hooks": [{"type": "command", "command": "./notify.sh"}]}]
 }}`, 0o644)
-	writeTUITestFile(t, filepath.Join(guardDir, "agy", "plugin.json"), `{"name": "skills-switch-guard", "version": "1.0.0"}`, 0o644)
+	writeTUITestFile(t, filepath.Join(guardDir, "agy", "plugin.json"), `{"name": "rig-guard", "version": "1.0.0"}`, 0o644)
 	writeTUITestFile(t, filepath.Join(guardDir, "agy", "hooks.json"), `{
   "guard": {
     "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./guard.sh --strict", "timeout": 20}]}],
@@ -272,10 +272,10 @@ func TestHooksBundleTabScopeToggleAndFourClientApply(t *testing.T) {
 	if !strings.Contains(string(claudeData), wantClaudeCmd) || !strings.Contains(string(claudeData), "/usr/local/bin/lint") {
 		t.Fatalf("Claude settings.json missing managed runner or dropped existing hook:\n%s", claudeData)
 	}
-	if _, err := os.Stat(filepath.Join(f.agyRoot, "skills-switch-guard", ".skills-switch-managed.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(f.agyRoot, "rig-guard", ".rig-managed.json")); err != nil {
 		t.Fatalf("agy generated plugin dir missing marker: %v", err)
 	}
-	if _, err := os.Readlink(filepath.Join(f.piRoot, "skills-switch-guard.ts")); err != nil {
+	if _, err := os.Readlink(filepath.Join(f.piRoot, "rig-guard.ts")); err != nil {
 		t.Fatalf("Pi extension link missing: %v", err)
 	}
 
@@ -302,10 +302,10 @@ func TestHooksBundleTabScopeToggleAndFourClientApply(t *testing.T) {
 			t.Fatalf("after disable, BundleManager.State(guard, %s) = (%q, %v), want disabled", clientID, state, stateErr)
 		}
 	}
-	if _, err := os.Lstat(filepath.Join(f.agyRoot, "skills-switch-guard")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(f.agyRoot, "rig-guard")); !os.IsNotExist(err) {
 		t.Fatalf("agy plugin dir still exists after disable: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(f.piRoot, "skills-switch-guard.ts")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(f.piRoot, "rig-guard.ts")); !os.IsNotExist(err) {
 		t.Fatalf("Pi extension link still exists after disable: %v", err)
 	}
 
@@ -411,10 +411,10 @@ func TestHooksBundleTabConflictRefusalAndErrorPanel(t *testing.T) {
 	if got, err := os.ReadFile(f.codexPath); err != nil || !bytes.Equal(got, codexBefore) {
 		t.Fatalf("Codex hooks.json changed on refused all-client conflict")
 	}
-	if _, err := os.Lstat(filepath.Join(f.agyRoot, "skills-switch-guard")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(f.agyRoot, "rig-guard")); !os.IsNotExist(err) {
 		t.Fatalf("agy plugin created despite conflict: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(f.piRoot, "skills-switch-guard.ts")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(f.piRoot, "rig-guard.ts")); !os.IsNotExist(err) {
 		t.Fatalf("Pi symlink created despite conflict: %v", err)
 	}
 }
@@ -529,7 +529,7 @@ func TestHooksBundleTabLanguageToggleEnZh(t *testing.T) {
 }
 
 // TestHooksBundleTabInspectsWithoutPathAndFailsClosedOnMutate verifies that
-// when RunnerProgram is not overridden and skills-switch is absent from PATH,
+// when RunnerProgram is not overridden and rig is absent from PATH,
 // read-only inspection still works while Space fails cleanly without mutating.
 func TestHooksBundleTabInspectsWithoutPathAndFailsClosedOnMutate(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -551,7 +551,7 @@ func TestHooksBundleTabInspectsWithoutPathAndFailsClosedOnMutate(t *testing.T) {
 	model = sendKey(model, tea.KeyPressMsg{Code: 'j', Text: "j"}) // guard
 	model = sendKey(model, tea.KeyPressMsg{Code: tea.KeySpace})
 	if model.err == nil {
-		t.Fatal("mutating without skills-switch on PATH succeeded, want error")
+		t.Fatal("mutating without rig on PATH succeeded, want error")
 	}
 	if got, err := os.ReadFile(f.codexPath); err != nil || !bytes.Equal(got, codexBefore) {
 		t.Fatal("Codex hooks.json changed despite missing runner program")
@@ -615,10 +615,10 @@ func TestHooksBundleTabAllClientsRefusesStaleCachedEnabledCodexDrift(t *testing.
 	if got, err := os.ReadFile(f.claudePath); err != nil || !bytes.Equal(got, claudeBefore) {
 		t.Fatal("Claude settings changed despite drifted Codex conflict")
 	}
-	if _, err := os.Lstat(filepath.Join(f.agyRoot, "skills-switch-guard")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(f.agyRoot, "rig-guard")); !os.IsNotExist(err) {
 		t.Fatalf("agy plugin created despite drifted Codex conflict: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(f.piRoot, "skills-switch-guard.ts")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(f.piRoot, "rig-guard.ts")); !os.IsNotExist(err) {
 		t.Fatalf("Pi extension link created despite drifted Codex conflict: %v", err)
 	}
 	if state, err := model.hookBundleState("guard", client.Codex); err != nil || state != hooks.BundleConflict {

@@ -146,7 +146,7 @@ clients:
 	legacy := `version: 1
 clients:
   claude-code-fiction-ai:
-    userPromptDir: .cache/skills-switch/system-prompts/claude-code-fiction-ai
+    userPromptDir: .rig/system-prompts/claude-code-fiction-ai
     userPromptMode: tree
 `
 	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {

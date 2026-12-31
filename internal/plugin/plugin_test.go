@@ -10,14 +10,14 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/projection"
-	"github.com/est7/skills-switch-tui/internal/resource"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/resource"
+	"github.com/est7/agentrig/internal/userresource"
 )
 
 type testFixture struct {
@@ -47,7 +47,7 @@ func newTestFixture(t *testing.T) *testFixture {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
 	}
-	runnerPath := filepath.Join(binDir, "skills-switch")
+	runnerPath := filepath.Join(binDir, "rig")
 	if err := os.WriteFile(runnerPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("write fake runner: %v", err)
 	}
@@ -659,10 +659,10 @@ resources:
 	// Spot-check real projected artifacts across all 4 clients:
 	assertExists(t, filepath.Join(f.home, ".claude", "skills", "rtk"))
 	assertExists(t, filepath.Join(f.home, ".pi", "agent", "skills", "rtk"))
-	assertExists(t, filepath.Join(f.project, ".agents", "skills", "review", ".skills-switch-managed.json")) // Agy managed copy
+	assertExists(t, filepath.Join(f.project, ".agents", "skills", "review", ".rig-managed.json")) // Agy managed copy
 	assertExists(t, filepath.Join(f.project, ".pi", "skills", "review"))
-	assertExists(t, filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-guard", "hooks.json"))
-	assertExists(t, filepath.Join(f.home, ".pi", "agent", "extensions", "skills-switch-guard.ts"))
+	assertExists(t, filepath.Join(f.home, ".gemini", "config", "plugins", "rig-guard", "hooks.json"))
+	assertExists(t, filepath.Join(f.home, ".pi", "agent", "extensions", "rig-guard.ts"))
 	assertExists(t, filepath.Join(f.home, ".pi", "agent", "mcp.json"))
 	assertExists(t, filepath.Join(f.project, ".pi", "mcp.json"))
 	assertExists(t, filepath.Join(f.home, ".pi", "agent", "prompts", "global-cmd.md"))
@@ -912,7 +912,7 @@ resources:
     - guard
     - claude-guard
 `)
-	rogueDir := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-claude-guard")
+	rogueDir := filepath.Join(f.home, ".gemini", "config", "plugins", "rig-claude-guard")
 	f.writeFile(filepath.Join(rogueDir, "plugin.json"), "{}\n", 0o644)
 
 	mgr := f.manager()
@@ -965,7 +965,7 @@ resources:
 	mgr := f.managerWith(func(c *Config) {
 		c.RunnerProgram = func() (string, error) {
 			called = true
-			return "", errors.New("skills-switch not on PATH")
+			return "", errors.New("rig not on PATH")
 		}
 	})
 
@@ -1491,7 +1491,7 @@ resources:
     - guard
 `)
 	mgr := f.manager()
-	lockDir := filepath.Join(tmpDir, "skills-switch-locks")
+	lockDir := filepath.Join(tmpDir, "rig-locks")
 
 	res, err := mgr.Apply(ApplyRequest{
 		PluginID: "dry-lock-check",
@@ -1681,7 +1681,7 @@ resources:
   hookBundles:
     - claude-guard
 `)
-	rogueDir := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-claude-guard")
+	rogueDir := filepath.Join(f.home, ".gemini", "config", "plugins", "rig-claude-guard")
 	f.writeFile(filepath.Join(rogueDir, "plugin.json"), "{}\n", 0o644)
 
 	mgr := f.manager()
@@ -1848,7 +1848,7 @@ resources:
   hookBundles:
     - claude-guard
 `)
-	rogueDir := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-claude-guard")
+	rogueDir := filepath.Join(f.home, ".gemini", "config", "plugins", "rig-claude-guard")
 	f.writeFile(filepath.Join(rogueDir, "plugin.json"), "{}\n", 0o644)
 
 	mgr := f.manager()
@@ -2402,7 +2402,7 @@ resources:
 
 	t.Run("pi-extension hook bundle slot collision with userresource rejected in preflight", func(t *testing.T) {
 		f := newTestFixture(t)
-		f.writeFile(filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "skills-switch-guard.ts"), "export default {}\n", 0o644)
+		f.writeFile(filepath.Join(f.layout.UserResourceRoot("commands"), "shared", "rig-guard.ts"), "export default {}\n", 0o644)
 		registry, err := client.NewRegistry(map[client.ID]client.Definition{
 			client.Pi: {
 				UserHooksTarget:  ".pi/agent/extensions",
@@ -2424,7 +2424,7 @@ resources:
   hookBundles:
     - guard
   commands:
-    - id: shared/skills-switch-guard.ts
+    - id: shared/rig-guard.ts
       scope: global
 `)
 
@@ -2466,7 +2466,7 @@ resources:
 				UserHooksAdapter: client.UserHooksAgyPluginDir,
 			},
 			"custom": {
-				UserCommandsDir: ".gemini/config/plugins/skills-switch-guard",
+				UserCommandsDir: ".gemini/config/plugins/rig-guard",
 			},
 		})
 		if err != nil {
@@ -2556,7 +2556,7 @@ resources:
 		if err != nil || !res.Changed {
 			t.Fatalf("apply shared pi-extension err=%v res=%+v", err, res)
 		}
-		assertExists(t, filepath.Join(realExt, "skills-switch-guard.ts"))
+		assertExists(t, filepath.Join(realExt, "rig-guard.ts"))
 	})
 }
 

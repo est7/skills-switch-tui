@@ -9,15 +9,15 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/plugin"
-	"github.com/est7/skills-switch-tui/internal/projection"
-	"github.com/est7/skills-switch-tui/internal/systemprompt"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/plugin"
+	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/systemprompt"
+	"github.com/est7/agentrig/internal/userresource"
 )
 
 const (
@@ -53,7 +53,7 @@ func (m Model) View() tea.View {
 	view.BackgroundColor = m.styles.canvas
 	view.ForegroundColor = m.styles.title.GetForeground()
 	view.AltScreen = true
-	view.WindowTitle = "skills-switch · " + filepath.Base(m.project)
+	view.WindowTitle = "rig · " + filepath.Base(m.project)
 	return view
 }
 
@@ -64,7 +64,7 @@ func (m Model) renderHeader() string {
 		scopeLabel = i18n.UserLabel
 		scopePath = m.userHome
 	}
-	brand := m.styles.brandMark.Render("◆") + " " + m.styles.title.Render("skills-switch")
+	brand := m.styles.brandMark.Render("◆") + " " + m.styles.title.Render("AgentRig")
 	if m.contentWidth() >= 72 {
 		brand += "  " + m.styles.subtitle.Render(m.translator.Text(i18n.ProductSubtitle))
 	}

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
 )
 
 func setupCopyTestCatalog(t *testing.T, skills ...string) (skillsRoot, projectRoot, userHome string, loaded catalog.Catalog, manager Manager) {
@@ -601,7 +601,7 @@ func TestTransactionMidExecutionRollbackRestoresStashAndRetargetTag(t *testing.T
 		}
 		foundStash := false
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".skills-switch-stash-") {
+			if strings.HasPrefix(entry.Name(), ".rig-stash-") {
 				foundStash = true
 				break
 			}
@@ -698,7 +698,7 @@ func TestManagedCopySymlinkValidationAndMarkerDirSafety(t *testing.T) {
 		if err := os.Symlink("docs/guide.md", filepath.Join(skillDir, "via-dir.md")); err != nil {
 			t.Fatal(err)
 		}
-		// A directory named .skills-switch-managed.json in source must be skipped with filepath.SkipDir.
+		// A directory named .rig-managed.json in source must be skipped with filepath.SkipDir.
 		markerNamedDir := filepath.Join(skillDir, managedCopyMarkerFile)
 		if err := os.MkdirAll(markerNamedDir, 0o755); err != nil {
 			t.Fatal(err)

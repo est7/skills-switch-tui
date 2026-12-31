@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
+	"github.com/est7/agentrig/internal/atomicfile"
 )
 
 func verifyTargetCanonical(path, expectedCanonical, expectedResolved string) (string, error) {

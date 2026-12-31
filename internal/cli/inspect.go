@@ -9,16 +9,16 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/projection"
-	"github.com/est7/skills-switch-tui/internal/systemprompt"
-	"github.com/est7/skills-switch-tui/internal/tui"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/systemprompt"
+	"github.com/est7/agentrig/internal/tui"
+	"github.com/est7/agentrig/internal/userresource"
 	"github.com/spf13/cobra"
 )
 
@@ -446,14 +446,14 @@ func buildDoctor(runtime runtime) (doctorOutput, error) {
 			result.Healthy = false
 			result.Issues = append(result.Issues, doctorIssue{
 				Kind: "source", Resource: source.ID, State: string(catalog.SourceCheckoutMissing), Path: source.Path,
-				Detail: "configured vendor checkout is missing; run source update " + source.ID,
+				Detail: "configured vendor checkout is missing; run sources update " + source.ID,
 			})
 		}
 		if source.IsDiscoveryFailed() {
 			result.Healthy = false
 			result.Issues = append(result.Issues, doctorIssue{
 				Kind: "source", Resource: source.ID, State: string(catalog.SourceDiscoveryFailed), Path: source.Path,
-				Detail: source.AvailabilityDetail + "; its skills stay out of the catalog until this is fixed, or run source remove " + source.ID,
+				Detail: source.AvailabilityDetail + "; its skills stay out of the catalog until this is fixed, or run sources remove " + source.ID,
 			})
 		}
 		for _, skill := range source.Skills {

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 func TestScaffoldLocalSkillProducesADiscoverableSkill(t *testing.T) {

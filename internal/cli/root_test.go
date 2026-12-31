@@ -8,14 +8,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/systemprompt"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/systemprompt"
+	"github.com/est7/agentrig/internal/userresource"
 )
 
 func TestDefaultResourcesRootUsesResourceFirstHierarchy(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SKILLS_SWITCH_RESOURCES", "")
+	t.Setenv("RIG_RESOURCES", "")
 
 	got, err := resolveResourcesRoot("")
 	if err != nil {
@@ -166,7 +166,7 @@ func TestPromptCommandsUseUserGlobalRecursiveClientGroupWithoutGitProject(t *tes
 		}
 	}
 
-	if _, err := execute(t, "--resources", resourceRoot, "--project", filepath.Join(t.TempDir(), "not-a-git-project"), "prompt", "enable", "claude-prompt"); err != nil {
+	if _, err := execute(t, "--resources", resourceRoot, "--project", filepath.Join(t.TempDir(), "not-a-git-project"), "prompts", "enable", "claude-prompt"); err != nil {
 		t.Fatal(err)
 	}
 	for _, relative := range []string{"CLAUDE.md", filepath.Join("rules", "core.md")} {
@@ -200,7 +200,7 @@ func TestPromptBuildCompilesCodexSourcesAndReportsStaleState(t *testing.T) {
 		}
 	}
 
-	output, err := execute(t, "--resources", resourceRoot, "prompt", "build", "codex-prompt", "--json")
+	output, err := execute(t, "--resources", resourceRoot, "prompts", "build", "codex-prompt", "--json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,13 +214,13 @@ func TestPromptBuildCompilesCodexSourcesAndReportsStaleState(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(userHome, ".codex", "AGENTS.md")); !os.IsNotExist(err) {
 		t.Fatalf("build unexpectedly enabled the prompt: %v", err)
 	}
-	if _, err := execute(t, "--resources", resourceRoot, "prompt", "enable", "codex-prompt"); err != nil {
+	if _, err := execute(t, "--resources", resourceRoot, "prompts", "enable", "codex-prompt"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(rule, []byte("## Core changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	listed, err := execute(t, "--resources", resourceRoot, "prompt", "list", "--json")
+	listed, err := execute(t, "--resources", resourceRoot, "prompts", "list", "--json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,10 +231,10 @@ func TestPromptBuildCompilesCodexSourcesAndReportsStaleState(t *testing.T) {
 	if err == nil || !bytes.Contains(diagnosis, []byte(`"state": "stale"`)) {
 		t.Fatalf("doctor did not report stale prompt as an issue: %v\n%s", err, diagnosis)
 	}
-	if _, err := execute(t, "--resources", resourceRoot, "prompt", "build", "codex-prompt"); err != nil {
+	if _, err := execute(t, "--resources", resourceRoot, "prompts", "build", "codex-prompt"); err != nil {
 		t.Fatal(err)
 	}
-	listed, err = execute(t, "--resources", resourceRoot, "prompt", "list", "--json")
+	listed, err = execute(t, "--resources", resourceRoot, "prompts", "list", "--json")
 	if err != nil || !bytes.Contains(listed, []byte(`"state": "enabled"`)) {
 		t.Fatalf("prompt rebuild did not repair state: %v\n%s", err, listed)
 	}
@@ -466,7 +466,7 @@ func TestInitCommandIsProjectIndependentAndLocalized(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(help, []byte("初始化 Agent 资源和内置操作 Skill")) {
+	if !bytes.Contains(help, []byte("初始化 Agent 资源目录结构")) {
 		t.Fatalf("Chinese init help was not localized:\n%s", help)
 	}
 }
@@ -500,7 +500,7 @@ func TestChineseLanguageLocalizesHelpAndHumanListHeaders(t *testing.T) {
 	if !bytes.Contains(output, []byte("来源")) {
 		t.Fatalf("Chinese list header was not localized:\n%s", output)
 	}
-	sourceHelp, err := execute(t, "--lang", "zh", "source", "add", "--help")
+	sourceHelp, err := execute(t, "--lang", "zh", "sources", "add", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -534,11 +534,11 @@ func TestChineseLanguageLocalizesResourceSelectionErrors(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "未知 MCP server") {
 		t.Fatalf("MCP error = %v, want Chinese unknown-server error", err)
 	}
-	_, err = execute(t, "--lang", "zh", "--resources", resourceRoot, "prompt", "enable", "missing")
+	_, err = execute(t, "--lang", "zh", "--resources", resourceRoot, "prompts", "enable", "missing")
 	if err == nil || !strings.Contains(err.Error(), "未知系统提示词组") {
 		t.Fatalf("prompt error = %v, want Chinese unknown-group error", err)
 	}
-	_, err = execute(t, "--lang", "zh", "--resources", resourceRoot, "source", "add", "https://example.invalid/repo.git", "--name", "repo", "--client", "cursor")
+	_, err = execute(t, "--lang", "zh", "--resources", resourceRoot, "sources", "add", "https://example.invalid/repo.git", "--name", "repo", "--client", "cursor")
 	if err == nil || !strings.Contains(err.Error(), "未知客户端") {
 		t.Fatalf("source error = %v, want Chinese unknown-client error", err)
 	}
@@ -568,7 +568,7 @@ sources:
 		t.Fatal(err)
 	}
 
-	output, err := execute(t, "--resources", resourceRoot, "source", "list", "--json")
+	output, err := execute(t, "--resources", resourceRoot, "sources", "list", "--json")
 	if err != nil {
 		t.Fatal(err)
 	}

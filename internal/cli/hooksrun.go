@@ -4,9 +4,9 @@ import (
 	"errors"
 	"os"
 
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/resource"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/resource"
 	"github.com/spf13/cobra"
 )
 

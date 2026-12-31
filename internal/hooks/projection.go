@@ -12,14 +12,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // A Claude or Codex projection (spec §3.2, §8) gives every handler
 // occurrence of a bundle fragment one dedicated matcher group at the tail
 // of its event array: {matcher?, hooks: [handler]}, the handler's command
 // rewritten to the stable runner command and its native timeout fixed by
-// the adapter. Nothing else marks the group as skills-switch's: a row is
+// the adapter. Nothing else marks the group as rig's: a row is
 // the bundle's when its command parses as `hooks run --client <client>
 // <bundle>/<handler>`, and it is the bundle's projection only when the
 // whole group equals the one the fragment projects.
@@ -138,7 +138,7 @@ type nativeHooks map[string][]any
 // decodeNativeHooks returns root's "hooks" object. Every event must hold a
 // list of matcher-group objects whose "hooks", when present, is a list of
 // handler objects: a file of any other shape cannot be scanned for
-// skills-switch's rows, so it is never changed.
+// rig's rows, so it is never changed.
 func decodeNativeHooks(root map[string]any) (nativeHooks, error) {
 	raw, ok := root["hooks"]
 	if !ok {

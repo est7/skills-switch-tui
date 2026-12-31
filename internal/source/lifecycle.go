@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/projection"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/projection"
 )
 
 // Lifecycle owns the cross-module transaction around source mutations. The Git

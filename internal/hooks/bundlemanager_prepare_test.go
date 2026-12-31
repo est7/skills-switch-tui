@@ -13,8 +13,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/filelock"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/filelock"
 )
 
 func readFileBytes(t *testing.T, path string) []byte {
@@ -37,7 +37,7 @@ func allFourBundleOps(bundle string, enabled bool) []BundleOperation {
 
 func findAgyDisableBackups(t *testing.T, agyRoot, bundleID string) []string {
 	t.Helper()
-	prefix := ".skills-switch-disable-" + bundleID + "-"
+	prefix := ".rig-disable-" + bundleID + "-"
 	var found []string
 	for _, dir := range []string{filepath.Dir(agyRoot), agyRoot} {
 		entries, err := os.ReadDir(dir)
@@ -103,10 +103,10 @@ func TestBundleManagerPrepareEnableRollbackAcrossAllFourClients(t *testing.T) {
 	if !bytes.Equal(readFileBytes(t, f.claude), origClaude) {
 		t.Fatal("Prepare mutated Claude settings.json")
 	}
-	if _, err := os.Lstat(filepath.Join(f.agyRoot, "skills-switch-guard")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(f.agyRoot, "rig-guard")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Prepare created agy plugin dir: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(f.piRoot, "skills-switch-guard.ts")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(f.piRoot, "rig-guard.ts")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Prepare created pi extension link: %v", err)
 	}
 
@@ -131,13 +131,13 @@ func TestBundleManagerPrepareEnableRollbackAcrossAllFourClients(t *testing.T) {
 	if !bytes.Equal(readFileBytes(t, f.codex), origCodex) {
 		t.Fatalf("Codex hooks.json not restored byte-for-byte after Rollback")
 	}
-	if _, err := os.Lstat(filepath.Join(f.agyRoot, "skills-switch-guard")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(f.agyRoot, "rig-guard")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("agy plugin dir still present after Rollback: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(f.agyRoot, "me-guard", "plugin.json")); err != nil {
 		t.Fatalf("unrelated agy plugin me-guard damaged: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(f.piRoot, "skills-switch-guard.ts")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(f.piRoot, "rig-guard.ts")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pi extension symlink still present after Rollback: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(f.piRoot, "existing.ts")); err != nil {
@@ -160,11 +160,11 @@ func TestBundleManagerPrepareDisableRetainsAgyBackupForRollbackAndCleansOnFinali
 
 	enabledClaude := readFileBytes(t, f.claude)
 	enabledCodex := readFileBytes(t, f.codex)
-	agyDir := filepath.Join(f.agyRoot, "skills-switch-guard")
+	agyDir := filepath.Join(f.agyRoot, "rig-guard")
 	enabledAgyPlugin := readFileBytes(t, filepath.Join(agyDir, agyPluginManifestFile))
 	enabledAgyHooks := readFileBytes(t, filepath.Join(agyDir, agyPluginHooksFile))
 	enabledAgyMarker := readFileBytes(t, filepath.Join(agyDir, managedMarkerFile))
-	piLink := filepath.Join(f.piRoot, "skills-switch-guard.ts")
+	piLink := filepath.Join(f.piRoot, "rig-guard.ts")
 	enabledPiTarget, err := os.Readlink(piLink)
 	if err != nil {
 		t.Fatalf("read pi link: %v", err)
@@ -274,10 +274,10 @@ func TestBundleManagerPrepareVerifyDetectsConcurrentEdit(t *testing.T) {
 	if !bytes.Equal(readFileBytes(t, f.codex), origCodex) {
 		t.Fatal("Codex hooks.json mutated after failed Verify/Apply")
 	}
-	if _, err := os.Lstat(filepath.Join(f.agyRoot, "skills-switch-guard")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(f.agyRoot, "rig-guard")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("agy plugin dir created after failed Apply: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(f.piRoot, "skills-switch-guard.ts")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(f.piRoot, "rig-guard.ts")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pi link created after failed Apply: %v", err)
 	}
 }
@@ -310,10 +310,10 @@ func TestBundleManagerPrepareRollbackPreservesConcurrentExternalEdit(t *testing.
 	if !bytes.Equal(readFileBytes(t, f.codex), origCodex) {
 		t.Fatal("Codex hooks.json was not rolled back despite Claude refusal")
 	}
-	if _, err := os.Lstat(filepath.Join(f.agyRoot, "skills-switch-guard")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(f.agyRoot, "rig-guard")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("agy plugin dir was not rolled back: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(f.piRoot, "skills-switch-guard.ts")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(f.piRoot, "rig-guard.ts")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pi link was not rolled back: %v", err)
 	}
 }
@@ -478,7 +478,7 @@ fragments:
 	if err := os.Remove(f.agyRoot); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(f.agyRoot, "skills-switch-claude-only", "plugin.json"), "{}\n")
+	writeFile(t, filepath.Join(f.agyRoot, "rig-claude-only", "plugin.json"), "{}\n")
 	statesWithRogue, err := InspectStates(f.home, f.resources, client.DefaultRegistry(), testProgram, []Bundle{claudeOnly}, allClients)
 	if err != nil {
 		t.Fatalf("InspectStates(claude-only) with rogue agy dir error = %v", err)

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/hooks"
+	"github.com/est7/agentrig/internal/hooks"
 )
 
 func TestHooksPolicyShowSetUnsetHumanAndJSON(t *testing.T) {
@@ -25,10 +25,10 @@ func TestHooksPolicyShowSetUnsetHumanAndJSON(t *testing.T) {
 	}
 	claudePath := filepath.Join(f.home, ".claude", "settings.json")
 	codexPath := filepath.Join(f.home, ".codex", "hooks.json")
-	agyHooksPath := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-guard", "hooks.json")
-	agyPluginPath := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-guard", "plugin.json")
-	agyMarkerPath := filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-guard", ".skills-switch-managed.json")
-	piLinkPath := filepath.Join(f.home, ".pi", "agent", "extensions", "skills-switch-guard.ts")
+	agyHooksPath := filepath.Join(f.home, ".gemini", "config", "plugins", "rig-guard", "hooks.json")
+	agyPluginPath := filepath.Join(f.home, ".gemini", "config", "plugins", "rig-guard", "plugin.json")
+	agyMarkerPath := filepath.Join(f.home, ".gemini", "config", "plugins", "rig-guard", ".rig-managed.json")
+	piLinkPath := filepath.Join(f.home, ".pi", "agent", "extensions", "rig-guard.ts")
 
 	snapshots := map[string][]byte{}
 	for _, p := range []string{claudePath, codexPath, agyHooksPath, agyPluginPath, agyMarkerPath} {

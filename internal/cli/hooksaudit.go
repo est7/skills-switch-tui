@@ -10,16 +10,16 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/resource"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/resource"
 	"github.com/spf13/cobra"
 )
 
 // newHooksAuditCommand reports every hook each client can run. It only
 // reads: it loads the client registry directly instead of the Skill
-// catalog, so it works on a home skills-switch never initialized, and it
+// catalog, so it works on a home rig never initialized, and it
 // takes no lock and creates nothing.
 func newHooksAuditCommand(options *rootOptions) *cobra.Command {
 	var clients []string
@@ -57,7 +57,7 @@ func newHooksAuditCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// A managed row naming another skills-switch than the one on
+			// A managed row naming another rig than the one on
 			// PATH is drift. Without a usable one on PATH there is nothing
 			// to compare against, which is no reason to fail the audit.
 			program, err := hooks.RunnerProgram()

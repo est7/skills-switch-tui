@@ -10,8 +10,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/filelock"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/filelock"
 )
 
 var tagNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)

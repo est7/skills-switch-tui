@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 const invarianceHandlerScript = `#!/bin/sh
@@ -184,7 +184,7 @@ piCallbacks:
   "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./handler.sh guard/audit-log"}]}],
   "SessionEnd": [{"hooks": [{"type": "command", "command": "./handler.sh guard/notify"}]}]
 }}`)
-	writeFile(t, filepath.Join(guardDir, "agy", "plugin.json"), `{"name": "skills-switch-guard", "version": "1.0.0"}`)
+	writeFile(t, filepath.Join(guardDir, "agy", "plugin.json"), `{"name": "rig-guard", "version": "1.0.0"}`)
 	writeFile(t, filepath.Join(guardDir, "agy", "hooks.json"), `{
   "guard": {
     "PreInvocation": [{"type": "command", "command": "./handler.sh guard/pre-bash", "timeout": 20}],
@@ -221,7 +221,7 @@ piCallbacks:
 	writeFile(t, filepath.Join(extraDir, "codex.json"), `{"hooks": {
   "PostToolUse": [{"hooks": [{"type": "command", "command": "./handler.sh extra/ping"}]}]
 }}`)
-	writeFile(t, filepath.Join(extraDir, "agy", "plugin.json"), `{"name": "skills-switch-extra", "version": "1.0.0"}`)
+	writeFile(t, filepath.Join(extraDir, "agy", "plugin.json"), `{"name": "rig-extra", "version": "1.0.0"}`)
 	writeFile(t, filepath.Join(extraDir, "agy", "hooks.json"), `{
   "extra": {
     "Stop": [{"type": "command", "command": "./handler.sh extra/ping"}]
@@ -257,7 +257,7 @@ piCallbacks:
 	writeFile(t, filepath.Join(enforcerDir, "codex.json"), `{"hooks": {
   "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./handler.sh enforcer/gate"}]}]
 }}`)
-	writeFile(t, filepath.Join(enforcerDir, "agy", "plugin.json"), `{"name": "skills-switch-enforcer", "version": "1.0.0"}`)
+	writeFile(t, filepath.Join(enforcerDir, "agy", "plugin.json"), `{"name": "rig-enforcer", "version": "1.0.0"}`)
 	writeFile(t, filepath.Join(enforcerDir, "agy", "hooks.json"), `{
   "enforcer": {
     "PreInvocation": [{"type": "command", "command": "./handler.sh enforcer/gate", "timeout": 20}]

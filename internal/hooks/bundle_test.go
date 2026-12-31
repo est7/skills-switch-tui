@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // bundleSpec describes one bundle a test lays out: its handlers' argv and
@@ -204,7 +204,7 @@ func TestLoadBundleRejectsInvalidBundles(t *testing.T) {
 		}, want: `command "./other.sh" is no declared handler's argv`},
 		{name: "fragment sets a native timeout", mutate: func(t *testing.T, dir string) {
 			rewrite(t, filepath.Join(dir, "claude", "hooks.json"), `"type": "command"`, `"type": "command", "timeout": 5`)
-		}, want: "timeout is fixed by skills-switch"},
+		}, want: "timeout is fixed by rig"},
 		{name: "unknown Claude event", mutate: func(t *testing.T, dir string) {
 			rewrite(t, filepath.Join(dir, "claude", "hooks.json"), "PreToolUse", "BeforeTool")
 		}, want: `unknown Claude Code event "BeforeTool"`},

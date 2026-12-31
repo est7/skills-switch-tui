@@ -137,7 +137,7 @@ func TestPromptToggleJSONReportsGroupAndClient(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := execute(t, "--resources", resourceRoot, "--project", t.TempDir(), "prompt", "enable", "claude-prompt", "--json")
+	out, err := execute(t, "--resources", resourceRoot, "--project", t.TempDir(), "prompts", "enable", "claude-prompt", "--json")
 	if err != nil {
 		t.Fatalf("prompt enable --json: %v", err)
 	}

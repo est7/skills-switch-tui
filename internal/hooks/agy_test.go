@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // agyFixture lays out an Antigravity home modelled on the live shapes:
@@ -38,7 +38,7 @@ func newAgyFixture(t *testing.T) agyFixture {
     "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "./safety.sh"}, {"command": "./audit.sh", "timeout": 10}]}]
   },
   "managed": {
-    "Stop": [{"command": "'/opt/homebrew/bin/skills-switch' hooks run --client agy guard/stop"}]
+    "Stop": [{"command": "'/opt/homebrew/bin/rig' hooks run --client agy guard/stop"}]
   }
 }`)
 	f.plugin("me-guard", `{"name": "me-guard", "version": "1.0.0"}`, `{"me-guard": {"enabled": true, "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "me hook pretooluse"}]}]}}`)
@@ -86,7 +86,7 @@ func TestAuditAgyReportsNamedHooksWithTheirEnabledFlag(t *testing.T) {
 	}
 	assertState(t, auditHook, StateDisabled, off)
 
-	managed := find(t, report, byCommand("'/opt/homebrew/bin/skills-switch' hooks run --client agy guard/stop"), "canonical runner command")
+	managed := find(t, report, byCommand("'/opt/homebrew/bin/rig' hooks run --client agy guard/stop"), "canonical runner command")
 	if managed.Owner != OwnerManaged {
 		t.Fatalf("runner command owner = %q, want managed", managed.Owner)
 	}
@@ -130,9 +130,9 @@ func TestAuditAgyFollowsSymlinkedAndRecognisesManagedPluginDirs(t *testing.T) {
 	f.write(filepath.Join(elsewhere, "plugin.json"), `{"name": "linked"}`)
 	f.write(filepath.Join(elsewhere, "hooks.json"), `{"linked": {"Stop": [{"command": "linked-stop"}]}}`)
 	f.link(elsewhere, filepath.Join(f.pluginsDir, "linked"))
-	managed := f.plugin("skills-switch-guard", `{"name": "skills-switch-guard"}`, `{"guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "'/opt/homebrew/bin/skills-switch' hooks run --client agy guard/pre"}]}], "Stop": [{"command": "./generated-stop.sh"}]}}`)
-	f.write(filepath.Join(managed, ".skills-switch-managed.json"), `{"version": 1}`)
-	f.plugin("skills-switch-lookalike", `{"name": "lookalike"}`, `{"l": {"Stop": [{"command": "lookalike-stop"}]}}`)
+	managed := f.plugin("rig-guard", `{"name": "rig-guard"}`, `{"guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "'/opt/homebrew/bin/rig' hooks run --client agy guard/pre"}]}], "Stop": [{"command": "./generated-stop.sh"}]}}`)
+	f.write(filepath.Join(managed, ".rig-managed.json"), `{"version": 1}`)
+	f.plugin("rig-lookalike", `{"name": "lookalike"}`, `{"l": {"Stop": [{"command": "lookalike-stop"}]}}`)
 	f.link(filepath.Join(f.home, "gone"), filepath.Join(f.pluginsDir, "dangling"))
 	report := f.audit()
 
@@ -141,15 +141,15 @@ func TestAuditAgyFollowsSymlinkedAndRecognisesManagedPluginDirs(t *testing.T) {
 		t.Fatalf("linked plugin item = %+v", linked)
 	}
 	assertState(t, linked, StateEnabled)
-	guard := find(t, report, byCommand("'/opt/homebrew/bin/skills-switch' hooks run --client agy guard/pre"), "managed plugin hook")
-	if guard.Owner != OwnerManaged || guard.Source.Plugin != "skills-switch-guard" {
+	guard := find(t, report, byCommand("'/opt/homebrew/bin/rig' hooks run --client agy guard/pre"), "managed plugin hook")
+	if guard.Owner != OwnerManaged || guard.Source.Plugin != "rig-guard" {
 		t.Fatalf("managed plugin item = %+v", guard)
 	}
 	if generated := find(t, report, byCommand("./generated-stop.sh"), "non-runner hook in the marked dir"); generated.Owner != OwnerManaged {
-		t.Fatalf("hook of a marked skills-switch-* dir owner = %q, want managed", generated.Owner)
+		t.Fatalf("hook of a marked rig-* dir owner = %q, want managed", generated.Owner)
 	}
 	if lookalike := find(t, report, byCommand("lookalike-stop"), "prefixed dir without the marker"); lookalike.Owner != OwnerNativePlugin {
-		t.Fatalf("unmarked skills-switch-* dir owner = %q, want native-plugin", lookalike.Owner)
+		t.Fatalf("unmarked rig-* dir owner = %q, want native-plugin", lookalike.Owner)
 	}
 	if !hasDiagnostic(report, "broken-plugin-link", filepath.Join(f.pluginsDir, "dangling")) || !report.Complete {
 		t.Fatalf("complete=%v diagnostics=%+v, want a broken-plugin-link diagnostic only", report.Complete, report.Diagnostics)
@@ -356,15 +356,15 @@ func TestAuditAgyTrustsALinkedWorktreeThroughItsMainCheckout(t *testing.T) {
 
 func TestManagedCommandMatchesOnlyTheStableRunner(t *testing.T) {
 	for command, want := range map[string]bool{
-		"'/opt/homebrew/bin/skills-switch' hooks run --client agy guard/pre": true,
-		"/usr/local/bin/skills-switch hooks run --client agy b/h":            true,
-		"skills-switch hooks run --client agy guard/pre":                     false,
-		"'/opt/homebrew/bin/skills-switch' hooks run --client pi guard/pre":  false,
-		"'/opt/homebrew/bin/skills-switch' hooks run --client agy guard":     false,
-		"'/opt/homebrew/bin/skills-switch' hooks run --client agy a/b/c":     false,
-		"'/opt/homebrew/bin/skills-switch' hooks run --client agy a/b extra": false,
-		"'/opt/homebrew/bin/other' hooks run --client agy a/b":               false,
-		"'/opt/homebrew/bin/skills-switch hooks run --client agy a/b":        false,
+		"'/opt/homebrew/bin/rig' hooks run --client agy guard/pre": true,
+		"/usr/local/bin/rig hooks run --client agy b/h":            true,
+		"rig hooks run --client agy guard/pre":                     false,
+		"'/opt/homebrew/bin/rig' hooks run --client pi guard/pre":  false,
+		"'/opt/homebrew/bin/rig' hooks run --client agy guard":     false,
+		"'/opt/homebrew/bin/rig' hooks run --client agy a/b/c":     false,
+		"'/opt/homebrew/bin/rig' hooks run --client agy a/b extra": false,
+		"'/opt/homebrew/bin/other' hooks run --client agy a/b":     false,
+		"'/opt/homebrew/bin/rig hooks run --client agy a/b":        false,
 	} {
 		if got := managedCommand(command, client.Agy); got != want {
 			t.Errorf("managedCommand(%q) = %v, want %v", command, got, want)

@@ -16,11 +16,11 @@ import (
 )
 
 const (
-	managedCopyMarkerFile    = ".skills-switch-managed.json"
+	managedCopyMarkerFile    = ".rig-managed.json"
 	managedCopyMarkerVersion = 1
 )
 
-// managedCopyMarker identifies a directory materialized by skills-switch in
+// managedCopyMarker identifies a directory materialized by rig in
 // copy mode (for clients like Antigravity whose workspace scanner ignores
 // symlinks resolving outside the repository root). Keeping ownership and
 // content digest inside the projected directory preserves the invariant that
@@ -399,7 +399,7 @@ func stageManagedCopy(sourceDir, parentDir string) (stagingDir string, marker ma
 	if err := validateSkillSource(sourceDir); err != nil {
 		return "", managedCopyMarker{}, err
 	}
-	stagingDir, err = os.MkdirTemp(parentDir, ".skills-switch-copy-*")
+	stagingDir, err = os.MkdirTemp(parentDir, ".rig-copy-*")
 	if err != nil {
 		return "", managedCopyMarker{}, fmt.Errorf("create managed copy staging directory: %w", err)
 	}
@@ -513,7 +513,7 @@ func writeManagedCopyMarker(dir string, marker managedCopyMarker) error {
 		return fmt.Errorf("encode managed copy marker: %w", err)
 	}
 	encoded = append(encoded, '\n')
-	tmp, err := os.CreateTemp(dir, ".skills-switch-marker-*")
+	tmp, err := os.CreateTemp(dir, ".rig-marker-*")
 	if err != nil {
 		return fmt.Errorf("create managed copy marker temp file: %w", err)
 	}

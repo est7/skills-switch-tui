@@ -2,7 +2,7 @@
 
 ## Repository
 
-`skills-switch` is a Go CLI and Bubble Tea TUI for managing:
+`AgentRig` (CLI binary `rig`) is a Go CLI and Bubble Tea TUI for managing:
 
 - mutually exclusive project or user-global Agent Skill projections;
 - mutually exclusive project or user-global MCP server entries (`--scope project|global`);
@@ -15,17 +15,15 @@
 Related paths (the commands in this file run from the root of a checkout of this repository):
 
 - resource SSOT: `~/.agents/resources`
-- registered self source: `~/.agents/resources/skills/vendor/shared/est7/skills-switch-tui`
+- runtime state directory: `~/.rig` (override `RIG_STATE_DIR`)
 - Homebrew tap: the repository `est7/homebrew-tap`; Homebrew's own clone of it is at `brew --repository est7/tap`
-- bundled operator Skill: `skills/skills-switch/SKILL.md`
-- marketplace registration: `.agents/plugins/marketplace.json`
 
 ## Architecture Order
 
 CLI subcommands are the first-class interface. Every mutating capability lands in this order:
 
 1. Core package operation (`internal/catalog`, `internal/mcp`, `internal/projection`, `internal/source`, `internal/userresource`, `internal/hooks`, `internal/systemprompt`, `internal/plugin`) — the single source of truth for the mutation and its invariants.
-2. A first-class CLI subcommand exposing it (human + `--json`), grouped under its resource noun (`skills`, `mcp`, `source`, `commands`, `hooks`, `agents`, `output-styles`, `prompt`, `plugin`).
+2. A first-class CLI subcommand exposing it (human + `--json`), grouped under its resource noun (`skills`, `mcp`, `sources`, `commands`, `hooks`, `agents`, `output-styles`, `prompts`, `plugins`).
 3. Any UI (the TUI) drives the same core operation — it never reimplements mutation logic.
 
 Build the CLI path first, then wrap it in UI. A capability that exists only in the TUI is incomplete: agents drive this tool through the CLI and cannot use interactive keys.
@@ -39,16 +37,16 @@ Build the CLI path first, then wrap it in UI. A capability that exists only in t
 - Treat vendor checkouts as disposable read-only mirrors. A real update resets tracked changes, cleans untracked and ignored files, and checks out the exact configured remote branch SHA before discovery.
 - Treat registered clients as data from `resources/registry.yaml`, not a closed enum.
 - Treat file-resource kind metadata as data from `internal/userresource.Descriptor`, not duplicated CLI/TUI switches.
-- Keep `local`, `archived`, and `vendor` source ownership distinct. Vendor repositories remain Git submodules, checked out at `vendor/<scope>/<owner>/<repo>` and identified by their remote rather than by repository name. Checkouts registered under a bare repository name stay discoverable; `source migrate` moves them.
-- Do not copy the bundled `skills-switch` Skill into `local/shared`; `skills-switch init` registers this repository as a vendor source.
+- Keep `local`, `archived`, and `vendor` source ownership distinct. Vendor repositories remain Git submodules, checked out at `vendor/<scope>/<owner>/<repo>` and identified by their remote rather than by repository name. Checkouts registered under a bare repository name stay discoverable; `sources migrate` moves them.
+- `rig init` initializes `~/.agents/resources` without adding a self-referential vendor submodule.
 - Keep English and Simplified Chinese CLI/TUI strings in sync.
 - High-frequency keyboard actions must render immediately without decorative animation.
 
 ## Code Map
 
-- `cmd/skills-switch`: executable entry point and build-time version variable.
+- `cmd/rig`: executable entry point and build-time version variable.
 - `internal/cli`: Cobra commands and human/JSON output.
-- `internal/bootstrap`: idempotent `skills-switch init` orchestration.
+- `internal/bootstrap`: idempotent `rig init` orchestration.
 - `internal/catalog`: Skill discovery, manifest priority, and catalog policy.
 - `internal/client`: extensible client adapter registry.
 - `internal/projection`: project/global Skill projection policy, mutual exclusion, retirement, and orphan reconciliation.
@@ -56,7 +54,7 @@ Build the CLI path first, then wrap it in UI. A capability that exists only in t
 - `internal/linkprojection`: file-projection planning adapter over link transactions.
 - `internal/mcp`: MCP catalog and surgical project/global client-config mutations (byte-offset JSONC splice + targeted TOML edits) with mutual exclusion, auto-promotion, and 2PC `Prepare`.
 - `internal/userresource`: descriptor-driven command, hook, agent, and output-style discovery and dual-scope projection with 2PC `Prepare`.
-- `internal/hooks`: read-only audit of every native hook a client can run (user, project, plugin, legacy projection), dispatched by registry `userHooksAdapter`; managed hook bundles, `policy.yaml` (`SavePolicy`/`UpdatePolicy`), the `hooks run` runner, and `BundleManager`, which projects bundles across Claude and Codex tail-append JSON, Antigravity generated plugin directories, and Pi extension symlinks with atomic plan/verify/write/rollback and 2PC `Prepare`.
+- `internal/hooks`: read-only audit of every native hook a client can run (user, project, plugin, legacy projection), dispatched by registry `userHooksAdapter`; managed hook bundles, `policy.yaml` (`SavePolicy`/`UpdatePolicy`), the `hooks run` runner, and `BundleManager`, which projects bundles across Claude and Codex tail-append JSON, Antigravity generated plugin directories (`rig-<id>`), and Pi extension symlinks (`rig-<id>.ts`) with atomic plan/verify/write/rollback and 2PC `Prepare`.
 - `internal/plugin`: composite plugin manifest loader (`plugins/<id>.yaml`), inspection/validation, and cross-resource two-phase transaction engine coordinating `mcp`, `hooks`, `projection`, and `userresource` under `filelock.WithExclusiveSet`.
 - `internal/atomicfile`: symlink-resolving read, atomic write, and parent-directory primitives shared by config transactions.
 - `internal/systemprompt`: user-global prompt discovery, concat builds, and projection.
@@ -71,7 +69,7 @@ Require Go 1.25 or newer.
 
 ```bash
 make check   # before every land: build, vet, lint, docs/cli, the tests under the race detector
-make build   # dist/skills-switch
+make build   # dist/rig
 scripts/test.sh -race ./internal/<package>   # one package, with the reason of each skipped test
 ```
 
@@ -83,7 +81,7 @@ scripts/test.sh -race ./internal/<package>   # one package, with the reason of e
 Run against the real catalog without mutating it:
 
 ```bash
-dist/skills-switch \
+dist/rig \
   --resources ~/.agents/resources \
   --project "$PWD" \
   tui
@@ -91,18 +89,9 @@ dist/skills-switch \
 
 The TUI uses `Space` for the selected client; `a` for every compatible client; `s` for project/global scope on Skills, MCP, Commands, Hooks, and Agents; `g` on Skills to switch between source and tag grouping; `t` on Skills to edit tags on the selected source or Skill; `Shift+Tab` to cycle backward one tab (jumping straight from `Skills` to `Plugins`); `u`/`U` to update one/all vendor sources; `b` to build the selected concat prompt; `n` for the context-appropriate "new" dialog (add repo / create local Skill / paste MCP JSON, built on `charm.land/huh/v2`); `d` to delete with confirmation; `e` for error and notice details; and `L` to switch between English and Chinese.
 
-Validate the bundled Skill and marketplace after changing either:
-
-```bash
-uv run --no-project --with pyyaml \
-  python ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py \
-  skills/skills-switch
-jq empty .agents/plugins/marketplace.json
-```
-
 ## Versioning
 
-There is no version file to edit. `cmd/skills-switch/main.go` defaults to `dev`; GoReleaser injects the release version with:
+There is no version file to edit. `cmd/rig/main.go` defaults to `dev`; GoReleaser injects the release version with:
 
 ```text
 -X main.version={{ .Version }}
@@ -152,12 +141,12 @@ A release goes through a candidate: skill `cut-release` has the steps and says w
 6. Update the third-party Homebrew tap immediately instead of waiting for its hourly schedule. It reads `checksums.txt` from the release, so keep that name:
 
    ```bash
-   gh workflow run update-skills-switch.yml \
+   gh workflow run update-agentrig.yml \
      -R est7/homebrew-tap \
      -f tag="$VERSION"
    gh run list \
      -R est7/homebrew-tap \
-     --workflow update-skills-switch.yml \
+     --workflow update-agentrig.yml \
      --limit 3
    gh run watch <tap-run-id> -R est7/homebrew-tap --exit-status
    ```
@@ -166,23 +155,12 @@ A release goes through a candidate: skill `cut-release` has the steps and says w
 
    ```bash
    git -C "$(brew --repository est7/tap)" pull --ff-only
-   brew upgrade est7/tap/skills-switch
-   brew test est7/tap/skills-switch
-   skills-switch version
-   skills-switch init --json
-   ```
-
-8. Verify that the self-hosted operator Skill remains discoverable:
-
-   ```bash
-   skills-switch source list --json | \
-     jq '.[] | select(.id == "vendor-shared/est7/skills-switch-tui")'
-   skills-switch \
-     --project "$PWD" \
-     skills list --json | \
-     jq '.skills[] | select(.id == "vendor-shared/est7/skills-switch-tui/skills/skills-switch")'
+   brew upgrade est7/tap/agentrig
+   brew test est7/tap/agentrig
+   rig version
+   rig init --json
    ```
 
 ## Git Scope
 
-Before committing, inspect the worktree and stage only files owned by this task. Use English Conventional Commit messages. Do not include generated `dist/` artifacts. When the repository is updated after a release, update the registered vendor gitlink through `skills-switch source update vendor-shared/est7/skills-switch-tui`; do not edit the submodule checkout directly.
+Before committing, inspect the worktree and stage only files owned by this task. Use English Conventional Commit messages. Do not include generated `dist/` artifacts.

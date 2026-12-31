@@ -2,7 +2,7 @@ package tui
 
 import (
 	"charm.land/bubbles/v2/key"
-	"github.com/est7/skills-switch-tui/internal/i18n"
+	"github.com/est7/agentrig/internal/i18n"
 )
 
 type keyMap struct {

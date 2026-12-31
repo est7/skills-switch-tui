@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 const (
@@ -41,7 +41,7 @@ type RunOptions struct {
 	Environ []string
 }
 
-// Run is `skills-switch hooks run --client <id> <bundle>/<handler>` (spec
+// Run is `rig hooks run --client <id> <bundle>/<handler>` (spec
 // §3.3). It evaluates policy.yaml, then either answers with the client's
 // native abstention, or runs the handler's real argv in the bundle
 // directory with the exact stdin bytes. A child that completes, whatever
@@ -97,7 +97,7 @@ func Run(ctx context.Context, options RunOptions) (Outcome, error) {
 	if !verdict.Run {
 		outcome := pair.Abstention()
 		if verdict.Degraded {
-			outcome.Stderr = []byte("skills-switch hooks run: " + options.Target + ": " + verdict.Reason + "\n")
+			outcome.Stderr = []byte("rig hooks run: " + options.Target + ": " + verdict.Reason + "\n")
 		}
 		return outcome, nil
 	}
@@ -247,7 +247,7 @@ func tightestBinding(bindings []Binding) Binding {
 // the failure stays visible. The pair guarantees closed is only requested
 // where a denial exists (Effective.Check).
 func failure(verdict Verdict, pair Pair, subject, why string) Outcome {
-	message := "skills-switch hooks run: " + subject + ": " + why
+	message := "rig hooks run: " + subject + ": " + why
 	if verdict.FailMode == FailClosed {
 		return pair.Denial(message + "; failMode closed denies the action")
 	}

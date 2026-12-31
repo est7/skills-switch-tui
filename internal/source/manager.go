@@ -12,8 +12,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
 )
 
 // sourceNamePattern accepts a vendor source name: the owner/repo path a source

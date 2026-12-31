@@ -6,10 +6,10 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/resource"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/resource"
 	"github.com/spf13/cobra"
 )
 
@@ -92,7 +92,7 @@ func newHooksBundleListCommand(options *rootOptions) *cobra.Command {
 			clientIDs := rt.registry.IDsFor(client.CapabilityUserHooks)
 			program, err := hooks.RunnerProgram()
 			if err != nil {
-				// Without a usable skills-switch on PATH, read-only list still
+				// Without a usable rig on PATH, read-only list still
 				// inspects projections without flagging runner path drift,
 				// matching `hooks audit`.
 				program = ""

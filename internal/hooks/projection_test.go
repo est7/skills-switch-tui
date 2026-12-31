@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
-const testProgram = "/opt/test/bin/skills-switch"
+const testProgram = "/opt/test/bin/rig"
 
 // projectionFixture is a temp HOME holding hand-written Claude settings
 // and a Codex hooks.json, and a resources root with the guard bundle,
@@ -247,17 +247,17 @@ func TestParseRunnerCommandProjection(t *testing.T) {
 	}
 	for _, other := range []string{
 		command + " --extra",
-		"skills-switch hooks run --client codex guard/pre-bash",
-		"'/opt/test/bin/skills-switch-dev' hooks run --client codex guard/pre-bash",
-		"'/opt/test/bin/skills-switch' hooks run --client claude guard/pre-bash",
-		"'/opt/test/bin/skills-switch' hooks run --client codex guard",
+		"rig hooks run --client codex guard/pre-bash",
+		"'/opt/test/bin/rig-dev' hooks run --client codex guard/pre-bash",
+		"'/opt/test/bin/rig' hooks run --client claude guard/pre-bash",
+		"'/opt/test/bin/rig' hooks run --client codex guard",
 		"/usr/local/bin/me hook pretooluse",
 	} {
 		if _, ok := ParseRunnerCommand(other, client.Codex); ok {
 			t.Fatalf("ParseRunnerCommand accepted %q", other)
 		}
 	}
-	if invocation, ok := ParseRunnerCommand("/old/bin/skills-switch hooks run --client codex guard/pre-bash", client.Codex); !ok || invocation.Program != "/old/bin/skills-switch" {
+	if invocation, ok := ParseRunnerCommand("/old/bin/rig hooks run --client codex guard/pre-bash", client.Codex); !ok || invocation.Program != "/old/bin/rig" {
 		t.Fatalf("ParseRunnerCommand did not recognize an unquoted runner at another path: %+v %t", invocation, ok)
 	}
 }
@@ -482,8 +482,8 @@ func TestProjectionConflict(t *testing.T) {
 			managedHandler(hooks)["async"] = true
 		}, "fields differ from the bundle fragment: async"},
 		{"runner path drift", func(t *testing.T, id client.ID, hooks map[string]any) {
-			managedHandler(hooks)["command"] = runner(t, "/old/bin/skills-switch", id, "pre-bash")
-		}, "runner program /old/bin/skills-switch is not " + testProgram},
+			managedHandler(hooks)["command"] = runner(t, "/old/bin/rig", id, "pre-bash")
+		}, "runner program /old/bin/rig is not " + testProgram},
 		{"non-canonical command", func(t *testing.T, id client.ID, hooks map[string]any) {
 			managedHandler(hooks)["command"] = testProgram + " hooks run --client " + string(id) + " guard/pre-bash"
 		}, "is not the canonical runner command"},
@@ -711,7 +711,7 @@ func TestProjectionRefusesWhatItCannotProject(t *testing.T) {
 	if _, err := manager.Apply([]BundleOperation{{Bundle: "guard", Client: client.Claude, Enabled: true}, {Bundle: "guard", Client: client.Claude, Enabled: false}}); err == nil || !strings.Contains(err.Error(), "both enabled and disabled") {
 		t.Fatalf("contradictory Apply error = %v", err)
 	}
-	if _, err := NewBundleManager(f.home, f.resources, client.DefaultRegistry(), "/opt/homebrew/Cellar/skills-switch/1/bin/skills-switch"); err == nil {
+	if _, err := NewBundleManager(f.home, f.resources, client.DefaultRegistry(), "/opt/homebrew/Cellar/rig/1/bin/rig"); err == nil {
 		t.Fatal("NewBundleManager accepted a Cellar program")
 	}
 
@@ -767,11 +767,11 @@ func TestProjectionAuditReportsManagedPolicyAndDrift(t *testing.T) {
 		t.Fatalf("managed rows = %d, want 4", managed)
 	}
 
-	moved, err := Audit(Options{UserHome: f.home, ResourcesRoot: f.resources, Clients: client.DefaultRegistry(), Only: []client.ID{client.Codex}, RunnerProgram: "/new/bin/skills-switch"})
+	moved, err := Audit(Options{UserHome: f.home, ResourcesRoot: f.resources, Clients: client.DefaultRegistry(), Only: []client.ID{client.Codex}, RunnerProgram: "/new/bin/rig"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !hasDriftDiagnostic(moved, client.Codex, "drift", f.codex, "runner program "+testProgram+" is not /new/bin/skills-switch") {
+	if !hasDriftDiagnostic(moved, client.Codex, "drift", f.codex, "runner program "+testProgram+" is not /new/bin/rig") {
 		t.Fatalf("diagnostics = %+v, want runner drift", moved.Diagnostics)
 	}
 

@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/est7/agentrig/internal/client"
 )
 
 type piSlotSnapshot struct {
@@ -38,7 +38,7 @@ type piSlot struct {
 
 // piExtensionTarget is Pi's user-global extensions directory
 // (~/.pi/agent/extensions). Each bundle <id> projects as one symlink
-// skills-switch-<id>.ts -> canonical SSOT Pi entry (spec §3.2, C10, C22).
+// rig-<id>.ts -> canonical SSOT Pi entry (spec §3.2, C10, C22).
 type piExtensionTarget struct {
 	requestedRoot  string
 	resolvedRoot   string
@@ -296,7 +296,7 @@ func atomicSymlink(dir, target, dst string) error {
 		if _, err := rand.Read(token[:]); err != nil {
 			return err
 		}
-		candidate := filepath.Join(dir, ".skills-switch-link-"+hex.EncodeToString(token[:]))
+		candidate := filepath.Join(dir, ".rig-link-"+hex.EncodeToString(token[:]))
 		err := os.Symlink(target, candidate)
 		if err == nil {
 			tempPath = candidate

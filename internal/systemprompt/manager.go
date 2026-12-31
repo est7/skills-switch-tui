@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/linkprojection"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/linkprojection"
 )
 
 type State string
@@ -189,7 +189,7 @@ func compile(group Group) ([]byte, error) {
 	})
 	var output bytes.Buffer
 	fmt.Fprintf(&output, "<!-- GENERATED FILE: edit %s and its rules/ directory -->\n", group.ID)
-	fmt.Fprintf(&output, "<!-- Run: skills-switch prompt build %s -->\n\n", group.ID)
+	fmt.Fprintf(&output, "<!-- Run: rig prompts build %s -->\n\n", group.ID)
 	for _, file := range files {
 		contents, err := os.ReadFile(file.SourcePath)
 		if err != nil {

@@ -12,8 +12,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/atomicfile"
-	"github.com/est7/skills-switch-tui/internal/filelock"
+	"github.com/est7/agentrig/internal/atomicfile"
+	"github.com/est7/agentrig/internal/filelock"
 )
 
 type Transport string

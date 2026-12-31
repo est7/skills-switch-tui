@@ -8,12 +8,12 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/projection"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/userresource"
 )
 
 // ErrProjectRootRequired is returned when an operation targets a plugin that
@@ -112,7 +112,7 @@ type Config struct {
 	// Policy overrides hooks.LoadPolicy(ResourcesRoot) when non-nil.
 	Policy        *hooks.Policy
 	UserResources map[userresource.Kind]userresource.Catalog
-	// RunnerProgram resolves the absolute skills-switch path lazily when a
+	// RunnerProgram resolves the absolute rig path lazily when a
 	// plugin includes hook bundles. Defaults to hooks.RunnerProgram.
 	RunnerProgram func() (string, error)
 }
@@ -581,7 +581,7 @@ func (m Manager) inspectHookBundlesFor(plugins []Plugin, clientIDs []client.ID) 
 	if err != nil {
 		// Read-only inspection matches `hooks bundle list` / `hooks audit`:
 		// inspect projections without flagging runner path drift when
-		// skills-switch is not on PATH.
+		// rig is not on PATH.
 		program = ""
 	}
 	states, err := hooks.InspectStates(m.userHome, m.resourcesRoot, m.clients, program, bundles, hookClients)

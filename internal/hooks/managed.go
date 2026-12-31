@@ -9,16 +9,16 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/est7/skills-switch-tui/internal/client"
+	"github.com/est7/agentrig/internal/client"
 )
 
 const (
-	// managedPrefix names every directory or link skills-switch generates in
+	// managedPrefix names every directory or link rig generates in
 	// a client's native user config, so it never collides with a plugin.
-	managedPrefix = "skills-switch-"
-	// managedMarkerFile proves a generated directory is skills-switch's, as
+	managedPrefix = "rig-"
+	// managedMarkerFile proves a generated directory is rig's, as
 	// internal/projection does for copied Skills.
-	managedMarkerFile = ".skills-switch-managed.json"
+	managedMarkerFile = ".rig-managed.json"
 )
 
 // RunnerInvocation is a parsed stable runner command: the program it names
@@ -30,11 +30,11 @@ type RunnerInvocation struct {
 }
 
 // ParseRunnerCommand parses command as the stable runner invocation
-// skills-switch writes for a bundle handler on clientID (spec §3.3):
-// '<absolute skills-switch>' hooks run --client <client> <bundle>/<handler>.
-// A bare or relative program never parses, because skills-switch never
+// rig writes for a bundle handler on clientID (spec §3.3):
+// '<absolute rig>' hooks run --client <client> <bundle>/<handler>.
+// A bare or relative program never parses, because rig never
 // writes one; a command for another client does not parse either. Any
-// absolute skills-switch counts, so a moved binary still names its rows.
+// absolute rig counts, so a moved binary still names its rows.
 func ParseRunnerCommand(command string, clientID client.ID) (RunnerInvocation, bool) {
 	program, rest, ok := splitProgram(command)
 	if !ok || !filepath.IsAbs(program) || filepath.Base(program) != runnerProgramName {
@@ -59,12 +59,12 @@ func managedCommand(command string, clientID client.ID) bool {
 }
 
 // runnerProgramName is the executable the stable runner command names.
-const runnerProgramName = "skills-switch"
+const runnerProgramName = "rig"
 
 // RunnerProgram resolves the program the stable runner command names: the
-// absolute skills-switch on PATH, kept as PATH spells it. It is not
+// absolute rig on PATH, kept as PATH spells it. It is not
 // resolved through symlinks, so a Homebrew install keeps naming
-// /opt/homebrew/bin/skills-switch and survives `brew upgrade`, which
+// /opt/homebrew/bin/rig and survives `brew upgrade`, which
 // replaces the versioned Cellar directory the link points into.
 func RunnerProgram() (string, error) {
 	program, err := exec.LookPath(runnerProgramName)
@@ -75,7 +75,7 @@ func RunnerProgram() (string, error) {
 }
 
 // CheckRunnerProgram reports why program cannot be the runner command's
-// program: it must be an absolute path named skills-switch outside a
+// program: it must be an absolute path named rig outside a
 // Homebrew Cellar, and must survive single quoting, which a quote or a
 // control character would break.
 func CheckRunnerProgram(program string) error {
@@ -119,7 +119,7 @@ func splitProgram(command string) (string, string, bool) {
 	return program, rest, program != ""
 }
 
-// managedPluginDir reports whether dir is a plugin directory skills-switch
+// managedPluginDir reports whether dir is a plugin directory rig
 // generated: its name carries the managed prefix and it holds the marker.
 func managedPluginDir(dir string) bool {
 	if !strings.HasPrefix(filepath.Base(dir), managedPrefix) {
@@ -129,8 +129,8 @@ func managedPluginDir(dir string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-// managedExtensionLink reports whether path is a skills-switch Pi extension:
-// a skills-switch-*.ts link into the resources hook bundles.
+// managedExtensionLink reports whether path is a rig Pi extension:
+// a rig-*.ts link into the resources hook bundles.
 func managedExtensionLink(path, resourcesRoot string) bool {
 	name := filepath.Base(path)
 	if resourcesRoot == "" || !strings.HasPrefix(name, managedPrefix) || filepath.Ext(name) != ".ts" {

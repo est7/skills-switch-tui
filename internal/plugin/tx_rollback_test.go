@@ -14,10 +14,10 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/projection"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/projection"
 )
 
 type treeEntry struct {
@@ -306,8 +306,8 @@ func TestConcurrentExternalEditDuringRollbackRefusesToClobberAndRollsBackOthers(
 	if got, _ := os.ReadFile(codexHooksPath); !bytes.Equal(got, origCodexHooks) {
 		t.Fatalf("~/.codex/hooks.json was not rolled back:\n%s", got)
 	}
-	assertNotExists(t, filepath.Join(f.home, ".gemini", "config", "plugins", "skills-switch-guard"))
-	assertNotExists(t, filepath.Join(f.home, ".pi", "agent", "extensions", "skills-switch-guard.ts"))
+	assertNotExists(t, filepath.Join(f.home, ".gemini", "config", "plugins", "rig-guard"))
+	assertNotExists(t, filepath.Join(f.home, ".pi", "agent", "extensions", "rig-guard.ts"))
 }
 
 func TestConcurrentOverlappingPluginsNoDeadlockOrCorruption(t *testing.T) {

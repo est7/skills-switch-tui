@@ -10,14 +10,14 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/est7/skills-switch-tui/internal/catalog"
-	"github.com/est7/skills-switch-tui/internal/client"
-	"github.com/est7/skills-switch-tui/internal/hooks"
-	"github.com/est7/skills-switch-tui/internal/i18n"
-	"github.com/est7/skills-switch-tui/internal/mcp"
-	"github.com/est7/skills-switch-tui/internal/plugin"
-	"github.com/est7/skills-switch-tui/internal/projection"
-	"github.com/est7/skills-switch-tui/internal/userresource"
+	"github.com/est7/agentrig/internal/catalog"
+	"github.com/est7/agentrig/internal/client"
+	"github.com/est7/agentrig/internal/hooks"
+	"github.com/est7/agentrig/internal/i18n"
+	"github.com/est7/agentrig/internal/mcp"
+	"github.com/est7/agentrig/internal/plugin"
+	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/userresource"
 )
 
 func writePluginFixtureFile(t *testing.T, path, content string) {
@@ -87,7 +87,7 @@ resources:
       scope: global
 `)
 
-	fakeRunner := filepath.Join(t.TempDir(), "skills-switch")
+	fakeRunner := filepath.Join(t.TempDir(), "rig")
 	if err := os.WriteFile(fakeRunner, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -680,7 +680,7 @@ func TestDeleteLocalGroupSurfacesCleanupWarningsInTUI(t *testing.T) {
 	if !strings.Contains(model.status, "cleanup warning") {
 		t.Fatalf("status = %q, want cleanup warning indicator", model.status)
 	}
-	if len(model.notices) != 1 || !strings.Contains(model.notices[0], ".skills-switch-rm-") {
+	if len(model.notices) != 1 || !strings.Contains(model.notices[0], ".rig-rm-") {
 		t.Fatalf("notices = %v, want warning naming staging dir", model.notices)
 	}
 }
