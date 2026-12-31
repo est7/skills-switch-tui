@@ -134,9 +134,9 @@ func renderResolveResult(w io.Writer, res resolve.Result) error {
 		} else {
 			fmt.Fprintln(w, "Projections:")
 			tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "  CLIENT\tSCOPE\tMODE\tSTALE\tPATH")
+			fmt.Fprintln(tw, "  CLIENT\tSCOPE\tMODE\tSTALE\tMODIFIED\tPATH")
 			for _, p := range m.ActiveProjections {
-				fmt.Fprintf(tw, "  %s\t%s\t%s\t%t\t%s\n", p.Client, p.Scope, p.Mode, p.Stale, humanText(p.Path))
+				fmt.Fprintf(tw, "  %s\t%s\t%s\t%t\t%t\t%s\n", p.Client, p.Scope, p.Mode, p.Stale, p.Modified, humanText(p.Path))
 			}
 			if err := tw.Flush(); err != nil {
 				return err

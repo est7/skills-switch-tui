@@ -50,11 +50,12 @@ const (
 // ActiveProjection describes one client projection currently pointing at or
 // materialized from a resolved resource.
 type ActiveProjection struct {
-	Client string `json:"client"`
-	Scope  string `json:"scope"`
-	Mode   string `json:"mode"` // "symlink" or "copy"
-	Path   string `json:"path"`
-	Stale  bool   `json:"stale"`
+	Client   string `json:"client"`
+	Scope    string `json:"scope"`
+	Mode     string `json:"mode"` // "symlink" or "copy"
+	Path     string `json:"path"`
+	Stale    bool   `json:"stale"`
+	Modified bool   `json:"modified"`
 }
 
 // Match is one resolved candidate returned by `rig resolve <target>`.
@@ -90,6 +91,16 @@ type Config struct {
 	WorkingDir    string
 }
 
+type subsystemLoadError struct {
+	kind            string
+	ssotRoot        string
+	ssotFile        string
+	projectionPaths []string
+	projectionDirs  []string
+	slashPrefixes   []string
+	err             error
+}
+
 // Resolver performs read-only reverse and source resolution across Skills,
 // sources, user file resources, system prompts, hook bundles, MCP servers,
 // composite plugins, and unmanaged filesystem paths.
@@ -113,12 +124,15 @@ type Resolver struct {
 	userResMgr    userresource.Manager
 	hookBundles   []hooks.Bundle
 	plugins       []plugin.Plugin
+	loadErrors    []subsystemLoadError
 }
 
 // New constructs a read-only Resolver from cfg. Missing optional resource
 // subdirectories (catalog.yaml, mcp/, hooks/, plugins/, system-prompts/, or
 // even skills/ on an uninitialized HOME) are tolerated cleanly so path
-// resolution and partial fixtures always work.
+// resolution and partial fixtures always work. Present but invalid or
+// unreadable optional catalogs are recorded and surfaced for affected lookups
+// rather than silently converting SSOT or projection files to unmanaged.
 func New(cfg Config) (*Resolver, error) {
 	layout, err := resource.NewLayout(cfg.ResourcesRoot)
 	if err != nil {
@@ -140,7 +154,7 @@ func New(cfg Config) (*Resolver, error) {
 		promptManager: systemprompt.NewManager(cfg.UserHome, clients),
 	}
 
-	if _, err := os.Stat(layout.SkillsRoot()); err == nil {
+	if _, statErr := os.Stat(layout.SkillsRoot()); statErr == nil {
 		loaded, loadErr := catalog.Load(layout.SkillsRoot(), clients)
 		if loadErr != nil {
 			return nil, loadErr
@@ -148,31 +162,82 @@ func New(cfg Config) (*Resolver, error) {
 		r.skillCatalog = loaded
 		r.hasSkills = true
 		r.projManager = projection.NewWithUserHome(cfg.ProjectRoot, cfg.UserHome, loaded)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect skills root %s: %w", layout.SkillsRoot(), statErr)
 	}
 
-	if mcpCat, err := mcp.LoadCatalog(layout.MCPCatalogFile()); err == nil {
-		r.mcpCatalog = mcpCat
-		r.hasMCP = true
-		r.mcpManager = mcp.NewManagerWithUserHome(cfg.ProjectRoot, cfg.UserHome, mcpCat, clients)
+	if _, statErr := os.Stat(layout.MCPCatalogFile()); statErr == nil {
+		if mcpCat, loadErr := mcp.LoadCatalog(layout.MCPCatalogFile()); loadErr == nil {
+			r.mcpCatalog = mcpCat
+			r.hasMCP = true
+			r.mcpManager = mcp.NewManagerWithUserHome(cfg.ProjectRoot, cfg.UserHome, mcpCat, clients)
+		} else {
+			r.loadErrors = append(r.loadErrors, subsystemLoadError{
+				kind:            "mcp",
+				ssotRoot:        canonicalKey(filepath.Dir(layout.MCPCatalogFile())),
+				ssotFile:        canonicalKey(layout.MCPCatalogFile()),
+				projectionPaths: r.allMCPProjectionPaths(),
+				err:             loadErr,
+			})
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		r.loadErrors = append(r.loadErrors, subsystemLoadError{
+			kind:            "mcp",
+			ssotRoot:        canonicalKey(filepath.Dir(layout.MCPCatalogFile())),
+			ssotFile:        canonicalKey(layout.MCPCatalogFile()),
+			projectionPaths: r.allMCPProjectionPaths(),
+			err:             fmt.Errorf("inspect MCP catalog %s: %w", layout.MCPCatalogFile(), statErr),
+		})
 	}
 
-	if prompts, err := systemprompt.Discover(layout.SystemPromptsRoot(), clients); err == nil {
+	if prompts, loadErr := systemprompt.Discover(layout.SystemPromptsRoot(), clients); loadErr == nil {
 		r.prompts = prompts
 		r.hasPrompts = true
+	} else {
+		r.loadErrors = append(r.loadErrors, subsystemLoadError{
+			kind:           "system-prompt",
+			ssotRoot:       canonicalKey(layout.SystemPromptsRoot()),
+			projectionDirs: r.allPromptProjectionDirs(),
+			err:            loadErr,
+		})
 	}
 
 	for _, desc := range userresource.Descriptors() {
-		if ur, err := userresource.Discover(layout.UserResourceRoot(desc.Directory), desc.Kind, clients); err == nil {
+		root := layout.UserResourceRoot(desc.Directory)
+		if ur, loadErr := userresource.Discover(root, desc.Kind, clients); loadErr == nil {
 			r.userResources[desc.Kind] = ur
+		} else {
+			r.loadErrors = append(r.loadErrors, subsystemLoadError{
+				kind:           string(desc.Kind),
+				ssotRoot:       canonicalKey(root),
+				projectionDirs: r.allUserResourceProjectionDirs(desc),
+				slashPrefixes:  r.userResourceSlashPrefixes(desc),
+				err:            loadErr,
+			})
 		}
 	}
 
-	if bundles, err := hooks.LoadBundles(layout.Root); err == nil {
+	if bundles, loadErr := hooks.LoadBundles(layout.Root); loadErr == nil {
 		r.hookBundles = bundles
+	} else {
+		projPaths, projDirs := r.allHookBundleProjectionTargets()
+		r.loadErrors = append(r.loadErrors, subsystemLoadError{
+			kind:            "hook-bundle",
+			ssotRoot:        canonicalKey(hooks.BundlesRoot(layout.Root)),
+			projectionPaths: projPaths,
+			projectionDirs:  projDirs,
+			err:             loadErr,
+		})
 	}
 
-	if manifests, err := plugin.LoadAll(layout.PluginsRoot()); err == nil {
+	if manifests, loadErr := plugin.LoadAll(layout.PluginsRoot()); loadErr == nil {
 		r.plugins = manifests
+	} else {
+		r.loadErrors = append(r.loadErrors, subsystemLoadError{
+			kind:     "plugin",
+			ssotRoot: canonicalKey(layout.PluginsRoot()),
+			err:      loadErr,
+		})
 	}
 
 	return r, nil
@@ -187,66 +252,93 @@ func (r *Resolver) Resolve(query string) (Result, error) {
 		return Result{}, ErrNotFound
 	}
 
-	// 1. Filesystem path resolution when the query is path-shaped or exists on disk.
-	if candidatePath, isPath := r.classifyAsPath(trimmed); isPath {
-		match, ok, err := r.resolvePath(candidatePath)
+	// 1. Explicit filesystem path syntax (absolute, ~/, ./, ../, ., .., ~).
+	//    Always treated as path intent and never masked by catalog entries.
+	if candidatePath, explicit := r.explicitPath(trimmed); explicit {
+		matches, ok, err := r.resolvePath(candidatePath)
 		if err != nil {
 			return Result{}, err
 		}
 		if !ok {
 			return Result{}, fmt.Errorf("%w: %s", ErrNotFound, query)
 		}
-		return Result{
-			Query:     query,
-			QueryKind: QueryKindPath,
-			Status:    StatusResolved,
-			Matches:   []Match{match},
-		}, nil
+		return buildResult(query, QueryKindPath, matches), nil
 	}
 
-	// 2. Exact catalog ID lookup across all resource kinds.
-	if idMatches := r.resolveExactID(trimmed); len(idMatches) > 0 {
-		status := StatusResolved
-		if len(idMatches) > 1 {
-			status = StatusAmbiguous
+	// 2. Multi-segment query containing a path separator (e.g.
+	//    `.agents/skills/demo/SKILL.md` or `local-shared/core/alpha` or
+	//    `shared/demo.md`). Prefer an existing relative filesystem path when
+	//    present; otherwise resolve as an exact catalog ID.
+	if strings.ContainsRune(trimmed, '/') || strings.ContainsRune(trimmed, filepath.Separator) {
+		if existingPath, ok := r.existingRelativePath(trimmed); ok {
+			matches, found, err := r.resolvePath(existingPath)
+			if err != nil {
+				return Result{}, err
+			}
+			if found {
+				return buildResult(query, QueryKindPath, matches), nil
+			}
 		}
-		qKind := QueryKindID
-		if !strings.Contains(trimmed, "/") && len(idMatches) > 1 {
-			qKind = QueryKindName
+		if loadErr := r.loadErrorForSlashQuery(trimmed); loadErr != nil {
+			return Result{}, loadErr
 		}
-		return Result{
-			Query:     query,
-			QueryKind: qKind,
-			Status:    status,
-			Matches:   idMatches,
-		}, nil
+		if idMatches := r.resolveExactID(trimmed); len(idMatches) > 0 {
+			return buildResult(query, QueryKindID, idMatches), nil
+		}
+		return Result{}, fmt.Errorf("%w: %s", ErrNotFound, query)
 	}
 
-	// 3. Short name lookup across Skills, sources, user resources, MCP, prompts,
-	//    hook bundles, and plugins.
-	if nameMatches := r.resolveByName(trimmed); len(nameMatches) > 0 {
-		status := StatusResolved
-		if len(nameMatches) > 1 {
-			status = StatusAmbiguous
+	// 3. Bare single-segment query (e.g. `demo`, `alpha`, `demo.md`).
+	//    Check catalog FIRST (union of exact IDs + short names across every
+	//    resource family) so an unrelated directory in cwd never masks catalog
+	//    resources, and single-segment exact IDs never hide short-name matches.
+	if loadErr := r.loadErrorForBareQuery(); loadErr != nil {
+		return Result{}, loadErr
+	}
+	if bareMatches := r.resolveBareCatalog(trimmed); len(bareMatches) > 0 {
+		qKind := QueryKindName
+		if len(bareMatches) == 1 && bareMatches[0].ID == trimmed {
+			qKind = QueryKindID
 		}
-		return Result{
-			Query:     query,
-			QueryKind: QueryKindName,
-			Status:    status,
-			Matches:   nameMatches,
-		}, nil
+		return buildResult(query, qKind, bareMatches), nil
+	}
+
+	// 4. Bare cwd/project-relative path fallback only when no catalog resource
+	//    matched (e.g. `resolve SKILL.md` inside a skill directory).
+	if existingPath, ok := r.existingRelativePath(trimmed); ok {
+		matches, found, err := r.resolvePath(existingPath)
+		if err != nil {
+			return Result{}, err
+		}
+		if found {
+			return buildResult(query, QueryKindPath, matches), nil
+		}
 	}
 
 	return Result{}, fmt.Errorf("%w: %s", ErrNotFound, query)
 }
 
-func (r *Resolver) classifyAsPath(query string) (string, bool) {
+func buildResult(query string, qKind QueryKind, matches []Match) Result {
+	status := StatusResolved
+	if len(matches) > 1 {
+		status = StatusAmbiguous
+	}
+	return Result{
+		Query:     query,
+		QueryKind: qKind,
+		Status:    status,
+		Matches:   matches,
+	}
+}
+
+func (r *Resolver) explicitPath(query string) (string, bool) {
 	expanded := query
-	explicitPath := false
+	sep := string(filepath.Separator)
+	explicit := false
 
 	switch {
-	case strings.HasPrefix(query, "~/") || query == "~":
-		explicitPath = true
+	case query == "~" || strings.HasPrefix(query, "~/") || strings.HasPrefix(query, "~"+sep):
+		explicit = true
 		if r.userHome != "" {
 			if query == "~" {
 				expanded = r.userHome
@@ -255,13 +347,17 @@ func (r *Resolver) classifyAsPath(query string) (string, bool) {
 			}
 		}
 	case filepath.IsAbs(query),
+		query == ".",
+		query == "..",
 		strings.HasPrefix(query, "./"),
 		strings.HasPrefix(query, "../"),
-		query == ".",
-		query == "..":
-		explicitPath = true
+		strings.HasPrefix(query, "."+sep),
+		strings.HasPrefix(query, ".."+sep):
+		explicit = true
 	}
-
+	if !explicit {
+		return "", false
+	}
 	abs := expanded
 	if !filepath.IsAbs(abs) {
 		base := r.workingDir
@@ -274,32 +370,37 @@ func (r *Resolver) classifyAsPath(query string) (string, bool) {
 			abs = a
 		}
 	}
-	abs = filepath.Clean(abs)
+	return filepath.Clean(abs), true
+}
 
-	if _, err := os.Lstat(abs); err == nil {
-		return abs, true
+func (r *Resolver) existingRelativePath(query string) (string, bool) {
+	var candidates []string
+	if r.workingDir != "" {
+		candidates = append(candidates, filepath.Clean(filepath.Join(r.workingDir, query)))
 	}
-	// If relative path did not exist under workingDir, also check under projectRoot
-	// (for callers passing `--project <dir> resolve .agents/skills/demo`).
-	if !filepath.IsAbs(expanded) && r.projectRoot != "" && r.projectRoot != r.workingDir {
-		projAbs := filepath.Clean(filepath.Join(r.projectRoot, expanded))
-		if _, err := os.Lstat(projAbs); err == nil {
-			return projAbs, true
+	if r.projectRoot != "" && r.projectRoot != r.workingDir {
+		candidates = append(candidates, filepath.Clean(filepath.Join(r.projectRoot, query)))
+	}
+	if len(candidates) == 0 {
+		if abs, err := filepath.Abs(query); err == nil {
+			candidates = append(candidates, filepath.Clean(abs))
 		}
 	}
-	if explicitPath {
-		return abs, true
+	for _, c := range candidates {
+		if _, err := os.Lstat(c); err == nil {
+			return c, true
+		}
 	}
 	return "", false
 }
 
-func (r *Resolver) resolvePath(absPath string) (Match, bool, error) {
+func (r *Resolver) resolvePath(absPath string) ([]Match, bool, error) {
 	info, err := os.Lstat(absPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return Match{}, false, nil
+			return nil, false, nil
 		}
-		return Match{}, false, err
+		return nil, false, err
 	}
 
 	// 1. Check if absPath (or any ancestor directory) is a managed copy carrying
@@ -308,10 +409,10 @@ func (r *Resolver) resolvePath(absPath string) (Match, bool, error) {
 	if markerInfo, found := findAncestorManagedCopy(absPath, info); found && !markerInfo.Corrupt {
 		key := canonicalKey(markerInfo.SourcePath)
 		if match, ok := r.matchCanonicalSSOTPath(key); ok {
-			return match, true, nil
+			return []Match{match}, true, nil
 		}
 		if match, ok := r.matchOrphanedSSOTPath(key, markerInfo.SourcePath); ok {
-			return match, true, nil
+			return []Match{match}, true, nil
 		}
 	}
 
@@ -321,12 +422,18 @@ func (r *Resolver) resolvePath(absPath string) (Match, bool, error) {
 	if symErr == nil {
 		key := canonicalKey(resolved)
 		if match, ok := r.matchCanonicalSSOTPath(key); ok {
-			return match, true, nil
+			return []Match{match}, true, nil
 		}
 		if match, ok := r.matchGeneratedPromptPath(key); ok {
-			return match, true, nil
+			return []Match{match}, true, nil
 		}
-		return r.buildUnmanagedMatch(absPath, displayCanonicalPath(resolved), info), true, nil
+		if matches := r.matchMaterializedProjectionPath(key); len(matches) > 0 {
+			return matches, true, nil
+		}
+		if loadErr := r.loadErrorForPath(key); loadErr != nil {
+			return nil, false, loadErr
+		}
+		return []Match{r.buildUnmanagedMatch(absPath, displayCanonicalPath(resolved), info)}, true, nil
 	}
 
 	// 3. Dangling symlink: Lstat succeeded, EvalSymlinks failed. Inspect the raw
@@ -334,12 +441,15 @@ func (r *Resolver) resolvePath(absPath string) (Match, bool, error) {
 	if target, ok := readBrokenSymlinkTarget(absPath); ok {
 		key := canonicalKey(target)
 		if match, ok := r.matchCanonicalSSOTPath(key); ok {
-			return match, true, nil
+			return []Match{match}, true, nil
 		}
 		if match, ok := r.matchOrphanedSSOTPath(key, target); ok {
-			return match, true, nil
+			return []Match{match}, true, nil
 		}
-		return Match{
+		if loadErr := r.loadErrorForPath(key); loadErr != nil {
+			return nil, false, loadErr
+		}
+		return []Match{{
 			Managed:           false,
 			Kind:              "symlink",
 			Name:              filepath.Base(absPath),
@@ -348,10 +458,10 @@ func (r *Resolver) resolvePath(absPath string) (Match, bool, error) {
 			SourcePath:        displayCanonicalPath(target),
 			ActiveProjections: []ActiveProjection{},
 			NextAction:        fmt.Sprintf("dangling unmanaged symlink pointing outside AgentRig catalog (%s)", r.layout.Root),
-		}, true, nil
+		}}, true, nil
 	}
 
-	return r.buildUnmanagedMatch(absPath, displayCanonicalPath(absPath), info), true, nil
+	return []Match{r.buildUnmanagedMatch(absPath, displayCanonicalPath(absPath), info)}, true, nil
 }
 
 func findAncestorManagedCopy(absPath string, info os.FileInfo) (projection.ManagedCopyInfo, bool) {
@@ -401,39 +511,17 @@ func readBrokenSymlinkTarget(absPath string) (string, bool) {
 }
 
 func (r *Resolver) matchCanonicalSSOTPath(canonPath string) (Match, bool) {
-	// 1. Skills (choose deepest matching skill directory so nested skills win).
+	// 1. Skills (choose deepest matching skill directory so nested skills win,
+	//    preferring a non-symlink directory when an alias symlink resolves to
+	//    another catalog skill's directory).
 	if r.hasSkills {
-		var bestSkill *catalog.Skill
-		bestLen := -1
-		for _, src := range r.skillCatalog.Sources {
-			for i := range src.Skills {
-				skill := src.Skills[i]
-				skillCanon := canonicalKey(skill.Path)
-				if isSameOrSubpath(skillCanon, canonPath) && len(skillCanon) > bestLen {
-					s := skill
-					bestSkill = &s
-					bestLen = len(skillCanon)
-				}
-			}
-		}
-		if bestSkill != nil {
-			return r.buildSkillMatch(*bestSkill), true
+		if skill, ok := r.findCatalogSkillByCanonPath(canonPath, ""); ok {
+			return r.buildSkillMatch(skill), true
 		}
 
 		// 2. Skill sources (e.g. resolving vendor/shared/owner/repo directory itself).
-		var bestSource *catalog.Source
-		bestSrcLen := -1
-		for i := range r.skillCatalog.Sources {
-			src := r.skillCatalog.Sources[i]
-			srcCanon := canonicalKey(src.Path)
-			if isSameOrSubpath(srcCanon, canonPath) && len(srcCanon) > bestSrcLen {
-				s := src
-				bestSource = &s
-				bestSrcLen = len(srcCanon)
-			}
-		}
-		if bestSource != nil {
-			return r.buildSourceMatch(*bestSource), true
+		if src, ok := r.findCatalogSourceByCanonPath(canonPath, ""); ok {
+			return r.buildSourceMatch(src), true
 		}
 	}
 
@@ -507,6 +595,200 @@ func (r *Resolver) matchGeneratedPromptPath(canonPath string) (Match, bool) {
 		}
 	}
 	return Match{}, false
+}
+
+// matchMaterializedProjectionPath reverse-maps live materialized client files
+// and copied directories (such as MCP configs like ~/.claude.json or merged
+// hook bundle configs/plugin directories) back to every managed provider
+// currently active at canonPath.
+func (r *Resolver) matchMaterializedProjectionPath(canonPath string) []Match {
+	var matches []Match
+	seen := map[string]bool{}
+	add := func(m Match) {
+		key := m.Kind + ":" + m.ID + ":" + canonicalKey(m.SourcePath)
+		if !seen[key] {
+			seen[key] = true
+			matches = append(matches, m)
+		}
+	}
+
+	if r.hasMCP {
+		for _, name := range r.mcpCatalog.Names() {
+			server, ok := r.mcpCatalog.Server(name)
+			if !ok {
+				continue
+			}
+			m := r.buildMCPMatch(server)
+			for _, p := range m.ActiveProjections {
+				if p.Path != "" && canonicalKey(p.Path) == canonPath {
+					add(m)
+					break
+				}
+			}
+		}
+	}
+
+	for _, bundle := range r.hookBundles {
+		m := r.buildHookBundleMatch(bundle)
+		for _, p := range m.ActiveProjections {
+			if p.Path == "" {
+				continue
+			}
+			pCanon := canonicalKey(p.Path)
+			if pCanon == canonPath || (p.Mode == "copy" && isSameOrSubpath(pCanon, canonPath)) {
+				add(m)
+				break
+			}
+		}
+	}
+
+	sortMatches(matches)
+	return matches
+}
+
+func (r *Resolver) allMCPProjectionPaths() []string {
+	var paths []string
+	if r.projectRoot != "" {
+		for _, cid := range r.clients.IDsFor(client.CapabilityProjectMCP) {
+			if p, _, err := r.clients.MCPProjectFile(r.projectRoot, cid); err == nil && p != "" {
+				paths = append(paths, canonicalKey(p))
+			}
+		}
+	}
+	if r.userHome != "" {
+		for _, cid := range r.clients.IDsFor(client.CapabilityGlobalMCP) {
+			if p, _, err := r.clients.MCPUserFile(r.userHome, cid); err == nil && p != "" {
+				paths = append(paths, canonicalKey(p))
+			}
+		}
+	}
+	return paths
+}
+
+func (r *Resolver) allPromptProjectionDirs() []string {
+	if r.userHome == "" {
+		return nil
+	}
+	var dirs []string
+	for _, cid := range r.clients.IDsFor(client.CapabilitySystemPrompts) {
+		if dir, err := r.clients.UserPromptTargetDir(r.userHome, cid); err == nil && dir != "" {
+			dirs = append(dirs, canonicalKey(dir))
+		}
+	}
+	return dirs
+}
+
+func (r *Resolver) allUserResourceProjectionDirs(desc userresource.Descriptor) []string {
+	var dirs []string
+	scopes := []userresource.Scope{desc.DefaultScope}
+	if desc.IsMultiScope() {
+		scopes = []userresource.Scope{userresource.ScopeProject, userresource.ScopeGlobal}
+	}
+	for _, scope := range scopes {
+		base := r.projectRoot
+		if scope == userresource.ScopeGlobal {
+			base = r.userHome
+		}
+		if base == "" {
+			continue
+		}
+		capKind, err := desc.CapabilityFor(scope)
+		if err != nil {
+			continue
+		}
+		for _, cid := range r.clients.IDsFor(capKind) {
+			if dir, err := desc.TargetDirAt(r.clients, base, cid, scope); err == nil && dir != "" {
+				dirs = append(dirs, canonicalKey(dir))
+			}
+		}
+	}
+	return dirs
+}
+
+func (r *Resolver) userResourceSlashPrefixes(desc userresource.Descriptor) []string {
+	prefixes := []string{"shared/"}
+	for _, cid := range r.clients.IDsFor(desc.Capability) {
+		prefixes = append(prefixes, string(cid)+"/")
+	}
+	return prefixes
+}
+
+func (r *Resolver) allHookBundleProjectionTargets() (paths, dirs []string) {
+	if r.userHome == "" {
+		return nil, nil
+	}
+	for _, cid := range r.clients.IDsFor(client.CapabilityUserHooks) {
+		target, adapter, err := r.clients.UserHooks(r.userHome, cid)
+		if err != nil || target == "" {
+			continue
+		}
+		switch adapter {
+		case client.UserHooksPiExtension, client.UserHooksAgyPluginDir:
+			dirs = append(dirs, canonicalKey(target))
+		default:
+			paths = append(paths, canonicalKey(target))
+		}
+	}
+	return paths, dirs
+}
+
+func (r *Resolver) loadErrorForPath(canonPath string) error {
+	var errs []error
+	for _, le := range r.loadErrors {
+		matched := false
+		if le.ssotFile != "" && le.ssotFile == canonPath {
+			matched = true
+		}
+		if !matched && le.ssotRoot != "" && isSameOrSubpath(le.ssotRoot, canonPath) {
+			matched = true
+		}
+		for _, p := range le.projectionPaths {
+			if p == canonPath {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			for _, d := range le.projectionDirs {
+				if isSameOrSubpath(d, canonPath) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			errs = append(errs, le.err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Resolver) loadErrorForBareQuery() error {
+	if len(r.loadErrors) == 0 {
+		return nil
+	}
+	errs := make([]error, 0, len(r.loadErrors))
+	for _, le := range r.loadErrors {
+		errs = append(errs, le.err)
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Resolver) loadErrorForSlashQuery(query string) error {
+	if len(r.loadErrors) == 0 {
+		return nil
+	}
+	normalized := filepath.ToSlash(query)
+	var errs []error
+	for _, le := range r.loadErrors {
+		for _, prefix := range le.slashPrefixes {
+			if strings.HasPrefix(normalized, prefix) {
+				errs = append(errs, le.err)
+				break
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (r *Resolver) matchOrphanedSSOTPath(canonKey, displayTarget string) (Match, bool) {
@@ -631,16 +913,23 @@ func (r *Resolver) isUnderClientSkillsDir(absPath string) bool {
 
 func (r *Resolver) resolveExactID(id string) []Match {
 	var matches []Match
+	seen := map[string]bool{}
+	add := func(m Match) {
+		key := m.Kind + ":" + m.ID + ":" + canonicalKey(m.SourcePath)
+		if !seen[key] {
+			seen[key] = true
+			matches = append(matches, m)
+		}
+	}
 
 	if r.hasSkills {
+		matchedSkill := false
 		if skill, ok := r.skillCatalog.Skill(id); ok {
-			matches = append(matches, r.buildSkillMatch(skill))
+			add(r.buildSkillMatch(skill))
+			matchedSkill = true
 		}
-		if src, ok := r.skillCatalog.Source(id); ok {
-			// Avoid duplicating when a standalone local skill shares its source ID.
-			if len(matches) == 0 {
-				matches = append(matches, r.buildSourceMatch(src))
-			}
+		if src, ok := r.skillCatalog.Source(id); ok && !matchedSkill {
+			add(r.buildSourceMatch(src))
 		}
 	}
 
@@ -650,49 +939,57 @@ func (r *Resolver) resolveExactID(id string) []Match {
 			continue
 		}
 		if res, ok := cat.Resource(id); ok {
-			matches = append(matches, r.buildUserResourceMatch(desc, res))
+			add(r.buildUserResourceMatch(desc, res))
 		}
 	}
 
 	if r.hasPrompts {
 		if group, ok := r.prompts.Group(id); ok {
-			matches = append(matches, r.buildPromptMatch(group))
+			add(r.buildPromptMatch(group))
 		}
 	}
 
 	for _, bundle := range r.hookBundles {
 		if bundle.ID == id {
-			matches = append(matches, r.buildHookBundleMatch(bundle))
+			add(r.buildHookBundleMatch(bundle))
 		}
 	}
 
 	for _, m := range r.plugins {
 		if m.ID == id {
-			matches = append(matches, r.buildPluginMatch(m))
+			add(r.buildPluginMatch(m))
 		}
 	}
 
 	if r.hasMCP {
 		if server, ok := r.mcpCatalog.Server(id); ok {
-			matches = append(matches, r.buildMCPMatch(server))
+			add(r.buildMCPMatch(server))
 		}
 	}
 
-	// If a single-segment query matched e.g. a bundle/plugin/mcp AND ALSO matches
-	// skills by short name (e.g. a skill named "guard" alongside hook bundle "guard"),
-	// include those skills too so ambiguity is surfaced instead of hidden!
-	if !strings.Contains(id, "/") && r.hasSkills && len(matches) > 0 {
-		seen := make(map[string]bool, len(matches))
-		for _, m := range matches {
-			seen[m.Kind+":"+m.ID] = true
+	sortMatches(matches)
+	return matches
+}
+
+// resolveBareCatalog unions and deduplicates all exact-ID and short-name
+// candidates across every resource family for a single-segment bare query,
+// then sorts once so ambiguity is never hidden by a single-segment exact ID.
+func (r *Resolver) resolveBareCatalog(name string) []Match {
+	var matches []Match
+	seen := map[string]bool{}
+	add := func(m Match) {
+		key := m.Kind + ":" + m.ID + ":" + canonicalKey(m.SourcePath)
+		if !seen[key] {
+			seen[key] = true
+			matches = append(matches, m)
 		}
-		for _, src := range r.skillCatalog.Sources {
-			for _, skill := range src.Skills {
-				if skill.Name == id && !seen["skill:"+skill.ID] {
-					matches = append(matches, r.buildSkillMatch(skill))
-				}
-			}
-		}
+	}
+
+	for _, m := range r.resolveExactID(name) {
+		add(m)
+	}
+	for _, m := range r.resolveByName(name) {
+		add(m)
 	}
 
 	sortMatches(matches)
@@ -703,7 +1000,7 @@ func (r *Resolver) resolveByName(name string) []Match {
 	var matches []Match
 	seen := map[string]bool{}
 	add := func(m Match) {
-		key := m.Kind + ":" + m.ID + ":" + m.SourcePath
+		key := m.Kind + ":" + m.ID + ":" + canonicalKey(m.SourcePath)
 		if !seen[key] {
 			seen[key] = true
 			matches = append(matches, m)
@@ -747,6 +1044,73 @@ func (r *Resolver) resolveByName(name string) []Match {
 	return matches
 }
 
+func (r *Resolver) findCatalogSkillByCanonPath(canonPath, excludeID string) (catalog.Skill, bool) {
+	if !r.hasSkills {
+		return catalog.Skill{}, false
+	}
+	var best *catalog.Skill
+	bestLen := -1
+	bestIsSym := true
+	for _, src := range r.skillCatalog.Sources {
+		for i := range src.Skills {
+			skill := src.Skills[i]
+			if excludeID != "" && skill.ID == excludeID {
+				continue
+			}
+			skillCanon := canonicalKey(skill.Path)
+			if !isSameOrSubpath(skillCanon, canonPath) {
+				continue
+			}
+			isSym := isSymlinkPath(skill.Path)
+			if len(skillCanon) > bestLen || (len(skillCanon) == bestLen && bestIsSym && !isSym) {
+				s := skill
+				best = &s
+				bestLen = len(skillCanon)
+				bestIsSym = isSym
+			}
+		}
+	}
+	if best == nil {
+		return catalog.Skill{}, false
+	}
+	return *best, true
+}
+
+func (r *Resolver) findCatalogSourceByCanonPath(canonPath, excludeID string) (catalog.Source, bool) {
+	if !r.hasSkills {
+		return catalog.Source{}, false
+	}
+	var best *catalog.Source
+	bestLen := -1
+	bestIsSym := true
+	for i := range r.skillCatalog.Sources {
+		src := r.skillCatalog.Sources[i]
+		if excludeID != "" && src.ID == excludeID {
+			continue
+		}
+		srcCanon := canonicalKey(src.Path)
+		if !isSameOrSubpath(srcCanon, canonPath) {
+			continue
+		}
+		isSym := isSymlinkPath(src.Path)
+		if len(srcCanon) > bestLen || (len(srcCanon) == bestLen && bestIsSym && !isSym) {
+			s := src
+			best = &s
+			bestLen = len(srcCanon)
+			bestIsSym = isSym
+		}
+	}
+	if best == nil {
+		return catalog.Source{}, false
+	}
+	return *best, true
+}
+
+func isSymlinkPath(p string) bool {
+	info, err := os.Lstat(p)
+	return err == nil && info.Mode()&os.ModeSymlink != 0
+}
+
 func (r *Resolver) buildSkillMatch(skill catalog.Skill) Match {
 	src, hasSrc := r.skillCatalog.Source(skill.SourceID)
 	ownership := OwnershipUnmanaged
@@ -761,9 +1125,58 @@ func (r *Resolver) buildSkillMatch(skill catalog.Skill) Match {
 	}
 
 	projections := r.skillActiveProjections(skill)
-	skillFile := filepath.Join(skill.Path, "SKILL.md")
-	if _, err := os.Stat(skillFile); err != nil {
-		skillFile = ""
+	rawSkillFile := filepath.Join(skill.Path, "SKILL.md")
+	sourcePath := skill.Path
+	skillFile := ""
+
+	// Authoritatively verify that neither the skill directory nor its SKILL.md
+	// entry escapes the declared provider via symlinks (e.g., a local alias
+	// symlinking SKILL.md into a read-only vendor mirror).
+	dirIsSym := isSymlinkPath(skill.Path)
+	realDir, realDirErr := filepath.EvalSymlinks(skill.Path)
+	kindRootCanon := ""
+	if hasSrc {
+		kindRootCanon = canonicalKey(filepath.Join(r.layout.SkillsRoot(), string(src.Kind)))
+	}
+	dirEscaped := realDirErr == nil && (dirIsSym || (kindRootCanon != "" && !isSameOrSubpath(kindRootCanon, canonicalKey(realDir))))
+
+	if _, lstatErr := os.Lstat(rawSkillFile); lstatErr == nil {
+		realSkillFile, realFileErr := filepath.EvalSymlinks(rawSkillFile)
+		if realFileErr != nil {
+			// Dangling or unreadable SKILL.md symlink: never editable.
+			targetHint := rawSkillFile
+			if broken, ok := readBrokenSymlinkTarget(rawSkillFile); ok {
+				targetHint = displayCanonicalPath(broken)
+				if inferred, ok := r.ownershipForPath(canonicalKey(broken)); ok {
+					ownership = inferred
+				}
+			}
+			return Match{
+				Managed:           true,
+				Kind:              "skill",
+				ID:                skill.ID,
+				Name:              skill.Name,
+				Source:            skill.SourceID,
+				Ownership:         ownership,
+				Editable:          false,
+				SourcePath:        sourcePath,
+				SkillFile:         targetHint,
+				RemoteURL:         remoteURL,
+				ActiveProjections: projections,
+				NextAction:        fmt.Sprintf("non-editable symlink conflict: %s is a broken symlink pointing to %s; repair or replace the symlink before editing", rawSkillFile, targetHint),
+			}
+		}
+		dirAnchor := canonicalKey(skill.Path)
+		if realDirErr == nil {
+			dirAnchor = canonicalKey(realDir)
+		}
+		fileEscaped := !isSameOrSubpath(dirAnchor, canonicalKey(realSkillFile))
+		if dirEscaped || fileEscaped {
+			return r.buildEscapedSkillMatch(skill, rawSkillFile, realSkillFile, projections)
+		}
+		skillFile = rawSkillFile
+	} else if dirEscaped {
+		return r.buildEscapedSkillMatch(skill, skill.Path, realDir, projections)
 	}
 
 	next := skillNextAction(skill, ownership, skillFile, remoteURL, projections)
@@ -776,11 +1189,141 @@ func (r *Resolver) buildSkillMatch(skill catalog.Skill) Match {
 		Source:            skill.SourceID,
 		Ownership:         ownership,
 		Editable:          editable,
-		SourcePath:        skill.Path,
+		SourcePath:        sourcePath,
 		SkillFile:         skillFile,
 		RemoteURL:         remoteURL,
 		ActiveProjections: projections,
 		NextAction:        next,
+	}
+}
+
+func (r *Resolver) buildEscapedSkillMatch(skill catalog.Skill, rawEntry, realTarget string, projections []ActiveProjection) Match {
+	targetKey := canonicalKey(realTarget)
+	displayTarget := displayCanonicalPath(realTarget)
+	skillFile := ""
+	if info, err := os.Stat(realTarget); err == nil && !info.IsDir() {
+		skillFile = displayTarget
+	}
+
+	if targetSkill, ok := r.findCatalogSkillByCanonPath(targetKey, skill.ID); ok {
+		targetSrc, hasSrc := r.skillCatalog.Source(targetSkill.SourceID)
+		targetOwner := OwnershipUnmanaged
+		if hasSrc {
+			targetOwner = ownershipForSourceKind(targetSrc.Kind)
+		}
+		remoteURL := ""
+		if targetOwner == OwnershipVendor && hasSrc {
+			remoteURL = readVendorRemoteURL(r.layout.Root, targetSrc.Path)
+		}
+		var next string
+		switch targetOwner {
+		case OwnershipVendor:
+			if remoteURL != "" {
+				next = fmt.Sprintf("non-editable symlink conflict: %s resolves to read-only vendor mirror %s (do not edit in place); submit changes upstream at %s and refresh with: rig sources update %s", rawEntry, targetSkill.ID, remoteURL, shellQuote(targetSkill.SourceID))
+			} else {
+				next = fmt.Sprintf("non-editable symlink conflict: %s resolves to read-only vendor mirror %s (do not edit in place); edit upstream and refresh with: rig sources update %s", rawEntry, targetSkill.ID, shellQuote(targetSkill.SourceID))
+			}
+		case OwnershipArchived:
+			next = fmt.Sprintf("non-editable symlink conflict: %s resolves to archived read-only skill %s; create a local skill with: rig skills create <name>", rawEntry, targetSkill.ID)
+		default:
+			next = fmt.Sprintf("non-editable symlink conflict: %s escapes %s and points to %s (%s); resolve %s directly or replace the symlink", rawEntry, skill.Path, targetSkill.ID, displayTarget, shellQuote(targetSkill.ID))
+		}
+		return Match{
+			Managed:           true,
+			Kind:              "skill",
+			ID:                skill.ID,
+			Name:              skill.Name,
+			Source:            targetSkill.SourceID,
+			Ownership:         targetOwner,
+			Editable:          false,
+			SourcePath:        displayCanonicalPath(targetSkill.Path),
+			SkillFile:         skillFile,
+			RemoteURL:         remoteURL,
+			ActiveProjections: projections,
+			NextAction:        next,
+		}
+	}
+
+	if targetSrc, ok := r.findCatalogSourceByCanonPath(targetKey, skill.SourceID); ok {
+		targetOwner := ownershipForSourceKind(targetSrc.Kind)
+		remoteURL := ""
+		if targetOwner == OwnershipVendor {
+			remoteURL = readVendorRemoteURL(r.layout.Root, targetSrc.Path)
+		}
+		var next string
+		switch targetOwner {
+		case OwnershipVendor:
+			if remoteURL != "" {
+				next = fmt.Sprintf("non-editable symlink conflict: %s resolves inside read-only vendor mirror %s (do not edit in place); submit changes upstream at %s and refresh with: rig sources update %s", rawEntry, targetSrc.ID, remoteURL, shellQuote(targetSrc.ID))
+			} else {
+				next = fmt.Sprintf("non-editable symlink conflict: %s resolves inside read-only vendor mirror %s (do not edit in place); edit upstream and refresh with: rig sources update %s", rawEntry, targetSrc.ID, shellQuote(targetSrc.ID))
+			}
+		case OwnershipArchived:
+			next = fmt.Sprintf("non-editable symlink conflict: %s resolves inside archived read-only source %s; create a local skill with: rig skills create <name>", rawEntry, targetSrc.ID)
+		default:
+			next = fmt.Sprintf("non-editable symlink conflict: %s escapes %s into %s (%s); edit the target directly or replace the symlink", rawEntry, skill.Path, targetSrc.ID, displayTarget)
+		}
+		return Match{
+			Managed:           true,
+			Kind:              "skill",
+			ID:                skill.ID,
+			Name:              skill.Name,
+			Source:            targetSrc.ID,
+			Ownership:         targetOwner,
+			Editable:          false,
+			SourcePath:        displayCanonicalPath(targetSrc.Path),
+			SkillFile:         skillFile,
+			RemoteURL:         remoteURL,
+			ActiveProjections: projections,
+			NextAction:        next,
+		}
+	}
+
+	ownership := OwnershipUnmanaged
+	if inferred, ok := r.ownershipForPath(targetKey); ok {
+		ownership = inferred
+	}
+	sourcePath := displayTarget
+	if skillFile != "" {
+		sourcePath = filepath.Dir(displayTarget)
+	}
+	return Match{
+		Managed:           true,
+		Kind:              "skill",
+		ID:                skill.ID,
+		Name:              skill.Name,
+		Source:            skill.SourceID,
+		Ownership:         ownership,
+		Editable:          false,
+		SourcePath:        sourcePath,
+		SkillFile:         skillFile,
+		ActiveProjections: projections,
+		NextAction:        fmt.Sprintf("non-editable symlink conflict: %s escapes declared skill directory %s and resolves to %s", rawEntry, skill.Path, displayTarget),
+	}
+}
+
+func (r *Resolver) ownershipForPath(canonKey string) (Ownership, bool) {
+	skillsCanon := canonicalKey(r.layout.SkillsRoot())
+	if !isSameOrSubpath(skillsCanon, canonKey) {
+		return OwnershipUnmanaged, false
+	}
+	rel, err := filepath.Rel(skillsCanon, canonKey)
+	if err != nil {
+		return OwnershipUnmanaged, false
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) == 0 {
+		return OwnershipUnmanaged, false
+	}
+	switch parts[0] {
+	case string(catalog.SourceVendor):
+		return OwnershipVendor, true
+	case string(catalog.SourceArchived):
+		return OwnershipArchived, true
+	case string(catalog.SourceLocal):
+		return OwnershipLocal, true
+	default:
+		return OwnershipUnmanaged, false
 	}
 }
 
@@ -917,7 +1460,7 @@ func (r *Resolver) buildHookBundleMatch(bundle hooks.Bundle) Match {
 		if bm, err := hooks.NewBundleManager(r.userHome, r.layout.Root, r.clients, ""); err == nil {
 			for _, cid := range r.clients.IDsFor(client.CapabilityUserHooks) {
 				state, sErr := bm.State(bundle.ID, cid)
-				if sErr != nil || state != hooks.BundleEnabled {
+				if sErr != nil || (state != hooks.BundleEnabled && state != hooks.BundleConflict) {
 					continue
 				}
 				mode := "copy"
@@ -934,11 +1477,12 @@ func (r *Resolver) buildHookBundleMatch(bundle hooks.Bundle) Match {
 					}
 				}
 				projs = append(projs, ActiveProjection{
-					Client: string(cid),
-					Scope:  "global",
-					Mode:   mode,
-					Path:   targetPath,
-					Stale:  false,
+					Client:   string(cid),
+					Scope:    "global",
+					Mode:     mode,
+					Path:     targetPath,
+					Stale:    false,
+					Modified: state == hooks.BundleConflict,
 				})
 			}
 		}
@@ -985,7 +1529,7 @@ func (r *Resolver) buildMCPMatch(server mcp.Server) Match {
 		}
 		for _, cid := range r.clients.IDsFor(capKind) {
 			state, err := r.mcpManager.StateAt(server.Name, cid, scope)
-			if err != nil || state != mcp.StateEnabled {
+			if err != nil || (state != mcp.StateEnabled && state != mcp.StateDuplicate && state != mcp.StateConflict) {
 				continue
 			}
 			var targetPath string
@@ -995,11 +1539,12 @@ func (r *Resolver) buildMCPMatch(server mcp.Server) Match {
 				targetPath, _, _ = r.clients.MCPUserFile(r.userHome, cid)
 			}
 			projs = append(projs, ActiveProjection{
-				Client: string(cid),
-				Scope:  string(scope),
-				Mode:   "copy",
-				Path:   targetPath,
-				Stale:  false,
+				Client:   string(cid),
+				Scope:    string(scope),
+				Mode:     "copy",
+				Path:     targetPath,
+				Stale:    false,
+				Modified: state == mcp.StateConflict,
 			})
 		}
 	}
@@ -1029,11 +1574,12 @@ func (r *Resolver) skillActiveProjections(skill catalog.Skill) []ActiveProjectio
 				continue
 			}
 			projs = append(projs, ActiveProjection{
-				Client: string(info.Client),
-				Scope:  string(info.Scope),
-				Mode:   info.Mode,
-				Path:   info.Path,
-				Stale:  info.Stale,
+				Client:   string(info.Client),
+				Scope:    string(info.Scope),
+				Mode:     info.Mode,
+				Path:     info.Path,
+				Stale:    info.Stale,
+				Modified: info.Modified,
 			})
 		}
 	}
@@ -1063,19 +1609,47 @@ func skillNextAction(skill catalog.Skill, ownership Ownership, skillFile, remote
 		if editTarget == "" {
 			editTarget = skill.Path
 		}
-		var copyClients []string
+		var cleanCopyClients []string
+		seenCleanClients := map[string]bool{}
+		var modifiedCopyClients []string
+		seenModifiedClients := map[string]bool{}
+		var modifiedCopyPaths []string
+		seenModifiedPaths := map[string]bool{}
 		hasStale := false
 		for _, p := range projs {
-			if p.Mode == "copy" {
-				copyClients = append(copyClients, p.Client)
-				if p.Stale {
-					hasStale = true
+			if p.Mode != "copy" {
+				continue
+			}
+			if p.Modified {
+				if !seenModifiedClients[p.Client] {
+					seenModifiedClients[p.Client] = true
+					modifiedCopyClients = append(modifiedCopyClients, p.Client)
 				}
+				if p.Path != "" && !seenModifiedPaths[p.Path] {
+					seenModifiedPaths[p.Path] = true
+					modifiedCopyPaths = append(modifiedCopyPaths, p.Path)
+				}
+				continue
+			}
+			if !seenCleanClients[p.Client] {
+				seenCleanClients[p.Client] = true
+				cleanCopyClients = append(cleanCopyClients, p.Client)
+			}
+			if p.Stale {
+				hasStale = true
 			}
 		}
-		if len(copyClients) > 0 {
-			flagParts := make([]string, len(copyClients))
-			for i, c := range copyClients {
+		if len(modifiedCopyClients) > 0 {
+			return fmt.Sprintf(
+				"conflict: locally modified copy-mode projection at %s (%s); merge any wanted edits into %s, inspect with `rig doctor`, and remove or reconcile the modified copy before refreshing",
+				strings.Join(modifiedCopyPaths, ", "),
+				strings.Join(modifiedCopyClients, ", "),
+				editTarget,
+			)
+		}
+		if len(cleanCopyClients) > 0 {
+			flagParts := make([]string, len(cleanCopyClients))
+			for i, c := range cleanCopyClients {
 				flagParts[i] = "--client " + c
 			}
 			refresh := fmt.Sprintf("rig skills enable %s %s", shellQuote(skill.ID), strings.Join(flagParts, " "))

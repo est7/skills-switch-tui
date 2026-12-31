@@ -67,12 +67,11 @@ func readSubmoduleURLFromGitmodules(repoRoot, canonCheckout string) string {
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+		if section, _, ok := parseGitSectionHeader(line); ok {
 			if found := checkCurrent(); found != "" {
 				return found
 			}
-			header := strings.TrimSpace(line[1 : len(line)-1])
-			inSubmodule = strings.HasPrefix(strings.ToLower(header), "submodule ")
+			inSubmodule = strings.EqualFold(section, "submodule")
 			curPath = ""
 			curURL = ""
 			continue
@@ -85,7 +84,7 @@ func readSubmoduleURLFromGitmodules(repoRoot, canonCheckout string) string {
 			continue
 		}
 		key := strings.ToLower(strings.TrimSpace(k))
-		val := strings.TrimSpace(v)
+		val := parseGitConfigValue(v)
 		switch key {
 		case "path":
 			curPath = val
@@ -132,9 +131,8 @@ func readOriginURLFromGitDir(checkoutDir string) string {
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			header := strings.TrimSpace(line[1 : len(line)-1])
-			inOrigin = strings.EqualFold(header, `remote "origin"`)
+		if section, subsection, ok := parseGitSectionHeader(line); ok {
+			inOrigin = strings.EqualFold(section, "remote") && subsection == "origin"
 			continue
 		}
 		if !inOrigin {
@@ -145,10 +143,124 @@ func readOriginURLFromGitDir(checkoutDir string) string {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(k), "url") {
-			return strings.TrimSpace(v)
+			return parseGitConfigValue(v)
 		}
 	}
 	return ""
+}
+
+// parseGitSectionHeader parses a git-config(1) section header line such as
+// `[submodule "name"]` or `[remote "origin"] # comment` (plus legacy dot form
+// `[remote.origin]`), ignoring any unquoted trailing `#`/`;` comment after `]`.
+func parseGitSectionHeader(line string) (section, subsection string, ok bool) {
+	if !strings.HasPrefix(line, "[") {
+		return "", "", false
+	}
+	inQuote := false
+	escaped := false
+	closeIdx := -1
+	for i := 1; i < len(line); i++ {
+		ch := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if ch == ']' && !inQuote {
+			closeIdx = i
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return "", "", false
+	}
+	rest := strings.TrimSpace(line[closeIdx+1:])
+	if rest != "" && !strings.HasPrefix(rest, "#") && !strings.HasPrefix(rest, ";") {
+		return "", "", false
+	}
+	inner := strings.TrimSpace(line[1:closeIdx])
+	if inner == "" {
+		return "", "", false
+	}
+	if idx := strings.IndexAny(inner, " \t"); idx >= 0 {
+		section = inner[:idx]
+		subRaw := strings.TrimSpace(inner[idx+1:])
+		if len(subRaw) >= 2 && subRaw[0] == '"' && subRaw[len(subRaw)-1] == '"' {
+			subsection = parseGitConfigValue(subRaw)
+		} else {
+			subsection = subRaw
+		}
+		return section, subsection, true
+	}
+	if sec, sub, found := strings.Cut(inner, "."); found {
+		return sec, sub, true
+	}
+	return inner, "", true
+}
+
+// parseGitConfigValue decodes a Git config value per git-config(1): strips
+// unquoted trailing # or ; comments and outer whitespace, unquotes double-quoted
+// spans, and expands standard Git escapes (\", \\, \n, \t, \b).
+func parseGitConfigValue(raw string) string {
+	s := strings.TrimLeft(raw, " \t")
+	var b strings.Builder
+	b.Grow(len(s))
+	inQuote := false
+	escaped := false
+	var pendingSpace strings.Builder
+
+	flushSpace := func() {
+		if pendingSpace.Len() > 0 {
+			b.WriteString(pendingSpace.String())
+			pendingSpace.Reset()
+		}
+	}
+
+	for _, r := range s {
+		if escaped {
+			flushSpace()
+			switch r {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case 'b':
+				b.WriteByte('\b')
+			default:
+				b.WriteRune(r)
+			}
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		if r == '"' {
+			flushSpace()
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote {
+			if r == '#' || r == ';' {
+				break
+			}
+			if r == ' ' || r == '\t' {
+				pendingSpace.WriteRune(r)
+				continue
+			}
+		}
+		flushSpace()
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func canonicalKey(p string) string {

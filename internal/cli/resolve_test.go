@@ -90,4 +90,17 @@ func TestResolveCLIPathIDNameAmbiguousAndNotFoundExitFour(t *testing.T) {
 	if err != nil || !strings.Contains(string(zhHelp), "权威源路径") {
 		t.Fatalf("zh resolve --help = (%s, %v)", zhHelp, err)
 	}
+
+	// 7. Malformed optional mcp/mcp.json surfaces runtime exit 1 (never unmanaged exit 0).
+	badMCP := filepath.Join(res, "mcp", "mcp.json")
+	if err := os.MkdirAll(filepath.Dir(badMCP), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badMCP, []byte("{not-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err = runSplit(t, append(base, "resolve", badMCP)...)
+	if ExitCode(err) != ExitRuntime || stderr != "" {
+		t.Fatalf("resolve malformed mcp.json: code=%d err=%v stderr=%q stdout=%s", ExitCode(err), err, stderr, stdout)
+	}
 }

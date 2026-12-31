@@ -68,16 +68,18 @@ func InspectManagedCopy(dir string) (ManagedCopyInfo, bool, error) {
 
 // ActiveProjectionInfo reports one active projection of a catalog skill.
 type ActiveProjectionInfo struct {
-	Client catalog.Client
-	Scope  Scope
-	Mode   string // "symlink" or "copy"
-	Path   string
-	Stale  bool
+	Client   catalog.Client
+	Scope    Scope
+	Mode     string // "symlink" or "copy"
+	Path     string
+	Stale    bool
+	Modified bool
 }
 
 // ActiveProjectionAt inspects clientID in scope and returns whether skill is
 // currently projected there (either as a symlink or a managed copy), along with
-// its projection mode and whether a managed copy is stale relative to SSOT.
+// its projection mode and whether a managed copy is stale relative to SSOT or
+// locally modified (conflict).
 func (m Manager) ActiveProjectionAt(skill catalog.Skill, clientID catalog.Client, scope Scope) (ActiveProjectionInfo, bool, error) {
 	if !m.SupportsScope(clientID, scope) {
 		return ActiveProjectionInfo{}, false, nil
@@ -112,7 +114,7 @@ func (m Manager) ActiveProjectionAt(skill catalog.Skill, clientID catalog.Client
 				Stale:  false,
 			}, true, nil
 		}
-	case entryManagedCopy, entryModifiedManagedCopy:
+	case entryManagedCopy:
 		if entry.resolvedTarget != cleanSkillPath {
 			return ActiveProjectionInfo{}, false, nil
 		}
@@ -121,11 +123,24 @@ func (m Manager) ActiveProjectionAt(skill catalog.Skill, clientID catalog.Client
 			return ActiveProjectionInfo{}, false, err
 		}
 		return ActiveProjectionInfo{
-			Client: clientID,
-			Scope:  scope,
-			Mode:   "copy",
-			Path:   entryPath,
-			Stale:  health.State == StateStale,
+			Client:   clientID,
+			Scope:    scope,
+			Mode:     "copy",
+			Path:     entryPath,
+			Stale:    health.State == StateStale,
+			Modified: false,
+		}, true, nil
+	case entryModifiedManagedCopy:
+		if entry.resolvedTarget != cleanSkillPath {
+			return ActiveProjectionInfo{}, false, nil
+		}
+		return ActiveProjectionInfo{
+			Client:   clientID,
+			Scope:    scope,
+			Mode:     "copy",
+			Path:     entryPath,
+			Stale:    false,
+			Modified: true,
 		}, true, nil
 	}
 	return ActiveProjectionInfo{}, false, nil
