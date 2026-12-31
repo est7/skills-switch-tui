@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -789,5 +792,133 @@ func TestSchemaHooksRunAdvertisesMutating(t *testing.T) {
 	doc := decodeJSON[schemaCommandSpec](t, []byte(stdout))
 	if !doc.Mutating || doc.Idempotent || !doc.RawPassthrough {
 		t.Fatalf("schema hooks.run = %+v, want mutating=true idempotent=false raw_passthrough=true", doc)
+	}
+}
+
+func TestFormatPreScanRespectsSeparateFlagValues(t *testing.T) {
+	resourceRoot, _, base := mutationFixture(t)
+	// `--arg --json` supplies "--json" as the value of --arg, not as a format flag.
+	stdout, stderr, err := runSplit(t, append(base, "mcp", "add", "compat", "--command", "echo", "--arg", "--json", "--pretty")...)
+	if err != nil || stderr != "" || !strings.Contains(stdout, "compat") {
+		t.Fatalf("mcp add --arg --json --pretty: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+	raw, err := os.ReadFile(filepath.Join(resourceRoot, "mcp", "mcp.json"))
+	if err != nil || !strings.Contains(string(raw), `"--json"`) {
+		t.Fatalf("mcp.json missing literal --json arg: err=%v\n%s", err, raw)
+	}
+
+	// `--project --json` supplies "--json" as the value of persistent flag --project.
+	stdout, stderr, err = runSplit(t, "version", "--project", "--json", "--pretty")
+	if err != nil || stderr != "" || !strings.HasPrefix(stdout, "rig test") {
+		t.Fatalf("version --project --json --pretty: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+}
+
+func TestMalformedCredentialedURLNeverLeaksPasswordInValidationError(t *testing.T) {
+	badURL := "https://ci:synth-pw-777@example.invalid/owner/../repo.git"
+	// JSON mode
+	stdout, stderr, err := runSplit(t, "sources", "add", badURL)
+	if ExitCode(err) != ExitUsage || stderr != "" {
+		t.Fatalf("malformed URL json: code=%d err=%v stderr=%q stdout=%q", ExitCode(err), err, stderr, stdout)
+	}
+	if strings.Contains(stdout, "synth-pw-777") {
+		t.Fatalf("malformed URL json leaked password:\n%s", stdout)
+	}
+	cliErr, _ := decodeFailureData[any](t, []byte(stdout))
+	if cliErr.Code != ErrCodeInvalidInput {
+		t.Fatalf("error code = %q, want %q", cliErr.Code, ErrCodeInvalidInput)
+	}
+
+	// --pretty mode
+	stdout, stderr, err = runSplit(t, "sources", "add", badURL, "--pretty")
+	if ExitCode(err) != ExitUsage || stdout != "" || stderr == "" {
+		t.Fatalf("malformed URL pretty: code=%d stdout=%q stderr=%q", ExitCode(err), stdout, stderr)
+	}
+	if strings.Contains(stderr, "synth-pw-777") {
+		t.Fatalf("malformed URL pretty stderr leaked password:\n%s", stderr)
+	}
+}
+
+type signalOnWriteWriter struct {
+	buf      bytes.Buffer
+	onWrite  func()
+	signaled bool
+}
+
+func (w *signalOnWriteWriter) Write(p []byte) (int, error) {
+	if !w.signaled && w.onWrite != nil {
+		w.signaled = true
+		w.onWrite()
+	}
+	return w.buf.Write(p)
+}
+
+func TestLateSignalAfterStdoutBeginsNeverAppendsSecondEnvelope(t *testing.T) {
+	// 1. Signal arriving mid-write after stdout started emitting must NOT append a second JSON envelope.
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+
+	sw := &signalOnWriteWriter{
+		onWrite: func() {
+			cancel(&signalError{sig: syscall.SIGINT})
+		},
+	}
+	var stderr bytes.Buffer
+	root, opts := newRootCommandWithOptions("test")
+	code, _ := executeWithCommand(ctx, root, opts, []string{"schema"}, strings.NewReader(""), sw, &stderr)
+	if code != ExitOK || stderr.Len() != 0 {
+		t.Fatalf("late signal during stdout write: code=%d stderr=%q", code, stderr.String())
+	}
+	dec := json.NewDecoder(bytes.NewReader(sw.buf.Bytes()))
+	var first map[string]any
+	if err := dec.Decode(&first); err != nil {
+		t.Fatalf("first JSON value invalid: %v", err)
+	}
+	if first["ok"] != true {
+		t.Fatalf("first envelope ok = %v, want true", first["ok"])
+	}
+	var second any
+	if err := dec.Decode(&second); err != io.EOF {
+		t.Fatalf("unexpected trailing JSON value after late signal: err=%v val=%v", err, second)
+	}
+
+	// 2. Signal arriving BEFORE stdout starts emitting writes exactly one failure envelope and exits 130.
+	ctx2, cancel2 := context.WithCancelCause(context.Background())
+	cancel2(&signalError{sig: syscall.SIGINT})
+	var out2, err2 bytes.Buffer
+	root2, opts2 := newRootCommandWithOptions("test")
+	code2, _ := executeWithCommand(ctx2, root2, opts2, []string{"schema"}, strings.NewReader(""), &out2, &err2)
+	if code2 != ExitInterrupt || err2.Len() != 0 {
+		t.Fatalf("pre-emit signal: code=%d stderr=%q stdout=%q", code2, err2.String(), out2.String())
+	}
+	dec2 := json.NewDecoder(bytes.NewReader(out2.Bytes()))
+	var failEnv map[string]any
+	if err := dec2.Decode(&failEnv); err != nil || failEnv["ok"] != false {
+		t.Fatalf("pre-emit signal envelope = (%v, %v), want single ok=false envelope", failEnv, err)
+	}
+	var extra any
+	if err := dec2.Decode(&extra); err != io.EOF {
+		t.Fatalf("unexpected second JSON value on pre-emit signal: err=%v val=%v", err, extra)
+	}
+}
+
+func TestSkillsDeleteDryRunChecksReadOnlyStagingParentPermission(t *testing.T) {
+	if goruntime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0555 permission enforcement requires non-root POSIX")
+	}
+	resourceRoot, _, base := mutationFixture(t)
+	parentDir := filepath.Join(resourceRoot, "skills", "local", "shared", "core")
+	if err := os.Chmod(parentDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parentDir, 0o755) })
+
+	stdout, stderr, err := runSplit(t, append(base, "skills", "delete", "local-shared/core/alpha", "--dry-run")...)
+	if ExitCode(err) != ExitAuth || stderr != "" {
+		t.Fatalf("dry-run with 0555 staging parent: code=%d err=%v stderr=%q stdout=%q", ExitCode(err), err, stderr, stdout)
+	}
+	cliErr, _ := decodeFailureData[any](t, []byte(stdout))
+	if cliErr.Code != ErrCodePermissionDenied {
+		t.Fatalf("error code = %q, want %q", cliErr.Code, ErrCodePermissionDenied)
 	}
 }

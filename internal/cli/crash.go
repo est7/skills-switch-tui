@@ -48,16 +48,11 @@ func redactCrashStack(s string) string {
 }
 
 // redactCrashArgs retains ONLY recognized subcommand names from root's command
-// tree and recognized flag names (without values). Every positional argument
-// and flag value is replaced with "<redacted>" so structured payloads such as
-// inline MCP JSON never reach crash reports.
+// tree and recognized flag names (without values), using the same command-aware
+// pflag lookup as dispatch. Every positional argument and flag value becomes
+// "<redacted>" so structured payloads such as inline MCP JSON never reach crash
+// reports.
 func redactCrashArgs(root *cobra.Command, args []string) []string {
-	knownBoolFlags := map[string]bool{}
-	knownValueFlags := map[string]bool{}
-	if root != nil {
-		collectKnownFlags(root, knownBoolFlags, knownValueFlags)
-	}
-
 	cur := root
 	out := make([]string, 0, len(args))
 	expectValue := false
@@ -81,10 +76,15 @@ func redactCrashArgs(root *cobra.Command, args []string) []string {
 		if strings.HasPrefix(arg, "--") {
 			name, _, hasEq := strings.Cut(arg, "=")
 			flagName := strings.TrimPrefix(name, "--")
-			switch {
-			case knownBoolFlags[flagName]:
+			if flagName == "help" {
 				out = append(out, name)
-			case knownValueFlags[flagName]:
+				continue
+			}
+			f := lookupCommandFlag(cur, flagName)
+			switch {
+			case f != nil && f.Value.Type() == "bool":
+				out = append(out, name)
+			case f != nil:
 				out = append(out, name)
 				if hasEq {
 					out = append(out, "<redacted>")
@@ -99,6 +99,15 @@ func redactCrashArgs(root *cobra.Command, args []string) []string {
 		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			if arg == "-h" || arg == "-y" {
 				out = append(out, arg)
+			} else if len(arg) == 2 {
+				if f := lookupCommandShorthand(cur, arg[1:]); f != nil {
+					out = append(out, arg)
+					if f.Value.Type() != "bool" {
+						expectValue = true
+					}
+				} else {
+					out = append(out, "<redacted>")
+				}
 			} else {
 				out = append(out, "<redacted>")
 			}
@@ -116,22 +125,6 @@ func redactCrashArgs(root *cobra.Command, args []string) []string {
 	return out
 }
 
-func collectKnownFlags(cmd *cobra.Command, boolFlags, valueFlags map[string]bool) {
-	record := func(name, typ string) {
-		if typ == "bool" {
-			boolFlags[name] = true
-		} else {
-			valueFlags[name] = true
-		}
-	}
-	cmd.PersistentFlags().VisitAll(func(f *pflagFlag) { record(f.Name, f.Value.Type()) })
-	cmd.Flags().VisitAll(func(f *pflagFlag) { record(f.Name, f.Value.Type()) })
-	boolFlags["help"] = true
-	for _, child := range cmd.Commands() {
-		collectKnownFlags(child, boolFlags, valueFlags)
-	}
-}
-
 func findDirectSubcommand(parent *cobra.Command, token string) *cobra.Command {
 	for _, child := range parent.Commands() {
 		if child.Name() == token {
@@ -144,15 +137,6 @@ func findDirectSubcommand(parent *cobra.Command, token string) *cobra.Command {
 		}
 	}
 	return nil
-}
-
-func isKnownBoolFlag(flag string) bool {
-	switch flag {
-	case "--json", "--pretty", "--help", "--version", "--dry-run", "--archive", "--yes", "--all", "--clear-repos", "--repos", "--text":
-		return true
-	default:
-		return false
-	}
 }
 
 // writeCrashDump writes a redacted JSON crash report to

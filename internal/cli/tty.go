@@ -9,11 +9,22 @@ import (
 // Production code leaves it nil.
 var terminalOverride func(stream any) (isTTY bool, handled bool)
 
+type writerUnwrapper interface {
+	Unwrap() io.Writer
+}
+
 func isTerminalWriter(w io.Writer) bool {
-	if terminalOverride != nil {
-		if tty, handled := terminalOverride(w); handled {
-			return tty
+	for {
+		if terminalOverride != nil {
+			if tty, handled := terminalOverride(w); handled {
+				return tty
+			}
 		}
+		if u, ok := w.(writerUnwrapper); ok {
+			w = u.Unwrap()
+			continue
+		}
+		break
 	}
 	f, ok := w.(*os.File)
 	if !ok || f == nil {

@@ -393,6 +393,9 @@ func newSkillDeleteCommand(options *rootOptions) *cobra.Command {
 				if preflightErr != nil {
 					return preflightErr
 				}
+				if localErr := catalog.PreflightRemoveLocalResource(runtime.catalog.Root, plan.path); localErr != nil {
+					return localErr
+				}
 				out := skillDeleteOutput{
 					ID:          id,
 					Group:       plan.isGroup,

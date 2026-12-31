@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/est7/agentrig/internal/source"
 	"github.com/spf13/cobra"
 )
 
@@ -86,6 +87,13 @@ func metaFor(cmd *cobra.Command, complete bool) Meta {
 
 // emitSuccess is the sole emitter for structured command output.
 func emitSuccess(cmd *cobra.Command, options *rootOptions, data any, opts emitOptions, renderText func(io.Writer) error) error {
+	// Decide outcome before writing any bytes to stdout so a pre-emission signal
+	// emits one failure envelope instead of starting a success envelope.
+	if cmd != nil {
+		if _, sigErr, ok := signalExitFromContext(cmd.Context(), nil); ok {
+			return sigErr
+		}
+	}
 	format := resolveFormat(cmd, options)
 	if format == FormatJSON {
 		payload := data
@@ -172,7 +180,7 @@ func emitError(stdout, stderr io.Writer, format OutputFormat, fields []string, c
 		_, _ = fmt.Fprintln(stderr, ansi.Strip(err.Error()))
 		return ExitCode(err)
 	}
-	cliErr := classifyError(err, cmd)
+	cliErr := sanitizeCLIError(classifyError(err, cmd))
 	code := ExitCodeForErrorCode(cliErr.Code)
 	if sigCode, _, ok := signalExitFromError(err); ok {
 		code = sigCode
@@ -205,6 +213,18 @@ func emitError(stdout, stderr io.Writer, format OutputFormat, fields []string, c
 		_, _ = fmt.Fprintf(stderr, "next: %s\n", ansi.Strip(cliErr.NextAction))
 	}
 	return code
+}
+
+func sanitizeCLIError(err *CLIError) *CLIError {
+	if err == nil {
+		return nil
+	}
+	cp := *err
+	cp.Message = source.SanitizeOutput(cp.Message)
+	cp.Hint = source.SanitizeOutput(cp.Hint)
+	cp.NextAction = source.SanitizeOutput(cp.NextAction)
+	cp.DetailsText = source.SanitizeOutput(cp.DetailsText)
+	return &cp
 }
 
 func writeEnvelopeJSON(w io.Writer, value any) error {

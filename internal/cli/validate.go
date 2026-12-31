@@ -8,6 +8,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/est7/agentrig/internal/source"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -92,34 +93,43 @@ func isWhitespaceRune(r rune) bool {
 }
 
 func safeQuoteInput(v string) string {
+	v = source.SanitizeOutput(v)
 	if len(v) > 80 {
 		v = v[:80] + "…"
 	}
 	return strconv.QuoteToASCII(v)
 }
 
+func safeQuoteForKind(v string, kind InputKind) string {
+	if kind == KindURL {
+		v = source.SanitizeURL(v)
+	}
+	return safeQuoteInput(v)
+}
+
 // validateValue checks v against kind before any I/O. Returns nil when valid.
 func validateValue(label, v string, kind InputKind) *CLIError {
+	quoted := func() string { return safeQuoteForKind(v, kind) }
 	if !utf8.ValidString(v) {
-		return invalidInputError("%s %s is not valid UTF-8", label, safeQuoteInput(v))
+		return invalidInputError("%s %s is not valid UTF-8", label, quoted())
 	}
 	for _, r := range v {
 		switch {
 		case r == 0x1b:
-			return invalidInputError("%s %s contains an ANSI escape sequence", label, safeQuoteInput(v))
+			return invalidInputError("%s %s contains an ANSI escape sequence", label, quoted())
 		case isBidiRune(r):
-			return invalidInputError("%s %s contains a Unicode bidi override/isolate character", label, safeQuoteInput(v))
+			return invalidInputError("%s %s contains a Unicode bidi override/isolate character", label, quoted())
 		case isTagRune(r):
-			return invalidInputError("%s %s contains a Unicode tag character", label, safeQuoteInput(v))
+			return invalidInputError("%s %s contains a Unicode tag character", label, quoted())
 		case r == 0x7F || (r >= 0x80 && r <= 0x9F):
-			return invalidInputError("%s %s contains a DEL or C1 control character", label, safeQuoteInput(v))
+			return invalidInputError("%s %s contains a DEL or C1 control character", label, quoted())
 		case isControlRune(r):
 			if kind == KindBody && (r == '\n' || r == '\r' || r == '\t') {
 				continue
 			}
-			return invalidInputError("%s %s contains a control character", label, safeQuoteInput(v))
+			return invalidInputError("%s %s contains a control character", label, quoted())
 		case isZeroWidthRune(r) && kind != KindBody:
-			return invalidInputError("%s %s contains a zero-width character", label, safeQuoteInput(v))
+			return invalidInputError("%s %s contains a zero-width character", label, quoted())
 		}
 	}
 
@@ -136,11 +146,11 @@ func validateValue(label, v string, kind InputKind) *CLIError {
 			return invalidInputError("%s must not be empty", label)
 		}
 		if strings.Contains(v, "..") {
-			return invalidInputError("%s %s must not contain '..'", label, safeQuoteInput(v))
+			return invalidInputError("%s %s must not contain '..'", label, quoted())
 		}
 		for _, r := range v {
 			if isWhitespaceRune(r) {
-				return invalidInputError("%s %s must not contain whitespace", label, safeQuoteInput(v))
+				return invalidInputError("%s %s must not contain whitespace", label, quoted())
 			}
 		}
 		return nil
@@ -160,25 +170,25 @@ func validateValue(label, v string, kind InputKind) *CLIError {
 			return invalidInputError("%s must not be empty", label)
 		}
 		if strings.Contains(v, "..") {
-			return invalidInputError("%s %s must not contain '..'", label, safeQuoteInput(v))
+			return invalidInputError("%s %s must not contain '..'", label, quoted())
 		}
 		for _, r := range v {
 			switch {
 			case isWhitespaceRune(r):
-				return invalidInputError("%s %s must not contain whitespace", label, safeQuoteInput(v))
+				return invalidInputError("%s %s must not contain whitespace", label, quoted())
 			case r == '\\':
-				return invalidInputError("%s %s must not contain backslash", label, safeQuoteInput(v))
+				return invalidInputError("%s %s must not contain backslash", label, quoted())
 			case r == '?' || r == '#':
-				return invalidInputError("%s %s must not contain URL query or fragment characters", label, safeQuoteInput(v))
+				return invalidInputError("%s %s must not contain URL query or fragment characters", label, quoted())
 			case r == '%':
-				return invalidInputError("%s %s must not contain percent-encoding", label, safeQuoteInput(v))
+				return invalidInputError("%s %s must not contain percent-encoding", label, quoted())
 			case r == '/' && (kind == KindID || kind == KindCommand):
-				return invalidInputError("%s %s must not contain '/'", label, safeQuoteInput(v))
+				return invalidInputError("%s %s must not contain '/'", label, quoted())
 			}
 		}
 		if kind == KindCatalogID {
 			if strings.HasPrefix(v, "/") || strings.HasSuffix(v, "/") || strings.Contains(v, "//") {
-				return invalidInputError("%s %s has an empty path segment", label, safeQuoteInput(v))
+				return invalidInputError("%s %s has an empty path segment", label, quoted())
 			}
 		}
 		return nil
