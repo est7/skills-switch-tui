@@ -2,13 +2,56 @@ package cli
 
 import (
 	"encoding/json"
+	"strings"
+	"unicode"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 )
 
 // DefaultListLimit bounds list responses to keep agent context windows small.
 // Pass --limit 0 to return every item.
 const DefaultListLimit = 100
+
+// MaxListSnippetRunes caps untrusted text snippets (such as SKILL.md
+// descriptions) in list views to protect agent context windows (R4).
+const MaxListSnippetRunes = 200
+
+// sanitizeListSnippet strips ANSI escapes, control characters, bidi
+// overrides/isolates, tag characters, and zero-width characters, collapses
+// whitespace, and bounds the result to at most maxRunes runes.
+func sanitizeListSnippet(raw string, maxRunes int) string {
+	if raw == "" || maxRunes <= 0 {
+		return ""
+	}
+	cleaned := ansi.Strip(raw)
+	var b strings.Builder
+	b.Grow(min(len(cleaned), maxRunes*4))
+	prevSpace := false
+	for _, r := range cleaned {
+		switch {
+		case unicode.IsSpace(r):
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+		case isControlRune(r) || isBidiRune(r) || isTagRune(r) || isZeroWidthRune(r):
+			continue
+		default:
+			b.WriteRune(r)
+			prevSpace = false
+		}
+	}
+	s := strings.TrimSpace(b.String())
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return strings.TrimRight(string(runes[:maxRunes-3]), " ") + "..."
+}
 
 type listFlags struct {
 	limit  int

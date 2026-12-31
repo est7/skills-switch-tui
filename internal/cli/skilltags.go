@@ -74,7 +74,9 @@ func newSkillTagListCommand(options *rootOptions) *cobra.Command {
 			}
 			all := make([]tagListItem, 0, len(runtime.catalog.Tags))
 			for _, tag := range runtime.catalog.Tags {
-				all = append(all, toTagListItem(tag))
+				item := toTagListItem(tag)
+				item.Description = sanitizeListSnippet(item.Description, MaxListSnippetRunes)
+				all = append(all, item)
 			}
 			items, total, truncated := paginate(all, lf.limit, lf.offset)
 			out := tagListOutput{Items: items, Total: total, Truncated: truncated}

@@ -140,6 +140,9 @@ func newPluginListCommand(options *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			for i := range all {
+				all[i].Description = sanitizeListSnippet(all[i].Description, MaxListSnippetRunes)
+			}
 			items, total, truncated := paginate(all, lf.limit, lf.offset)
 			output := pluginListOutput{
 				Root:      rt.resources.PluginsRoot(),

@@ -11,6 +11,7 @@ import (
 	"github.com/est7/agentrig/internal/mcp"
 	"github.com/est7/agentrig/internal/project"
 	"github.com/est7/agentrig/internal/projection"
+	"github.com/est7/agentrig/internal/source"
 	"github.com/est7/agentrig/internal/systemprompt"
 	"github.com/est7/agentrig/internal/userresource"
 	"github.com/spf13/cobra"
@@ -234,6 +235,14 @@ func classifyError(err error, cmd *cobra.Command) *CLIError {
 	if errors.As(err, &cliErr) {
 		return cliErr
 	}
+	if _, sigErr, ok := signalExitFromError(err); ok {
+		return newCLIError(ErrCodeInternal, "%s", sigErr.Error()).WithCause(sigErr)
+	}
+	if errors.Is(err, source.ErrAuthRequired) {
+		return newCLIError(ErrCodeAuthRequired, "%s", source.SanitizeOutput(err.Error())).
+			WithHint("authenticate with Git (SSH key or credential helper) and retry").
+			WithCause(err)
+	}
 	var projConflict *projection.ConflictError
 	var hooksConflict *hooks.ConflictError
 	var mcpConflict *mcp.ConflictError
@@ -243,17 +252,17 @@ func classifyError(err error, cmd *cobra.Command) *CLIError {
 		errors.As(err, &mcpConflict) ||
 		errors.As(err, &promptConflict) ||
 		userresource.IsConflictError(err) {
-		return conflictError("%s", err.Error()).WithCause(err)
+		return conflictError("%s", source.SanitizeOutput(err.Error())).WithCause(err)
 	}
 	if errors.Is(err, project.ErrNotGitProject) {
-		return preconditionError("%s", err.Error()).
+		return preconditionError("%s", source.SanitizeOutput(err.Error())).
 			WithHint("run inside a Git repository or pass --project <dir>").
 			WithCause(err)
 	}
 	if errors.Is(err, os.ErrPermission) {
-		return newCLIError(ErrCodePermissionDenied, "%s", err.Error()).WithCause(err)
+		return newCLIError(ErrCodePermissionDenied, "%s", source.SanitizeOutput(err.Error())).WithCause(err)
 	}
-	msg := err.Error()
+	msg := source.SanitizeOutput(err.Error())
 	if strings.HasPrefix(msg, "unknown command ") ||
 		strings.HasPrefix(msg, "unknown flag:") ||
 		strings.HasPrefix(msg, "unknown shorthand flag:") ||
@@ -284,6 +293,9 @@ func ExitCode(err error) int {
 	var exit *ExitError
 	if errors.As(err, &exit) {
 		return exit.Code
+	}
+	if sigCode, _, ok := signalExitFromError(err); ok {
+		return sigCode
 	}
 	if errors.Is(err, context.Canceled) {
 		return ExitInterrupt

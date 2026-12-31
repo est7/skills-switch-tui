@@ -116,7 +116,7 @@ func newHooksBundleListCommand(options *rootOptions) *cobra.Command {
 				}
 				all = append(all, hooksBundleView{
 					ID:          bundle.ID,
-					Description: bundle.Description,
+					Description: sanitizeListSnippet(bundle.Description, MaxListSnippetRunes),
 					Handlers:    handlers,
 					Clients:     clientStates,
 				})

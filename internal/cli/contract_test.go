@@ -433,7 +433,7 @@ func TestPanicRecoveryWritesRedactedCrashDumpAndExitsOne(t *testing.T) {
 	root.AddCommand(&cobra.Command{
 		Use: "boom",
 		RunE: func(*cobra.Command, []string) error {
-			panic("fatal leak API_TOKEN=super-secret-value Bearer eyJhbGciOi123456")
+			panic(`{"credential":"panic-secret-marker-999","token":"eyJhbGciOi123456"}`)
 		},
 	})
 
@@ -442,7 +442,7 @@ func TestPanicRecoveryWritesRedactedCrashDumpAndExitsOne(t *testing.T) {
 		context.Background(),
 		root,
 		opts,
-		[]string{"boom", "--resources", "PASSWORD=my-db-pass"},
+		[]string{"boom", `{"mcpServers":{"x":{"env":{"API_KEY":"argv-secret-marker-888"}}}}`, "--resources", "PASSWORD=my-db-pass"},
 		strings.NewReader(""),
 		&stdout,
 		&stderr,
@@ -461,10 +461,10 @@ func TestPanicRecoveryWritesRedactedCrashDumpAndExitsOne(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
 		t.Fatalf("panic stdout is not JSON: %v\n%s", err, stdout.String())
 	}
-	if env.OK || env.Error == nil || env.Error.Code != ErrCodeInternal || env.Meta.TraceID != "trace-panic-42" {
+	if env.OK || env.Error == nil || env.Error.Code != ErrCodeInternal || env.Error.Message != "rig panicked unexpectedly" || env.Meta.TraceID != "trace-panic-42" {
 		t.Fatalf("panic envelope = %+v", env)
 	}
-	for _, secret := range []string{"super-secret-value", "eyJhbGciOi123456", "my-db-pass"} {
+	for _, secret := range []string{"panic-secret-marker-999", "argv-secret-marker-888", "eyJhbGciOi123456", "my-db-pass"} {
 		if strings.Contains(stdout.String(), secret) {
 			t.Fatalf("panic stdout leaked secret %q:\n%s", secret, stdout.String())
 		}
@@ -487,12 +487,307 @@ func TestPanicRecoveryWritesRedactedCrashDumpAndExitsOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	dumpStr := string(rawDump)
-	if !strings.Contains(dumpStr, `"trace_id": "trace-panic-42"`) || !strings.Contains(dumpStr, "<redacted>") {
-		t.Fatalf("crash dump missing trace_id or redaction marker:\n%s", dumpStr)
+	if !strings.Contains(dumpStr, `"trace_id": "trace-panic-42"`) || !strings.Contains(dumpStr, "<redacted>") || !strings.Contains(dumpStr, `"panic_type": "string"`) {
+		t.Fatalf("crash dump missing trace_id, panic_type, or redaction marker:\n%s", dumpStr)
 	}
-	for _, secret := range []string{"super-secret-value", "eyJhbGciOi123456", "my-db-pass"} {
+	for _, secret := range []string{"panic-secret-marker-999", "argv-secret-marker-888", "eyJhbGciOi123456", "my-db-pass"} {
 		if strings.Contains(dumpStr, secret) {
 			t.Fatalf("crash dump leaked secret %q:\n%s", secret, dumpStr)
 		}
+	}
+}
+
+func TestMCPImportAndUnicodeWhitespaceZeroTrustValidation(t *testing.T) {
+	resourceRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	if err := os.Mkdir(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"--resources", resourceRoot, "--project", projectRoot}
+
+	// JSON-escaped U+202E inside mcp import (inline, --file, and stdin) must be rejected exit 2 before catalog mutation.
+	escapedPayload := `{"mcpServers":{"bad":{"command":"npx","args":["hello\u202eworld"]}}}`
+	stdout, stderr, err := runSplit(t, append(base, "mcp", "import", escapedPayload)...)
+	if ExitCode(err) != ExitUsage || stderr != "" {
+		t.Fatalf("mcp import escaped bidi inline: code=%d err=%v stderr=%q stdout=%q", ExitCode(err), err, stderr, stdout)
+	}
+	cliErr, _ := decodeFailureData[any](t, []byte(stdout))
+	if cliErr.Code != ErrCodeInvalidInput {
+		t.Fatalf("escaped bidi error code = %q, want %q", cliErr.Code, ErrCodeInvalidInput)
+	}
+
+	defFile := filepath.Join(t.TempDir(), "escaped.json")
+	if err := os.WriteFile(defFile, []byte(escapedPayload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runSplit(t, append(base, "mcp", "import", "--file", defFile)...); ExitCode(err) != ExitUsage {
+		t.Fatalf("mcp import --file escaped bidi exited %d, want %d", ExitCode(err), ExitUsage)
+	}
+
+	var stdinOut, stdinErr bytes.Buffer
+	code, _ := executeInternal(context.Background(), "test", append(base, "mcp", "import"), strings.NewReader(escapedPayload), &stdinOut, &stdinErr)
+	if code != ExitUsage || stdinErr.Len() != 0 {
+		t.Fatalf("mcp import stdin escaped bidi: code=%d stderr=%q stdout=%q", code, stdinErr.String(), stdinOut.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(resourceRoot, "mcp", "mcp.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected mcp import created mcp.json: %v", statErr)
+	}
+
+	// Empty stdin mcp import against an absent catalog must still fail with usage exit 2 (not exit 1).
+	absentRes := filepath.Join(t.TempDir(), "no-resources")
+	if _, _, err := runSplit(t, "--resources", absentRes, "mcp", "import"); ExitCode(err) != ExitUsage {
+		t.Fatalf("mcp import empty stdin on absent catalog exited %d (err=%v), want %d", ExitCode(err), err, ExitUsage)
+	}
+
+	// Interior Unicode whitespace (U+2003 EM SPACE) in ID must fail with exit 2 invalid_input.
+	stdout, _, err = runSplit(t, append(base, "skills", "show", "local-shared/grp/a\u2003b")...)
+	if ExitCode(err) != ExitUsage {
+		t.Fatalf("skills show Unicode whitespace exited %d (err=%v), want %d", ExitCode(err), err, ExitUsage)
+	}
+	cliErr, _ = decodeFailureData[any](t, []byte(stdout))
+	if cliErr.Code != ErrCodeInvalidInput {
+		t.Fatalf("Unicode whitespace error code = %q, want %q", cliErr.Code, ErrCodeInvalidInput)
+	}
+
+	// Unsupported MCP transport fails with exit 2 usage before catalog I/O.
+	if _, _, err := runSplit(t, "--resources", absentRes, "mcp", "add", "sample", "--transport", "nonsense", "--command", "npx"); ExitCode(err) != ExitUsage {
+		t.Fatalf("mcp add --transport nonsense exited %d (err=%v), want %d", ExitCode(err), err, ExitUsage)
+	}
+
+	// Missing explicit --project exits 4 not_found (not exit 1).
+	if err := os.MkdirAll(filepath.Join(resourceRoot, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missingProj := filepath.Join(t.TempDir(), "absent-project")
+	stdout, _, err = runSplit(t, "--resources", resourceRoot, "--project", missingProj, "skills", "show", "local-shared/core/alpha")
+	if ExitCode(err) != ExitNotFound {
+		t.Fatalf("skills show --project <absent> exited %d (err=%v), want %d", ExitCode(err), err, ExitNotFound)
+	}
+	cliErr, _ = decodeFailureData[any](t, []byte(stdout))
+	if cliErr.Code != ErrCodeNotFound {
+		t.Fatalf("missing project error code = %q, want %q", cliErr.Code, ErrCodeNotFound)
+	}
+}
+
+func TestHelpAndEarlyErrorFormatSelectionParity(t *testing.T) {
+	// Piped --bad --pretty=true outputs plain error on stderr and empty stdout.
+	stdout, stderr, err := runSplit(t, "version", "--bad", "--pretty=true")
+	if ExitCode(err) != ExitUsage || stdout != "" || !strings.Contains(stderr, "unknown flag") {
+		t.Fatalf("piped --bad --pretty=true: code=%d stdout=%q stderr=%q", ExitCode(err), stdout, stderr)
+	}
+
+	// --bad --json=true outputs JSON error on stdout and empty stderr.
+	stdout, stderr, err = runSplit(t, "version", "--bad", "--json=true")
+	if ExitCode(err) != ExitUsage || stderr != "" {
+		t.Fatalf("--bad --json=true: code=%d stdout=%q stderr=%q", ExitCode(err), stdout, stderr)
+	}
+	cliErr, _ := decodeFailureData[any](t, []byte(stdout))
+	if cliErr.Code != ErrCodeUsage {
+		t.Fatalf("--bad --json=true code = %q, want usage", cliErr.Code)
+	}
+
+	// Piped `rig skills list --help` emits JSON schema (matching normal piped output).
+	stdout, stderr, err = runSplit(t, "skills", "list", "--help")
+	if err != nil || stderr != "" {
+		t.Fatalf("piped skills list --help: err=%v stderr=%q", err, stderr)
+	}
+	cmdDoc := decodeJSON[schemaCommandSpec](t, []byte(stdout))
+	if cmdDoc.Path != "rig skills list" || !cmdDoc.List {
+		t.Fatalf("piped skills list --help schema = %+v", cmdDoc)
+	}
+
+	// Mutually exclusive --json --pretty with --help fails with exit 2.
+	for _, bad := range [][]string{
+		{"--json", "--pretty", "--help"},
+		{"--json=true", "--pretty=true", "--help"},
+		{"--fields", "path", "--pretty", "--help"},
+		{"--fields", "../bad", "--help"},
+	} {
+		if _, _, err := runSplit(t, bad...); ExitCode(err) != ExitUsage {
+			t.Fatalf("%v exited %d (err=%v), want %d", bad, ExitCode(err), err, ExitUsage)
+		}
+	}
+}
+
+func TestSkillsDeleteDryRunRunsRealRetirementPreflight(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	resourceRoot, projectRoot, base := mutationFixture(t)
+	id := "local-shared/core/alpha"
+
+	// Enable as Agy managed copy under .agents/skills/alpha.
+	if _, _, err := runSplit(t, append(base, "skills", "enable", id, "--client", "agy")...); err != nil {
+		t.Fatalf("enable agy: %v", err)
+	}
+	copyPath := filepath.Join(projectRoot, ".agents", "skills", "alpha")
+
+	// Clean copy: --dry-run succeeds and reports planned retirement.
+	stdout, stderr, err := runSplit(t, append(base, "skills", "delete", id, "--dry-run")...)
+	if err != nil || stderr != "" {
+		t.Fatalf("clean dry-run failed: err=%v stderr=%q", err, stderr)
+	}
+	dry := decodeJSON[skillDeleteOutput](t, []byte(stdout))
+	if !dry.DryRun || dry.Changed || len(dry.Retirements) != 1 {
+		t.Fatalf("clean dry-run output = %+v, want 1 planned retirement", dry)
+	}
+
+	// Modify the managed copy locally: --dry-run MUST reject with exit 5 conflict, matching confirmed delete.
+	if err := os.WriteFile(filepath.Join(copyPath, "local-edit.txt"), []byte("user edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err = runSplit(t, append(base, "skills", "delete", id, "--dry-run")...)
+	if ExitCode(err) != ExitConflict || stderr != "" {
+		t.Fatalf("modified-copy dry-run: code=%d err=%v stderr=%q stdout=%q", ExitCode(err), err, stderr, stdout)
+	}
+	cliErr, _ := decodeFailureData[any](t, []byte(stdout))
+	if cliErr.Code != ErrCodeConflict {
+		t.Fatalf("modified-copy dry-run error code = %q, want %q", cliErr.Code, ErrCodeConflict)
+	}
+	if _, statErr := os.Stat(filepath.Join(resourceRoot, "skills", "local", "shared", "core", "alpha")); statErr != nil {
+		t.Fatalf("dry-run mutated SSOT: %v", statErr)
+	}
+}
+
+func TestFieldsProjectsIncompletePartialData(t *testing.T) {
+	f, base := auditFixture(t, true)
+	// Point Claude settings at invalid JSON so hooks audit --client claude exits 6 incomplete.
+	if err := os.WriteFile(filepath.Join(f.Home, ".claude", "settings.json"), []byte("{not-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := runSplit(t, append(base, "hooks", "audit", "--client", "claude", "--fields", "complete")...)
+	if ExitCode(err) != ExitIncomplete || stderr != "" {
+		t.Fatalf("incomplete audit --fields complete: code=%d err=%v stderr=%q stdout=%q", ExitCode(err), err, stderr, stdout)
+	}
+	cliErr, data := decodeFailureData[map[string]any](t, []byte(stdout))
+	if cliErr.Code != ErrCodeIncomplete {
+		t.Fatalf("error code = %q, want %q", cliErr.Code, ErrCodeIncomplete)
+	}
+	if len(data) != 1 || data["complete"] != false {
+		t.Fatalf("projected partial data = %+v, want only {complete: false}", data)
+	}
+}
+
+func TestSkillsListBoundsAndSanitizesUntrustedDescription(t *testing.T) {
+	resourceRoot := t.TempDir()
+	projectRoot := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	if err := os.Mkdir(filepath.Join(projectRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	longDesc := strings.Repeat("a", 22000) + "\x1b[31m\u202e"
+	skillDir := filepath.Join(resourceRoot, "skills", "local", "shared", "grp", "noisy")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "---\nname: noisy\ndescription: \"" + strings.Repeat("a", 22000) + "\\u001b[31m\\u202e\"\n---\n"
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = longDesc
+
+	stdout, stderr, err := runSplit(t, "--resources", resourceRoot, "--project", projectRoot, "skills", "list", "--scope", "global", "--limit", "1")
+	if err != nil || stderr != "" {
+		t.Fatalf("skills list: err=%v stderr=%q", err, stderr)
+	}
+	listed := decodeJSON[listOutput](t, []byte(stdout))
+	if len(listed.Items) != 1 {
+		t.Fatalf("items = %+v", listed.Items)
+	}
+	desc := listed.Items[0].Description
+	if got := len([]rune(desc)); got > MaxListSnippetRunes {
+		t.Fatalf("list description length = %d runes, want <= %d", got, MaxListSnippetRunes)
+	}
+	if !strings.HasSuffix(desc, "...") {
+		t.Fatalf("truncated description missing ellipsis: %q", desc)
+	}
+	if strings.ContainsRune(desc, '\u202e') || strings.ContainsRune(desc, 0x1b) {
+		t.Fatalf("list description retained bidi or ANSI escape: %q", desc)
+	}
+}
+
+func TestIdempotentTogglesReportAuthoritativeChanged(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	resourceRoot, _, base := mutationFixture(t)
+	writePluginTestFile(t, filepath.Join(resourceRoot, "commands", "shared", "build.md"), "# build\n")
+	writePluginTestFile(t, filepath.Join(resourceRoot, "system-prompts", "claude-prompt", "CLAUDE.md"), "# prompt\n")
+
+	// Skills enable: first changed=true, repeat changed=false.
+	out1, _, err := runSplit(t, append(base, "skills", "enable", "local-shared/core/alpha", "--client", "claude")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeJSON[skillToggleOutput](t, []byte(out1)); !got.Changed {
+		t.Fatalf("first skills enable changed=false: %+v", got)
+	}
+	out2, _, err := runSplit(t, append(base, "skills", "enable", "local-shared/core/alpha", "--client", "claude")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeJSON[skillToggleOutput](t, []byte(out2)); got.Changed {
+		t.Fatalf("repeat skills enable changed=true: %+v", got)
+	}
+
+	// MCP enable: first changed=true, repeat changed=false.
+	if _, _, err := runSplit(t, append(base, "mcp", "add", "docs", "--url", "https://mcp.example.com/mcp")...); err != nil {
+		t.Fatal(err)
+	}
+	out1, _, err = runSplit(t, append(base, "mcp", "enable", "docs", "--client", "claude")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeJSON[resourceToggleOutput](t, []byte(out1)); !got.Changed {
+		t.Fatalf("first mcp enable changed=false: %+v", got)
+	}
+	out2, _, err = runSplit(t, append(base, "mcp", "enable", "docs", "--client", "claude")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeJSON[resourceToggleOutput](t, []byte(out2)); got.Changed {
+		t.Fatalf("repeat mcp enable changed=true: %+v", got)
+	}
+
+	// Commands enable: first changed=true, repeat changed=false.
+	out1, _, err = runSplit(t, append(base, "commands", "enable", "shared/build.md", "--client", "claude")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeJSON[userResourceToggleOutput](t, []byte(out1)); !got.Changed {
+		t.Fatalf("first commands enable changed=false: %+v", got)
+	}
+	out2, _, err = runSplit(t, append(base, "commands", "enable", "shared/build.md", "--client", "claude")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeJSON[userResourceToggleOutput](t, []byte(out2)); got.Changed {
+		t.Fatalf("repeat commands enable changed=true: %+v", got)
+	}
+
+	// Prompts enable: first changed=true, repeat changed=false.
+	out1, _, err = runSplit(t, append(base, "prompts", "enable", "claude-prompt")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeJSON[resourceToggleOutput](t, []byte(out1)); !got.Changed {
+		t.Fatalf("first prompts enable changed=false: %+v", got)
+	}
+	out2, _, err = runSplit(t, append(base, "prompts", "enable", "claude-prompt")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeJSON[resourceToggleOutput](t, []byte(out2)); got.Changed {
+		t.Fatalf("repeat prompts enable changed=true: %+v", got)
+	}
+}
+
+func TestSchemaHooksRunAdvertisesMutating(t *testing.T) {
+	stdout, stderr, err := runSplit(t, "schema", "hooks.run")
+	if err != nil || stderr != "" {
+		t.Fatalf("schema hooks.run: err=%v stderr=%q", err, stderr)
+	}
+	doc := decodeJSON[schemaCommandSpec](t, []byte(stdout))
+	if !doc.Mutating || doc.Idempotent || !doc.RawPassthrough {
+		t.Fatalf("schema hooks.run = %+v, want mutating=true idempotent=false raw_passthrough=true", doc)
 	}
 }

@@ -53,7 +53,7 @@ func TestUserResourceHelpUsesDescriptorScope(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.command, func(t *testing.T) {
-			output, err := execute(t, "--lang", "en", tt.command, "--help")
+			output, err := execute(t, "--lang", "en", "--pretty", tt.command, "--help")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -63,7 +63,7 @@ func TestUserResourceHelpUsesDescriptorScope(t *testing.T) {
 		})
 	}
 
-	output, err := execute(t, "--lang", "zh", "commands", "--help")
+	output, err := execute(t, "--lang", "zh", "--pretty", "commands", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestSkillScopeHelpDoesNotClaimProjectOnly(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.command, func(t *testing.T) {
-			output, err := execute(t, "--lang", "en", "skills", tt.command, "--help")
+			output, err := execute(t, "--lang", "en", "--pretty", "skills", tt.command, "--help")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -94,7 +94,7 @@ func TestSkillScopeHelpDoesNotClaimProjectOnly(t *testing.T) {
 		})
 	}
 
-	output, err := execute(t, "--lang", "zh", "skills", "prune", "--help")
+	output, err := execute(t, "--lang", "zh", "--pretty", "skills", "prune", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +457,7 @@ func TestInitCommandIsProjectIndependentAndLocalized(t *testing.T) {
 		t.Fatal("init command is missing --json")
 	}
 
-	help, err := execute(t, "--lang", "zh", "init", "--help")
+	help, err := execute(t, "--lang", "zh", "--pretty", "init", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestChineseLanguageLocalizesHelpAndHumanListHeaders(t *testing.T) {
 	}
 	writeCLISkill(t, filepath.Join(sourcesRoot, "local", "shared", "base", "portable"), "portable")
 
-	help, err := execute(t, "--lang", "zh", "--help")
+	help, err := execute(t, "--lang", "zh", "--pretty", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +547,7 @@ func TestChineseLanguageLocalizesHelpAndHumanListHeaders(t *testing.T) {
 	if !bytes.Contains(output, []byte("来源")) {
 		t.Fatalf("Chinese list header was not localized:\n%s", output)
 	}
-	sourceHelp, err := execute(t, "--lang", "zh", "sources", "add", "--help")
+	sourceHelp, err := execute(t, "--lang", "zh", "--pretty", "sources", "add", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}

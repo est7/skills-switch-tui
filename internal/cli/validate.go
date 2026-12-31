@@ -5,11 +5,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
+
+type pflagFlag = pflag.Flag
 
 // InputKind classifies every positional argument and string flag so
 // centralized zero-trust validation runs before any filesystem or network I/O.
@@ -85,7 +88,7 @@ func isTagRune(r rune) bool {
 }
 
 func isWhitespaceRune(r rune) bool {
-	return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' || r == 0x00A0 || r == 0x3000
+	return unicode.IsSpace(r)
 }
 
 func safeQuoteInput(v string) string {

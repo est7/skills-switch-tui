@@ -65,7 +65,7 @@ func TestMCPGlobalScopeCLIAndOutsideGitRepo(t *testing.T) {
 		t.Fatalf("mcp enable --scope global: %v", err)
 	}
 	enabled := decodeJSON[resourceToggleOutput](t, out)
-	wantEnabled := resourceToggleOutput{Action: "enable", Scope: "global", ID: "context7", Clients: []string{"claude", "codex", "agy", "pi"}}
+	wantEnabled := resourceToggleOutput{Action: "enable", Scope: "global", ID: "context7", Changed: true, Clients: []string{"claude", "codex", "agy", "pi"}}
 	if !reflect.DeepEqual(enabled, wantEnabled) {
 		t.Fatalf("enable output = %#v, want %#v", enabled, wantEnabled)
 	}

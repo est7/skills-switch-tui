@@ -386,10 +386,10 @@ fragments:
 
 func TestHooksBundleHelpIsLocalized(t *testing.T) {
 	for _, args := range [][]string{
-		{"--lang", "zh", "hooks", "bundle", "--help"},
-		{"--lang", "zh", "hooks", "bundle", "list", "--help"},
-		{"--lang", "zh", "hooks", "bundle", "enable", "--help"},
-		{"--lang", "zh", "hooks", "bundle", "disable", "--help"},
+		{"--lang", "zh", "--pretty", "hooks", "bundle", "--help"},
+		{"--lang", "zh", "--pretty", "hooks", "bundle", "list", "--help"},
+		{"--lang", "zh", "--pretty", "hooks", "bundle", "enable", "--help"},
+		{"--lang", "zh", "--pretty", "hooks", "bundle", "disable", "--help"},
 	} {
 		out, err := execute(t, args...)
 		if err != nil {

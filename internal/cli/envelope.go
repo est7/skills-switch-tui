@@ -147,9 +147,20 @@ func emitRaw(cmd *cobra.Command, stdout, stderr []byte) error {
 	return nil
 }
 
+// emitHelpText renders Cobra's default help text into an internal buffer and
+// writes the ANSI-stripped output through the single stdout emitter.
+func emitHelpText(cmd *cobra.Command, render func(target *cobra.Command)) {
+	var buf bytes.Buffer
+	orig := cmd.OutOrStdout()
+	cmd.SetOut(&buf)
+	render(cmd)
+	cmd.SetOut(orig)
+	_, _ = io.WriteString(orig, ansi.Strip(buf.String()))
+}
+
 // emitError renders err through the single output contract and returns its
 // semantic process exit code.
-func emitError(stdout, stderr io.Writer, format OutputFormat, cmd *cobra.Command, rawPassthrough bool, err error) int {
+func emitError(stdout, stderr io.Writer, format OutputFormat, fields []string, cmd *cobra.Command, rawPassthrough bool, err error) int {
 	if err == nil {
 		return ExitOK
 	}
@@ -163,10 +174,17 @@ func emitError(stdout, stderr io.Writer, format OutputFormat, cmd *cobra.Command
 	}
 	cliErr := classifyError(err, cmd)
 	code := ExitCodeForErrorCode(cliErr.Code)
+	if sigCode, _, ok := signalExitFromError(err); ok {
+		code = sigCode
+	}
 	if format == FormatJSON {
+		partial := cliErr.PartialData
+		if partial != nil && len(fields) > 0 {
+			partial = projectFields(partial, fields, false)
+		}
 		env := FailureEnvelope{
 			OK:    false,
-			Data:  cliErr.PartialData,
+			Data:  partial,
 			Error: cliErr,
 			Meta:  metaFor(cmd, false),
 		}

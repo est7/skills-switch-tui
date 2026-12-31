@@ -683,11 +683,19 @@ func formatClientFlags(clients []catalog.Client) string {
 }
 
 func (m Manager) Apply(operations []Operation) error {
+	_, err := m.ApplyWithResult(operations)
+	return err
+}
+
+// ApplyWithResult executes operations atomically under exclusive locks and
+// reports whether at least one projection slot was mutated.
+func (m Manager) ApplyWithResult(operations []Operation) (bool, error) {
 	lockPaths, err := m.LockPathsForOps(operations)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return filelock.WithExclusiveSet(lockPaths, func() error {
+	changed := false
+	err = filelock.WithExclusiveSet(lockPaths, func() error {
 		prepared, planErr := m.Plan(operations)
 		if planErr != nil {
 			return planErr
@@ -695,12 +703,32 @@ func (m Manager) Apply(operations []Operation) error {
 		if verifyErr := prepared.Verify(); verifyErr != nil {
 			return verifyErr
 		}
+		changed = prepared.Changed()
 		if applyErr := prepared.Apply(); applyErr != nil {
 			return applyErr
 		}
 		_ = prepared.Finalize()
 		return nil
 	})
+	return changed, err
+}
+
+// PreflightRetire runs the non-mutating retirement preflight shared with
+// RetireAndRemove and returns the sorted projection slot paths that would be
+// retired. Any modified-copy or foreign conflict returns *ConflictError.
+func (m Manager) PreflightRetire(ops []Operation) ([]string, error) {
+	prepared, err := m.Plan(ops)
+	if err != nil {
+		return nil, err
+	}
+	if err := prepared.Verify(); err != nil {
+		return nil, err
+	}
+	slots := prepared.ChangedSlots()
+	if slots == nil {
+		slots = []string{}
+	}
+	return slots, nil
 }
 
 // RetireAndRemove atomically retires skill projections for ops and executes

@@ -283,7 +283,7 @@ func TestHooksAuditProcessExitCodes(t *testing.T) {
 
 func TestHooksAuditHelpIsLocalized(t *testing.T) {
 	for lang, want := range map[string]string{"en": "Audit every hook each client can run", "zh": "只读审计各客户端可运行的全部 Hook"} {
-		output, err := execute(t, "--lang", lang, "hooks", "--help")
+		output, err := execute(t, "--lang", lang, "--pretty", "hooks", "--help")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,7 +291,7 @@ func TestHooksAuditHelpIsLocalized(t *testing.T) {
 			t.Fatalf("%s hooks help lacks %q:\n%s", lang, want, output)
 		}
 	}
-	output, err := execute(t, "--lang", "zh", "hooks", "audit", "--help")
+	output, err := execute(t, "--lang", "zh", "--pretty", "hooks", "audit", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}

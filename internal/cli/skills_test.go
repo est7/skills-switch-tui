@@ -100,7 +100,7 @@ func TestSkillsDiscoverMissingTargetsReturnsEmptyJSON(t *testing.T) {
 }
 
 func TestSkillsDiscoverHelpIsLocalized(t *testing.T) {
-	help, err := execute(t, "--lang", "zh", "skills", "discover", "--help")
+	help, err := execute(t, "--lang", "zh", "--pretty", "skills", "discover", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestSkillsAdoptRendersEveryOutcomeBeforeReturningAggregateError(t *testing.
 }
 
 func TestSkillsAdoptHelpIsLocalized(t *testing.T) {
-	help, err := execute(t, "--lang", "zh", "skills", "adopt", "--help")
+	help, err := execute(t, "--lang", "zh", "--pretty", "skills", "adopt", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"os"
-	"os/signal"
-	"syscall"
 
 	"github.com/est7/agentrig/internal/cli"
 )
@@ -12,10 +10,9 @@ import (
 var version = "dev"
 
 func main() {
-	// Ctrl-C or SIGTERM cancels the command context so long-running git
-	// operations (sources add/update/remove) abort instead of running on
-	// after the user gave up.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Ctrl-C or SIGTERM cancels the command context with a typed signal cause so
+	// long-running operations abort and map cleanly to exit 130 or 143.
+	ctx, stop := cli.WithSignalContext(context.Background())
 	code := cli.Execute(ctx, version, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)

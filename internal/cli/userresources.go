@@ -152,6 +152,7 @@ type userResourceToggleOutput struct {
 	Kind    string   `json:"kind"`
 	Scope   string   `json:"scope,omitempty"`
 	ID      string   `json:"id"`
+	Changed bool     `json:"changed"`
 	Clients []string `json:"clients"`
 }
 
@@ -207,14 +208,15 @@ func newUserResourceToggleCommand(options *rootOptions, descriptor userresource.
 				}
 				operations = append(operations, userresource.Operation{Resource: resource, Client: clientID, Enabled: enabled, Scope: scope})
 			}
-			if err := runtime.manager.Apply(operations); err != nil {
+			changed, err := runtime.manager.ApplyWithResult(operations)
+			if err != nil {
 				return err
 			}
 			clientNames := make([]string, len(selected))
 			for index, clientID := range selected {
 				clientNames[index] = string(clientID)
 			}
-			output := userResourceToggleOutput{Action: verb, Kind: string(descriptor.Kind), ID: resource.ID, Clients: clientNames}
+			output := userResourceToggleOutput{Action: verb, Kind: string(descriptor.Kind), ID: resource.ID, Changed: changed, Clients: clientNames}
 			if descriptor.IsMultiScope() {
 				output.Scope = string(scope)
 			}

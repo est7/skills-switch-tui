@@ -158,7 +158,10 @@ func newRootCommandWithOptions(version string) (*cobra.Command, *rootOptions) {
 
 	defaultHelp := command.HelpFunc()
 	command.SetHelpFunc(func(target *cobra.Command, arguments []string) {
-		if options.outputJSON && !options.outputPretty {
+		if len(options.fields) == 0 && strings.TrimSpace(options.rawFields) != "" {
+			options.fields = parseFieldsList(options.rawFields)
+		}
+		if resolveFormat(target, options) == FormatJSON {
 			var doc any
 			if target == command {
 				doc = buildRootSchema(command, version)
@@ -176,7 +179,9 @@ func newRootCommandWithOptions(version string) (*cobra.Command, *rootOptions) {
 		if flag := target.Flags().Lookup("help"); flag != nil {
 			flag.Usage = selected.Text(i18n.HelpFlag)
 		}
-		defaultHelp(target, arguments)
+		emitHelpText(target, func(c *cobra.Command) {
+			defaultHelp(c, arguments)
+		})
 	})
 	return command, options
 }
@@ -359,12 +364,16 @@ func newEnableCommand(options *rootOptions, enabled bool) *cobra.Command {
 					operations = append(operations, projection.Operation{Skills: clientSkills, Client: clientID, Enabled: enabled, Scope: scope})
 				}
 			}
+			changed := false
 			if len(operations) > 0 {
-				if err := runtime.projection.Apply(operations); err != nil {
+				var err error
+				changed, err = runtime.projection.ApplyWithResult(operations)
+				if err != nil {
 					return err
 				}
 			}
 			out := buildSkillToggleOutput(verb, scope, operations)
+			out.Changed = changed
 			out.SkippedGlobal = skippedGlobal
 			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
 				resultKey := i18n.EnabledResult
@@ -400,6 +409,7 @@ func newEnableCommand(options *rootOptions, enabled bool) *cobra.Command {
 type skillToggleOutput struct {
 	Action        string              `json:"action"`
 	Scope         string              `json:"scope"`
+	Changed       bool                `json:"changed"`
 	Applied       []skillToggleClient `json:"applied"`
 	SkippedGlobal []skillToggleClient `json:"skippedGlobal,omitempty"`
 }
@@ -461,7 +471,7 @@ func buildListOutput(runtime runtime, includeArchive bool, scope projection.Scop
 				ID:          skill.ID,
 				Name:        skill.Name,
 				Source:      skill.SourceID,
-				Description: skill.Description,
+				Description: sanitizeListSnippet(skill.Description, MaxListSnippetRunes),
 				Tags:        append([]string(nil), skill.Tags...),
 				Clients:     make(map[string]string, len(skillClients)),
 			}
@@ -620,14 +630,16 @@ func loadMCPRuntime(options *rootOptions, scope mcp.Scope) (mcpRuntime, error) {
 
 func resolveProjectRoot(configured string, required bool) (string, error) {
 	if configured != "" {
-		if !required {
-			info, err := os.Stat(configured)
-			if err != nil {
-				return "", fmt.Errorf("stat project directory %s: %w", configured, err)
+		info, err := os.Stat(configured)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return "", notFoundError("project directory not found: %s", configured).
+					WithHint("pass an existing directory to --project or omit it to detect the current Git repository")
 			}
-			if !info.IsDir() {
-				return "", usageError("project path %s is not a directory", configured)
-			}
+			return "", fmt.Errorf("stat project directory %s: %w", configured, err)
+		}
+		if !info.IsDir() {
+			return "", usageError("project path %s is not a directory", configured)
 		}
 		root, err := project.FindRoot(configured)
 		if err != nil {

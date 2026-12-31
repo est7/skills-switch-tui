@@ -349,10 +349,10 @@ func TestHooksPolicyReportsACyclicMergeAsAMalformedPolicy(t *testing.T) {
 
 func TestHooksPolicyHelpIsLocalized(t *testing.T) {
 	for _, args := range [][]string{
-		{"--lang", "zh", "hooks", "policy", "--help"},
-		{"--lang", "zh", "hooks", "policy", "show", "--help"},
-		{"--lang", "zh", "hooks", "policy", "set", "--help"},
-		{"--lang", "zh", "hooks", "policy", "unset", "--help"},
+		{"--lang", "zh", "--pretty", "hooks", "policy", "--help"},
+		{"--lang", "zh", "--pretty", "hooks", "policy", "show", "--help"},
+		{"--lang", "zh", "--pretty", "hooks", "policy", "set", "--help"},
+		{"--lang", "zh", "--pretty", "hooks", "policy", "unset", "--help"},
 	} {
 		out, err := execute(t, args...)
 		if err != nil {

@@ -44,7 +44,69 @@ type resourceToggleOutput struct {
 	Action  string   `json:"action"`
 	Scope   string   `json:"scope,omitempty"`
 	ID      string   `json:"id"`
+	Changed bool     `json:"changed"`
 	Clients []string `json:"clients"`
+}
+
+// validateMCPServerInput runs the same zero-trust input validation on decoded
+// MCP server definitions regardless of whether they arrived via flags, inline
+// JSON, --file, or stdin.
+func validateMCPServerInput(server mcp.Server) *CLIError {
+	if err := validateValue("server name", server.Name, KindID); err != nil {
+		return err
+	}
+	switch server.Transport {
+	case mcp.TransportStdio:
+		if strings.TrimSpace(server.Command) == "" {
+			return usageError("stdio MCP server %q requires a command", server.Name)
+		}
+		if err := validateValue("command", server.Command, KindTextLine); err != nil {
+			return err
+		}
+		for _, a := range server.Args {
+			if err := validateValue("arg", a, KindTextLine); err != nil {
+				return err
+			}
+		}
+		if server.CWD != "" {
+			if err := validateValue("cwd", server.CWD, KindPath); err != nil {
+				return err
+			}
+		}
+		for k, v := range server.Env {
+			if err := validateValue("env key", k, KindSingleLine); err != nil {
+				return err
+			}
+			if err := validateValue("env value", v, KindTextLine); err != nil {
+				return err
+			}
+		}
+		if server.URL != "" || len(server.Headers) > 0 {
+			return usageError("stdio MCP server %q cannot declare url or headers", server.Name)
+		}
+	case mcp.TransportHTTP:
+		if strings.TrimSpace(server.URL) == "" {
+			return usageError("http MCP server %q requires a url", server.Name)
+		}
+		if err := validateValue("url", server.URL, KindURL); err != nil {
+			return err
+		}
+		for k, v := range server.Headers {
+			if err := validateValue("header key", k, KindSingleLine); err != nil {
+				return err
+			}
+			if err := validateValue("header value", v, KindTextLine); err != nil {
+				return err
+			}
+		}
+		if server.Command != "" || len(server.Args) > 0 || len(server.Env) > 0 || server.CWD != "" {
+			return usageError("http MCP server %q cannot declare stdio fields", server.Name)
+		}
+	default:
+		return usageError("unsupported MCP transport %q: expected stdio or http", server.Transport).
+			WithNextAction("rig mcp add --help")
+	}
+	return nil
 }
 
 func newMCPImportCommand(options *rootOptions) *cobra.Command {
@@ -54,25 +116,36 @@ func newMCPImportCommand(options *rootOptions) *cobra.Command {
 		Short: "Add MCP servers from a pasted JSON definition",
 		Args:  maxArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
-			runtime, err := loadMCPRuntime(options, mcp.ScopeGlobal)
+			// Read, parse, and validate all inputs before touching the catalog.
+			data, err := readImportJSON(command, args, file)
 			if err != nil {
 				return err
 			}
-			data, err := readImportJSON(command, args, file)
-			if err != nil {
+			if err := validateValue("json", string(data), KindBody); err != nil {
 				return err
 			}
 			servers, err := mcp.ParseServers(data)
 			if err != nil {
 				return usageError("%s", err.Error())
 			}
+			translator, err := i18n.FromEnvironment(options.language)
+			if err != nil {
+				return usageError("%s", err.Error())
+			}
 			for index := range servers {
 				if servers[index].Name == "" {
 					if name == "" {
-						return usageError("%s", runtime.translator.Text(i18n.MCPImportNameRequired))
+						return usageError("%s", translator.Text(i18n.MCPImportNameRequired))
 					}
 					servers[index].Name = name
 				}
+				if verr := validateMCPServerInput(servers[index]); verr != nil {
+					return verr
+				}
+			}
+			runtime, err := loadMCPRuntime(options, mcp.ScopeGlobal)
+			if err != nil {
+				return err
 			}
 			for _, server := range servers {
 				if _, exists := runtime.mcpCatalog.Server(server.Name); exists {
@@ -138,9 +211,10 @@ func newMCPAddCommand(options *rootOptions) *cobra.Command {
 		Short: "Register a new MCP server in the catalog",
 		Args:  exactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
-			runtime, err := loadMCPRuntime(options, mcp.ScopeGlobal)
+			// Validate all arguments, key-values, and transport before catalog I/O.
+			translator, err := i18n.FromEnvironment(options.language)
 			if err != nil {
-				return err
+				return usageError("%s", err.Error())
 			}
 			envMap, err := parseKeyValues(env)
 			if err != nil {
@@ -167,8 +241,15 @@ func newMCPAddCommand(options *rootOptions) *cobra.Command {
 				case url != "" && commandLine == "":
 					server.Transport = mcp.TransportHTTP
 				default:
-					return usageError("%s", runtime.translator.Text(i18n.MCPTransportAmbiguous))
+					return usageError("%s", translator.Text(i18n.MCPTransportAmbiguous))
 				}
+			}
+			if verr := validateMCPServerInput(server); verr != nil {
+				return verr
+			}
+			runtime, err := loadMCPRuntime(options, mcp.ScopeGlobal)
+			if err != nil {
+				return err
 			}
 			if err := mcp.AddServer(runtime.mcpCatalog.Path, server); err != nil {
 				return err
@@ -359,14 +440,15 @@ func newMCPToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 			for _, clientID := range parsed {
 				operations = append(operations, mcp.Operation{Server: args[0], Client: clientID, Enabled: enabled, Scope: scope})
 			}
-			if err := runtime.mcpManager.Apply(operations); err != nil {
+			changed, err := runtime.mcpManager.ApplyWithResult(operations)
+			if err != nil {
 				return err
 			}
 			clientNames := make([]string, len(parsed))
 			for index, clientID := range parsed {
 				clientNames[index] = string(clientID)
 			}
-			out := resourceToggleOutput{Action: verb, Scope: string(scope), ID: args[0], Clients: clientNames}
+			out := resourceToggleOutput{Action: verb, Scope: string(scope), ID: args[0], Changed: changed, Clients: clientNames}
 			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
 				key := i18n.EnabledResource
 				if !enabled {
@@ -508,10 +590,11 @@ func newPromptToggleCommand(options *rootOptions, enabled bool) *cobra.Command {
 				return notFoundError("%s", runtime.translator.Text(i18n.UnknownPromptGroup, args[0])).
 					WithNextAction("rig prompts list")
 			}
-			if err := runtime.promptMgr.SetEnabled([]systemprompt.Group{group}, enabled); err != nil {
+			changed, err := runtime.promptMgr.SetEnabledWithResult([]systemprompt.Group{group}, enabled)
+			if err != nil {
 				return err
 			}
-			out := resourceToggleOutput{Action: verb, ID: group.ID, Clients: []string{string(group.Client)}}
+			out := resourceToggleOutput{Action: verb, ID: group.ID, Changed: changed, Clients: []string{string(group.Client)}}
 			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
 				key := i18n.EnabledResource
 				if !enabled {

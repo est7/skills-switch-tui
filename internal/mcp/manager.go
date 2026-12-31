@@ -872,14 +872,22 @@ func (m Manager) TargetPathsForOps(operations []Operation) ([]string, error) {
 // Apply executes operations atomically under exclusive inter-process file locks
 // acquired in deterministic canonical path order.
 func (m Manager) Apply(operations []Operation) error {
+	_, err := m.ApplyWithResult(operations)
+	return err
+}
+
+// ApplyWithResult executes operations atomically and reports whether at least
+// one client MCP configuration file changed.
+func (m Manager) ApplyWithResult(operations []Operation) (bool, error) {
 	if len(operations) == 0 {
-		return nil
+		return false, nil
 	}
 	lockTargets, err := m.TargetPathsForOps(operations)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return filelock.WithExclusiveSet(lockTargets, func() error {
+	changed := false
+	err = filelock.WithExclusiveSet(lockTargets, func() error {
 		prepared, err := m.Prepare(operations)
 		if err != nil {
 			return err
@@ -887,8 +895,10 @@ func (m Manager) Apply(operations []Operation) error {
 		if err := prepared.Verify(); err != nil {
 			return err
 		}
+		changed = prepared.Changed()
 		return prepared.Apply()
 	})
+	return changed, err
 }
 
 func opKey(scope Scope, clientID client.ID, server string) string {

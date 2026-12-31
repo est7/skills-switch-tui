@@ -105,6 +105,7 @@ func TestSkillsToggleJSONReportsAppliedOperations(t *testing.T) {
 	want := skillToggleOutput{
 		Action:  "enable",
 		Scope:   "project",
+		Changed: true,
 		Applied: []skillToggleClient{{Client: "claude", Skills: []string{"local-shared/core/alpha"}}},
 	}
 	if !reflect.DeepEqual(enabled, want) {
@@ -168,7 +169,7 @@ func TestMCPMutationJSONOutputs(t *testing.T) {
 		t.Fatalf("mcp enable --json: %v", err)
 	}
 	toggled := decodeJSON[resourceToggleOutput](t, out)
-	want := resourceToggleOutput{Action: "enable", Scope: "project", ID: "grafana", Clients: []string{"claude"}}
+	want := resourceToggleOutput{Action: "enable", Scope: "project", ID: "grafana", Changed: true, Clients: []string{"claude"}}
 	if !reflect.DeepEqual(toggled, want) {
 		t.Fatalf("enable output = %#v, want %#v", toggled, want)
 	}
@@ -206,7 +207,7 @@ func TestPromptToggleJSONReportsGroupAndClient(t *testing.T) {
 		t.Fatalf("prompt enable --json: %v", err)
 	}
 	toggled := decodeJSON[resourceToggleOutput](t, out)
-	want := resourceToggleOutput{Action: "enable", ID: "claude-prompt", Clients: []string{"claude"}}
+	want := resourceToggleOutput{Action: "enable", ID: "claude-prompt", Changed: true, Clients: []string{"claude"}}
 	if !reflect.DeepEqual(toggled, want) {
 		t.Fatalf("prompt enable output = %#v, want %#v", toggled, want)
 	}
@@ -230,7 +231,7 @@ func TestUserResourceToggleJSONReportsKindAndClients(t *testing.T) {
 		t.Fatalf("commands enable --json: %v", err)
 	}
 	toggled := decodeJSON[userResourceToggleOutput](t, out)
-	want := userResourceToggleOutput{Action: "enable", Kind: "command", Scope: "project", ID: "shared/build.md", Clients: []string{"claude"}}
+	want := userResourceToggleOutput{Action: "enable", Kind: "command", Scope: "project", ID: "shared/build.md", Changed: true, Clients: []string{"claude"}}
 	if !reflect.DeepEqual(toggled, want) {
 		t.Fatalf("commands enable output = %#v, want %#v", toggled, want)
 	}

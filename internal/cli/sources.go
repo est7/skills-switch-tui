@@ -351,7 +351,7 @@ func newSourceAddCommand(options *rootOptions) *cobra.Command {
 				return err
 			}
 			sourceID := catalog.ScopedSourceID(catalog.SourceVendor, scope, name)
-			out := sourceAddOutput{ID: sourceID, URL: repositoryURL, Branch: branch, Scope: scope}
+			out := sourceAddOutput{ID: sourceID, URL: source.SanitizeURL(repositoryURL), Branch: branch, Scope: scope}
 			return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
 				_, err := fmt.Fprint(w, runtime.translator.Text(i18n.SourceAdded, sourceID))
 				return err
@@ -484,11 +484,11 @@ func updateFailures(err error) []updateFailure {
 		var attributed *source.SourceError
 		if errors.As(candidate, &attributed) {
 			failures = append(failures, updateFailure{
-				Source: attributed.SourceID, Path: attributed.Path, Operation: attributed.Operation, Error: attributed.Err.Error(),
+				Source: attributed.SourceID, Path: attributed.Path, Operation: attributed.Operation, Error: source.SanitizeOutput(attributed.Err.Error()),
 			})
 			return
 		}
-		failures = append(failures, updateFailure{Error: candidate.Error()})
+		failures = append(failures, updateFailure{Error: source.SanitizeOutput(candidate.Error())})
 	}
 	visit(err)
 	return failures

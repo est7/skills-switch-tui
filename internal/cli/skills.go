@@ -341,12 +341,13 @@ func resolveLocalDeletion(loaded catalog.Catalog, id string, translator i18n.Tra
 }
 
 type skillDeleteOutput struct {
-	ID       string   `json:"id"`
-	Group    bool     `json:"group"`
-	Path     string   `json:"path"`
-	DryRun   bool     `json:"dryRun,omitempty"`
-	Changed  bool     `json:"changed"`
-	Warnings []string `json:"warnings,omitempty"`
+	ID          string   `json:"id"`
+	Group       bool     `json:"group"`
+	Path        string   `json:"path"`
+	DryRun      bool     `json:"dryRun,omitempty"`
+	Changed     bool     `json:"changed"`
+	Retirements []string `json:"retirements,omitempty"`
+	Warnings    []string `json:"warnings,omitempty"`
 }
 
 func newSkillDeleteCommand(options *rootOptions) *cobra.Command {
@@ -388,10 +389,28 @@ func newSkillDeleteCommand(options *rootOptions) *cobra.Command {
 				return err
 			}
 			if dryRun {
-				out := skillDeleteOutput{ID: id, Group: plan.isGroup, Path: plan.path, DryRun: true, Changed: false}
+				retirements, preflightErr := runtime.projection.PreflightRetire(runtime.projection.DisableEverywhere(plan.skills))
+				if preflightErr != nil {
+					return preflightErr
+				}
+				out := skillDeleteOutput{
+					ID:          id,
+					Group:       plan.isGroup,
+					Path:        plan.path,
+					DryRun:      true,
+					Changed:     false,
+					Retirements: retirements,
+				}
 				return emitSuccess(command, options, out, emitOptions{complete: true}, func(w io.Writer) error {
-					_, err := fmt.Fprintf(w, "would delete %s (%s)\n", id, plan.path)
-					return err
+					if _, err := fmt.Fprintf(w, "would delete %s (%s)\n", id, plan.path); err != nil {
+						return err
+					}
+					for _, slot := range retirements {
+						if _, err := fmt.Fprintf(w, "  retire projection %s\n", slot); err != nil {
+							return err
+						}
+					}
+					return nil
 				})
 			}
 			warnings, err := runtime.projection.RetireAndRemove(runtime.projection.DisableEverywhere(plan.skills), plan.path, func() (func() error, error) {

@@ -475,13 +475,13 @@ var commandSpecs = map[string]CommandContract{
 		Examples:         []string{"rig --project \"$PROJECT\" hooks audit", "rig hooks audit --client codex"},
 	},
 	"hooks run": {
-		Mutating:         false,
+		Mutating:         true,
 		Idempotent:       false,
 		RawPassthrough:   true,
 		ConfirmationTier: TierNone,
 		Args:             []ArgContract{{Name: "target", Kind: KindCatalogID, Required: true, Help: "<bundle>/<handler> target"}},
 		FlagKinds:        map[string]InputKind{"client": KindID},
-		Guardrails:       []string{"native hook protocol pass-through; forwards handler stdout, stderr, and exit code verbatim"},
+		Guardrails:       []string{"executes a configured external hook handler that may have filesystem or network side effects; forwards handler stdout, stderr, and exit code verbatim"},
 		Examples:         []string{"rig hooks run --client claude guard/pre-bash"},
 	},
 	"hooks bundle list": {

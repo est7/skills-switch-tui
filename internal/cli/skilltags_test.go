@@ -146,7 +146,7 @@ func TestSkillsTagLifecycleListFilterAndBatchToggle(t *testing.T) {
 }
 
 func TestSkillsTagHelpIsLocalized(t *testing.T) {
-	help, err := execute(t, "--lang", "zh", "skills", "tag", "--help")
+	help, err := execute(t, "--lang", "zh", "--pretty", "skills", "tag", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,14 +157,14 @@ func TestSkillsTagHelpIsLocalized(t *testing.T) {
 	}
 
 	// Verify remove --exclude help describes lifting exclusions (not adding exclusions) in EN & ZH.
-	enRemoveHelp, err := execute(t, "--lang", "en", "skills", "tag", "remove", "--help")
+	enRemoveHelp, err := execute(t, "--lang", "en", "--pretty", "skills", "tag", "remove", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(enRemoveHelp), "skill ID to remove from exclusions") || strings.Contains(string(enRemoveHelp), "exclude from source inheritance") {
 		t.Fatalf("EN skills tag remove --help has wrong --exclude text:\n%s", enRemoveHelp)
 	}
-	zhRemoveHelp, err := execute(t, "--lang", "zh", "skills", "tag", "remove", "--help")
+	zhRemoveHelp, err := execute(t, "--lang", "zh", "--pretty", "skills", "tag", "remove", "--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestSkillsTagHelpIsLocalized(t *testing.T) {
 		{"zh", "enable", "Skill、来源或标签"},
 		{"zh", "disable", "Skill、来源或标签"},
 	} {
-		out, err := execute(t, "--lang", tc.lang, "skills", tc.verb, "--help")
+		out, err := execute(t, "--lang", tc.lang, "--pretty", "skills", tc.verb, "--help")
 		if err != nil {
 			t.Fatal(err)
 		}
