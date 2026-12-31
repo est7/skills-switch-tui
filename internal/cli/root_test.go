@@ -482,6 +482,8 @@ func TestInitIdempotentThroughSymlinkedHomeAndRejectsOccupiedCatalog(t *testing.
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", linkHome)
+	t.Setenv("RIG_RESOURCES", "")
+	wantResources := filepath.Join(linkHome, ".agents", "resources")
 
 	firstRaw, err := execute(t, "init", "--json")
 	if err != nil {
@@ -493,6 +495,9 @@ func TestInitIdempotentThroughSymlinkedHomeAndRejectsOccupiedCatalog(t *testing.
 	}
 	if err := json.Unmarshal(firstRaw, &first); err != nil {
 		t.Fatalf("decode first init output %q: %v", firstRaw, err)
+	}
+	if first.ResourcesRoot != wantResources {
+		t.Fatalf("first init resourcesRoot = %q, want %q", first.ResourcesRoot, wantResources)
 	}
 	if !first.Created {
 		t.Fatalf("first init through symlinked HOME reported created=false: %s", firstRaw)
@@ -508,6 +513,9 @@ func TestInitIdempotentThroughSymlinkedHomeAndRejectsOccupiedCatalog(t *testing.
 	}
 	if err := json.Unmarshal(secondRaw, &second); err != nil {
 		t.Fatalf("decode second init output %q: %v", secondRaw, err)
+	}
+	if second.ResourcesRoot != wantResources {
+		t.Fatalf("second init resourcesRoot = %q, want %q", second.ResourcesRoot, wantResources)
 	}
 	if second.Created {
 		t.Fatalf("second init through symlinked HOME reported created=true: %s", secondRaw)
